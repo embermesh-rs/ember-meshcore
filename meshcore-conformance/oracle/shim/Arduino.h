@@ -15,8 +15,12 @@ inline uint32_t millis() { return mcx_arduino_millis; }
 inline void delay(uint32_t ms) { mcx_arduino_millis += ms; }
 
 // Arduino/newlib ltoa (StrHelper::ftoa uses it with base 10).
+// Like the real one it takes no buffer size: the caller owns the buffer (StrHelper::ftoa writes into
+// a 16-byte static, and a float's integer part is at most 10 digits). Do not pass snprintf a size
+// that is larger than the space left in the caller's buffer: glibc's _FORTIFY_SOURCE (on by default
+// in Ubuntu's g++, so on GitHub's runners) aborts on the claimed size even when the write is short.
 inline char *ltoa(long v, char *buf, int base) {
-  if (base == 10) snprintf(buf, 24, "%ld", v);
-  else snprintf(buf, 24, "%lx", (unsigned long)v);
+  if (base == 10) sprintf(buf, "%ld", v);
+  else sprintf(buf, "%lx", (unsigned long)v);
   return buf;
 }
