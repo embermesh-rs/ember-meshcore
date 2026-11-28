@@ -1,4 +1,16 @@
+<p align="center">
+  <img src="assets/logo/embermesh-icon.svg" alt="" width="96" height="96">
+</p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/embermesh-wordmark-dark.svg">
+    <img src="assets/logo/embermesh-wordmark-light.svg" alt="EmberMesh" width="300">
+  </picture>
+</p>
+
 # ember-meshcore
+
+The MeshCore library behind [EmberMesh](https://github.com/embermesh-rs/embermesh).
 
 Rust port of [MeshCore](https://github.com/meshcore-dev/MeshCore), the LoRa mesh
 firmware protocol stack.
