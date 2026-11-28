@@ -1,14 +1,14 @@
-//! P2 conformance: runs the Rust `meshcore` crate against every case of the P2 golden vectors
+//! Conformance: runs the Rust `meshcore` crate against every case of the config, framing, helpers and crypto_zc golden vectors
 //! `vectors/{config,framing,helpers,crypto_zc}.json` (C++ oracle output; authoritative, never
 //! edited). `scenario.json` is replayed by `tests/p2_scenario.rs`.
 //!
 //! Each comparison is `(case id, field)`. Outcomes per case:
 //! * **pass**: every field equal.
-//! * **allow-listed**: the mismatching fields are all in [`ALLOW`], whose entries cite an accepted
-//!   decision (`DECISIONS.md`) and are re-proved from the vector data in
+//! * **allow-listed**: the mismatching fields are all in [`ALLOW`], whose entries give the accepted
+//!   reason and are re-proved from the vector data in
 //!   `allow_list_rationales_hold`. Stale entries fail `allow_list_has_no_stale_entries`.
 //! * **side**: an `@upstream`/`@zephcore` pair where the Rust matches exactly one side. The side
-//!   followed is printed and checked against [`SIDES`] (what the decision log / design says);
+//!   followed is printed and checked against [`SIDES`] (the accepted behaviour);
 //!   a pair whose side is not listed in [`SIDES`] fails, so every such choice is recorded.
 //! * **n/a**: an upstream `oob_read` case (no value exists); Rust must only not panic.
 //! * **FAIL**: anything else (including a paired case matching neither side).
@@ -62,11 +62,11 @@ struct Allow {
 const CFG_ATOL32: &str = "CFG_ATOL_32BIT";
 const HOST_UB: &str = "HOST_UB_ARM_TARGET";
 
-/// Named, deliberate divergences (decision log / brief only).
+/// Named, deliberate divergences (accepted differences only).
 const ALLOW: &[Allow] = &[
     Allow {
         name: CFG_ATOL32,
-        reason: "DECISIONS.md 17: config integer loads use 32-bit `long` atol saturation as on \
+        reason: "config integer loads use 32-bit `long` atol saturation as on \
                  the ARM target; the oracle runs atol with a 64-bit host `long` (vectors/README.md \
                  'int-* cases ... must allow-list these').",
         entries: &[
@@ -79,7 +79,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         name: HOST_UB,
-        reason: "C++ UB; port matches ARM target behaviour (DECISIONS 40): ftoa3's `(int)(f*1000+0.5)` \
+        reason: "C++ UB; port matches ARM target behaviour: ftoa3's `(int)(f*1000+0.5)` \
              overflows (x86 host: INT_MIN, ARM VCVT: saturate); LPPData::putFloat's \
              `1 << (size*8)` for a 9-byte generic field (x86 masks the shift count, ARM gives 0).",
         entries: &[
@@ -96,82 +96,82 @@ const SIDES: &[(&str, &str, &str)] = &[
     (
         "config/print_double/",
         "zephcore",
-        "brief + DECISIONS.md 17: arduino_float follows ZephCore helpers/compat/Stream.h (ovf/-ovf, no inf)",
+        "arduino_float follows ZephCore helpers/compat/Stream.h (ovf/-ovf, no inf)",
     ),
     (
         "config/save/08-float-specials",
         "zephcore",
-        "DECISIONS.md 17 (as print_double)",
+        "as config/print_double",
     ),
     (
         "framing/encode/0-len0",
         "upstream",
-        "DECISIONS.md 41(a): meshcore::frame follows upstream (writeFrame(len=0) writes 3e0000); em-app USB link follows ZephCore",
+        "meshcore::frame follows upstream (writeFrame(len=0) writes 3e0000); em-app USB link follows ZephCore",
     ),
     (
         "framing/decode/06-declared-177",
         "upstream",
-        "DECISIONS.md 41(a): meshcore::frame truncates frames > 176 B (upstream)",
+        "meshcore::frame truncates frames > 176 B (upstream)",
     ),
     (
         "framing/decode/07-declared-300",
         "upstream",
-        "DECISIONS.md 41(a) (as 06)",
+        "as framing/decode/06-declared-177",
     ),
     (
         "framing/decode/08-declared-65535-partial",
         "upstream",
-        "DECISIONS.md 41(a) (as 06)",
+        "as framing/decode/06-declared-177",
     ),
     (
         "framing/decode/09-noise-before",
         "upstream",
-        "DECISIONS.md 41(a): text-CLI mode belongs to the em-app USB link, not meshcore::frame",
+        "text-CLI mode belongs to the em-app USB link, not meshcore::frame",
     ),
     (
         "framing/decode/12-text-before",
         "upstream",
-        "DECISIONS.md 41(a): no text-CLI mode in meshcore::frame",
+        "no text-CLI mode in meshcore::frame",
     ),
     (
         "framing/decode/13-text-line",
         "upstream",
-        "DECISIONS.md 41(a): no text-CLI mode in meshcore::frame",
+        "no text-CLI mode in meshcore::frame",
     ),
     (
         "framing/decode/17-backspace-text",
         "upstream",
-        "DECISIONS.md 41(a): no text-CLI mode in meshcore::frame",
+        "no text-CLI mode in meshcore::frame",
     ),
     (
         "framing/decode/15-timeout-2001",
         "upstream",
-        "DECISIONS.md 37: FrameDecoder is clock-free; em-app resets it on ZephCore's 2000 ms timeout",
+        "FrameDecoder is clock-free; em-app resets it on ZephCore's 2000 ms timeout",
     ),
     (
         "helpers/acl/4-update-perms",
         "zephcore",
-        "acl.rs: ZephCore out_path_len handling; DECISIONS.md 15/16 (ZephCore room-server half)",
+        "acl.rs: ZephCore out_path_len handling; only the room-server half of the ClientACL `extra` union is ported, as ZephCore",
     ),
     (
         "helpers/acl_load/2-bad-path-len",
         "zephcore",
-        "acl.rs from_record: ZephCore maps a reserved out_path_len to 0xFF; covered by DECISIONS.md 15 (W4a bounds fixes)",
+        "acl.rs from_record: ZephCore maps a reserved out_path_len to 0xFF; a bounds fix that changes nothing for valid input",
     ),
     (
         "helpers/advert_parse/",
         "zephcore",
-        "DECISIONS.md 15: advert parser rejects truncated optional fields (ZephCore)",
+        "advert parser rejects truncated optional fields (ZephCore)",
     ),
     (
         "helpers/lpp_write/0",
         "zephcore",
-        "DECISIONS.md 41(c): 1-byte RELATIVE_HUMIDITY (ZephCore, Cayenne LPP spec)",
+        "1-byte RELATIVE_HUMIDITY (ZephCore, Cayenne LPP spec)",
     ),
     (
         "crypto_zc/cipher/0-len0",
         "upstream",
-        "DECISIONS.md 41(b): encrypt_then_mac of empty plaintext returns upstream's 2-byte MAC",
+        "encrypt_then_mac of empty plaintext returns upstream's 2-byte MAC",
     ),
 ];
 
@@ -1247,7 +1247,7 @@ fn allow_list_rationales_hold() {
         );
     }
 
-    // HOST_UB: re-prove that each case exercises the UB path DECISIONS 40 names.
+    // HOST_UB: re-prove that each case exercises the UB path the HOST_UB reason names.
     let hdoc = load("helpers.json");
     let hcases: HashMap<&str, &Value> = hdoc["cases"]
         .as_array()

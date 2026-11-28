@@ -28,7 +28,7 @@ pub const MAX_GROUP_DATA_LENGTH: usize = MAX_PACKET_PAYLOAD - CIPHER_BLOCK_SIZE 
 pub const MAX_PATH_SIZE: usize = 64;
 /// Maximum on-air frame size (`MeshCore.h:23`).
 pub const MAX_TRANS_UNIT: usize = 255;
-/// Maximum companion serial frame size (DESIGN §3.1).
+/// Maximum companion serial frame size.
 pub const MAX_FRAME_SIZE: usize = 176;
 
 /// Header mask for the route type (`Packet.h:8`).

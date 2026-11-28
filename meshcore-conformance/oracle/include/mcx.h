@@ -8,7 +8,7 @@
  *   - every output buffer size is stated here and is fixed unless a length argument says otherwise;
  *   - an operation that can be refused returns an int: 1 = accepted, 0 = refused;
  *   - mcx_abi_version() is bumped when an existing signature changes (additions do not bump it).
- * P2 additions (ABI version unchanged; additions only): cfg_ / print_ (ConfigSerializer, Print),
+ * Additions (ABI version unchanged; additions only): cfg_ / print_ (ConfigSerializer, Print),
  * frame_ (companion serial framing), kiss_ (KissModem), helpers (transport codes, regions, ACL,
  * advert app_data, UTF-8 prefix, LPP), zc crypto (ZephCore Utils.cpp over a host PSA model), and
  * mesh_ (scripted Mesh/Dispatcher). Stateful areas use an opaque handle (void*), created by *_new
@@ -124,7 +124,7 @@ uint32_t mcx_zc_airtime_ms(uint8_t sf, float bw_khz, uint8_t cr, int len_bytes, 
 /* preambleLengthForSF as used by the function above. */
 uint16_t mcx_zc_preamble_for_sf(uint8_t sf);
 
-/* ==== P2 additions ======================================================== */
+/* ==== Additions ======================================================== */
 
 /* ---- ConfigSerializer (helpers/ConfigSerializer.cpp; both oracles) ---- */
 #define MCX_CFG_STR 1   /* def(key, char*, size)   size = max_len incl. NUL */
@@ -398,17 +398,17 @@ size_t mcx_up_mesh_events(void *h, char *out, size_t cap);
 size_t mcx_zc_mesh_events(void *h, char *out, size_t cap);
 
 
-/* ---- P3: ZephCore prefs.json (prefs_harness.cpp) ---- */
+/* ---- ZephCore prefs.json (prefs_harness.cpp) ---- */
 #define MCX_PREFS_COMPANION 0
 #define MCX_PREFS_REPEATER 1
 #define MCX_PREFS_ROOM 2
 size_t mcx_zc_prefs_json(int role, const uint8_t *in, size_t in_len, int has_in, int *load_ok, uint8_t *out,
                          size_t cap);
 
-/* ---- P3: upstream channel PSK base64 (b64_harness.cpp, densaugeo/base64 1.4.0) ---- */
+/* ---- upstream channel PSK base64 (b64_harness.cpp, densaugeo/base64 1.4.0) ---- */
 unsigned mcx_up_base64_decode_psk(const char *psk, uint8_t *out);
 
-/* ---- P3: ZephCore companion session (companion_harness.cpp) ---- */
+/* ---- ZephCore companion session (companion_harness.cpp) ---- */
 #define MCX_COMP_APP 0        /* a frame from the app: handleCmdFrame */
 #define MCX_COMP_RX 1         /* a frame on the radio */
 #define MCX_COMP_CONNECT 2    /* a client connects */
@@ -462,7 +462,7 @@ typedef struct mcx_peer_req {
 int mcx_zc_peer_packet(const mcx_peer_req *rq, uint8_t *out);
 
 
-/* ---- P5 sensor (up: examples/simple_sensor SensorMesh + MyMesh, nRF52 build, scripted target) ---- */
+/* ---- sensor (up: examples/simple_sensor SensorMesh + MyMesh, nRF52 build, scripted target) ---- */
 typedef struct mcx_sensor_config {
   uint8_t self_prv_pub[96];
   const uint8_t *rng;
@@ -488,7 +488,7 @@ size_t mcx_up_sensor_events(void *h, char *out, size_t cap);
 size_t mcx_up_sensor_file(void *h, const char *path, uint8_t *out, size_t cap);
 
 
-/* ---- P5 room (zc: app/RoomServerMesh.cpp + CommonCLI.cpp, scripted target) ---- */
+/* ---- room (zc: app/RoomServerMesh.cpp + CommonCLI.cpp, scripted target) ---- */
 typedef struct mcx_room_config {
   uint8_t self_prv_pub[96];
   const uint8_t *rng;

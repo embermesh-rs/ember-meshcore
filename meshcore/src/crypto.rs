@@ -1,4 +1,4 @@
-//! Hashing, MAC and the peer cipher (DESIGN §3.2, §4).
+//! Hashing, MAC and the peer cipher.
 //!
 //! Byte rules follow upstream `Utils.cpp:53-175`: AES-128-ECB with `secret[0..16]`, last block
 //! zero-padded, then HMAC-SHA256 keyed with all 32 secret bytes over the ciphertext, truncated to

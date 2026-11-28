@@ -1,4 +1,4 @@
-//! Ed25519 identities, X25519 shared secrets and group channels (DESIGN §3.2, §4).
+//! Ed25519 identities, X25519 shared secrets and group channels.
 //!
 //! Private keys use upstream's 64-byte *expanded* layout: `prv[0..32]` is the scalar `a`
 //! (clamped when generated here, arbitrary when imported) and `prv[32..64]` is the nonce prefix.
@@ -193,7 +193,7 @@ const TEST_CLIENT_PUB: [u8; PUB_KEY_SIZE] = [
 ];
 
 impl LocalIdentity {
-    /// The all-zero placeholder of a blank role (P4-DESIGN section 3): not a usable key pair
+    /// The all-zero placeholder of a blank role: not a usable key pair
     /// (signing and key exchange under it are meaningless), replaced by `Mesh::start`. All
     /// bytes are zero, so a role holding it can live in `.bss`.
     pub const BLANK: Self = Self {

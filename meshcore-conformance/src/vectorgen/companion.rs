@@ -944,7 +944,7 @@ fn s_messages() -> Session {
     s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
     // Remote CLI from a contact with flag 0x10 (Rpt1 re-added with it): an upstream companion
     // command runs and the reply goes back over the air; a ZephCore-only one does not; the same
-    // timestamp again (replay); timestamp 0 (decision 52).
+    // timestamp again (replay); timestamp 0 (dropped, as in the repeater).
     s.app(add_contact(
         &r.pk(),
         2,
@@ -1333,7 +1333,7 @@ fn s_cli() -> Session {
 fn s_boot_store() -> Session {
     let mut s = Session::new(
         "boot_store",
-        "contacts loaded from contacts3 at boot (with their adv_blobs): export/share before and after the contact is heard again (decision 51)",
+        "contacts loaded from contacts3 at boot (with their adv_blobs): export/share before and after the contact is heard again",
     );
     let [_a, _r, c, _d] = peers();
     let adv = peer_advert(&c, RTC_BASE - 86_400, 0);
@@ -1359,7 +1359,7 @@ fn s_boot_store() -> Session {
 fn s_vcontact() -> Session {
     let mut s = Session::new(
         "vcontact_default",
-        "ZephCore defaults (v-contact on, clock valid): the v-contact in GET_CONTACTS (decision 71: not ported)",
+        "ZephCore defaults (v-contact on, clock valid): the v-contact in GET_CONTACTS (not ported)",
     );
     s.cfg.vcontact = true;
     s.app(cmd(CMD_APP_START, b"\x03\x00\x00\x00\x00\x00\x00mccli"));
@@ -1515,7 +1515,7 @@ fn s_autoadd() -> Session {
 fn s_queue_full() -> Session {
     let mut s = Session::new(
         "queue_full",
-        "offline queue past 256 entries: channel messages dropped first, then the oldest; sync order after overflow (decision 53 case: the synced message evicted)",
+        "offline queue past 256 entries: channel messages dropped first, then the oldest; sync order after overflow (case: the synced message evicted)",
     );
     let [a, ..] = peers();
     let me = pub_of(&identity());

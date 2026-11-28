@@ -1,5 +1,5 @@
 //! Mesh: payload-type routing, flood/direct forwarding and the [`MeshHandler`] hooks
-//! (upstream `Mesh.cpp`, with ZephCore's fences; DESIGN §3.5).
+//! (upstream `Mesh.cpp`, with ZephCore's fences).
 //!
 //! [`Mesh`] wraps a [`Dispatcher`] and adds the seen-packet table and the local identity. Roles
 //! implement [`MeshHandler`]. Its defaults reproduce upstream `Mesh` and `Dispatcher`, and
@@ -526,7 +526,7 @@ fn read_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// A role's view of the mesh (upstream `Mesh` and `Dispatcher` virtuals, DESIGN §3.5).
+/// A role's view of the mesh (upstream `Mesh` and `Dispatcher` virtuals).
 ///
 /// Every method has a default; the defaults reproduce upstream. The dispatcher-policy hooks
 /// mirror [`DispatchHandler`]; the rest are `Mesh.h:51-167` plus ZephCore's hooks.
@@ -778,7 +778,7 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
         m
     }
 
-    /// An all-zero mesh around `radio` (P4-DESIGN section 3), const so a role can live in
+    /// An all-zero mesh around `radio`, const so a role can live in
     /// `.bss`. Not usable until [`start`](Self::start) has run. Never touches the radio.
     pub const fn blank(radio: R) -> Self {
         Self {

@@ -12,8 +12,8 @@ upstream trees is modified.
 * `src/zephcore.cpp`: the same for ZephCore (`-Dmesh=zc_mesh ...`); ZephCore's own `Packet.cpp`,
   `Identity.cpp`, `Utils.cpp`, `helpers/compat/SHA256.cpp` and Monocypher are compiled unmodified.
   `Utils.cpp`/`SHA256.cpp` call PSA Crypto: `zshim/psa/crypto.h` + `src/psa_shim.cpp` are a host model of the
-  PSA subset they use, backed by rweather (P1 used a hand-written `zc_utils_shim.cpp` instead; removed).
-* P2 harnesses (each one source compiled for both oracles; `-DMCX_ZC` selects ZephCore):
+  PSA subset they use, backed by rweather (an earlier version used a hand-written `zc_utils_shim.cpp` instead; removed).
+* Harnesses (each one source compiled for both oracles; `-DMCX_ZC` selects ZephCore):
   `cfg_harness.cpp` (schema-driven ConfigSerializer + Print printers), `mesh_harness.cpp` (scripted
   Mesh/Dispatcher; ZephCore's `StaticPoolPacketManager.cpp` is `#include`d so its file-static pool can be
   reset per scenario), `kiss_harness.cpp` (KissModem), `helpers_harness.cpp` (TransportKeyStore, RegionMap,

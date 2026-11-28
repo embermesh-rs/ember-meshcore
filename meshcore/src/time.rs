@@ -1,4 +1,4 @@
-//! Clock traits (DESIGN §3.3, `MeshCore.h:98-126`).
+//! Clock traits (upstream `MeshCore.h:98-126`).
 
 /// Monotonic millisecond counter; wraps at `u32::MAX`. Compare with `wrapping_sub`.
 pub trait MillisClock {

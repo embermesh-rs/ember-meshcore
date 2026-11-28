@@ -1,4 +1,4 @@
-// ZephCore room-server oracle (P5 C1). Compiled once, ZephCore only, as library mcx_zc_room.
+// ZephCore room-server oracle. Compiled once, ZephCore only, as library mcx_zc_room.
 //
 // Real code: app/RoomServerMesh.cpp (the whole role: login, posts, push engine, requests,
 // KEEP_ALIVE, remote CLI) and helpers/CommonCLI.cpp (room build: CONFIG_ZEPHCORE_ROLE_ROOM_SERVER),

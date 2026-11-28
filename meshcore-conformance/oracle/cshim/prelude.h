@@ -1,4 +1,4 @@
-// Host stand-ins for the Zephyr surface ZephCore's CommonCLI needs (P3 CLI oracle only).
+// Host stand-ins for the Zephyr surface ZephCore's CommonCLI needs (CLI oracle only).
 #pragma once
 #ifndef IS_ENABLED
 #define IS_ENABLED(value) (value)

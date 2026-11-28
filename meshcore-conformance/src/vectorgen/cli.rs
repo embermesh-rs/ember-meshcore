@@ -547,7 +547,7 @@ pub fn cases() -> Vec<Value> {
             ),
         );
     }
-    // P5c: the replies that depend on board/radio state, with that state set (restarts 7, shutdown
+    // The replies that depend on board/radio state, with that state set (restarts 7, shutdown
     // 'L'/'U'/legacy-unknown, a cad.stats text that fits locally, a long one that is cut remotely).
     let cad_short = "a:on o:0 pk:20(b20/4s) sp:0.0/0% bc:15% probe:n/a\n*+0(20) 0p 0b 0f 0t 0%";
     let cad_long = format!("{}\n{}", "x".repeat(150), "y".repeat(60));

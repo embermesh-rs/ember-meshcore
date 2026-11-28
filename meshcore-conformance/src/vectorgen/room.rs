@@ -1,4 +1,4 @@
-//! P5 room suite: transcripts of ZephCore's real `RoomServerMesh` (app/RoomServerMesh.cpp, helpers/CommonCLI.cpp
+//! Room suite: transcripts of ZephCore's real `RoomServerMesh` (app/RoomServerMesh.cpp, helpers/CommonCLI.cpp
 //! room build) over a scripted target (`oracle/src/room_harness.cpp`). Same model as `sensor.rs`: one scripted node,
 //! timed inputs (received frames, local CLI lines), every radio TX and CLI reply recorded; inputs that depend on
 //! outputs (the ACK for a pushed post) are computed from the live run. Timestamps the clients send are the node's
@@ -10,7 +10,7 @@ use crate::ffi_p5::{Room, RoomConfig};
 use serde_json::{Value, json};
 
 /// Suite description.
-pub const DESCRIPTION: &str = "P5 room-server transcripts from ZephCore RoomServerMesh (login guest/admin/replay/limiter, posts and ACKs, push engine, requests, KEEP_ALIVE, remote CLI, local CLI, ACL file bytes)";
+pub const DESCRIPTION: &str = "Room-server transcripts from ZephCore RoomServerMesh (login guest/admin/replay/limiter, posts and ACKs, push engine, requests, KEEP_ALIVE, remote CLI, local CLI, ACL file bytes)";
 
 /// Provenance.
 pub const SOURCES: Sources = Sources {
@@ -568,7 +568,7 @@ fn r5(out: &mut Vec<Value>) {
     );
 }
 
-/// R6: the places the Rust role is stricter than ZephCore (D114).
+/// R6: the places the Rust role is stricter than ZephCore (clock floor, replay checks, empty admin password).
 fn r6(out: &mut Vec<Value>) {
     let mut l = Lab::new("r6");
     let (a, g, _x) = lab_clients();

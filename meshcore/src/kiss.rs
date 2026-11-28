@@ -1,4 +1,4 @@
-//! KISS codec for the MeshCore KISS modem (DESIGN 3.7; `examples/kiss_modem/KissModem.{h,cpp}`,
+//! KISS codec for the MeshCore KISS modem (`examples/kiss_modem/KissModem.{h,cpp}`,
 //! `docs/kiss_modem_protocol.md`).
 //!
 //! Only framing and the command/response constants live here. The modem state machine (CSMA,

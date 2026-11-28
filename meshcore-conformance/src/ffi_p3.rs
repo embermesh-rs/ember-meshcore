@@ -1,4 +1,4 @@
-//! P3 additions to the oracle C ABI (`oracle/include/mcx.h`, "P3") and safe wrappers.
+//! ZephCore prefs, base64 and companion additions to the oracle C ABI (`oracle/include/mcx.h`) and safe wrappers.
 
 use std::os::raw::c_int;
 

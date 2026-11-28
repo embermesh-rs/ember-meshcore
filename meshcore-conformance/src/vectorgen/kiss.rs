@@ -1,4 +1,4 @@
-//! P5 KISS suite: sessions beyond `framing.json`'s 28, run on both real `KissModem` classes
+//! KISS suite: sessions beyond `framing.json`'s 28, run on both real `KissModem` classes
 //! (upstream `examples/kiss_modem`, ZephCore `app/KissModem`): crypto commands at the frame limit,
 //! KEY_EXCHANGE with valid and invalid peer points, SET_RADIO / SET_TX_POWER bounds, GET_CURRENT_RSSI,
 //! CSMA corner cases, oversize DATA, LBT refusal until the wait bound, RX during TX, host
@@ -10,7 +10,7 @@ use crate::ffi::{Oracle, up_encrypt_then_mac};
 use serde_json::{Value, json};
 
 /// Suite description.
-pub const DESCRIPTION: &str = "P5 KISS modem sessions beyond framing.json: crypto at the frame limit, KEY_EXCHANGE valid/invalid points, radio and TX power bounds, RSSI, CSMA corners, LBT until the bound, RX during TX, back-pressure (the real KissModem classes over a scripted serial line, radio and clock)";
+pub const DESCRIPTION: &str = "KISS modem sessions beyond framing.json: crypto at the frame limit, KEY_EXCHANGE valid/invalid points, radio and TX power bounds, RSSI, CSMA corners, LBT until the bound, RX during TX, back-pressure (the real KissModem classes over a scripted serial line, radio and clock)";
 
 /// Provenance.
 pub const SOURCES: Sources = Sources {

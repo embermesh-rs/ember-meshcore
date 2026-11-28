@@ -1,4 +1,4 @@
-//! Serial `'<'`/`'>'` frame codec (DESIGN 3.7; `ArduinoSerialInterface.cpp:24-73`).
+//! Serial `'<'`/`'>'` frame codec.
 //!
 //! Host to node: `'<'`, length (u16 LE), payload. Node to host: `'>'`, length (u16 LE), payload.
 //! Frames longer than [`MAX_FRAME_SIZE`] are accepted on input and truncated to their first

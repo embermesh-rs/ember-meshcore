@@ -1,4 +1,4 @@
-//! P3: ChatMesh-side vectors.
+//! ChatMesh-side vectors.
 //!
 //! * `helpers.json` `ack_hash`: the expected ACK of a text message (`BaseChatMesh::composeMsgPacket`
 //!   construction: SHA-256(ts ‖ attempt&3 ‖ text, sender pub)[..4]). The vector's `pub_key` is the

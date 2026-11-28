@@ -1,4 +1,4 @@
-//! Core ↔ radio port (DESIGN §3.4). Called only from the mesh task; never blocks.
+//! Core ↔ radio port. Called only from the mesh task; never blocks.
 
 use crate::consts::MAX_TRANS_UNIT;
 

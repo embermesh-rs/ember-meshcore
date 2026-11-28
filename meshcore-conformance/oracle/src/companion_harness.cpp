@@ -1,4 +1,4 @@
-// ZephCore companion oracle (P3). Compiled once, ZephCore only, as library mcx_zc_companion.
+// ZephCore companion oracle. Compiled once, ZephCore only, as library mcx_zc_companion.
 //
 // Real code: app/CompanionMesh.cpp, app/VContact.cpp, helpers/BaseChatMesh.cpp,
 // helpers/MeshTimeSync.cpp, helpers/CommonCLI.cpp (companion build: ZEPHCORE_COMPANION), on top of
@@ -14,7 +14,7 @@
 //   * the boot sequence of src/main_companion.cpp (transcribed): initNodePrefs, the GPS-interval
 //     override, offgridNormalize, contacts and channels loaded, the Public channel on first boot,
 //     the identity, the default node name, callbacks, begin();
-//   * companion_cli_exec without the v-contact and power-policy commands (not in P3 scope), over a
+//   * companion_cli_exec without the v-contact and power-policy commands (out of scope here), over a
 //     CommonCLICallbacks shell transcribed from app/CompanionCLI.h with the radio-driver calls
 //     stubbed (no adaptive CAD, no FEM, no side detectors);
 //   * the main loop of mesh_event_loop reduced to one pass per scripted millisecond: inbound app
@@ -460,7 +460,7 @@ extern "C" size_t mcx_zc_companion_session(const mcx_comp_config *cfg, const mcx
   initNodePrefs(&m.prefs);
   m.prefs.gps_interval = CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC;
   s->store.loadPrefs(m.prefs);
-  m.prefs.v_contact_enabled = cfg->vcontact ? 1 : 0;  // harness: P3 sessions run without it
+  m.prefs.v_contact_enabled = cfg->vcontact ? 1 : 0;  // harness: sessions run without it
   if (mesh::offgridNormalize(m.prefs)) s->store.savePrefs(m.prefs);
   s->store.loadContacts(&m);
   s->store.loadChannels(&m);

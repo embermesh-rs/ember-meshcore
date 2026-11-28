@@ -38,7 +38,7 @@
 //!
 //! # Not ported
 //!
-//! `ACTION_MANUAL_HOLD` (DESIGN §8), `setCADEnabled`/`resetAGC` (not on the frozen
+//! `ACTION_MANUAL_HOLD`, `setCADEnabled`/`resetAGC` (not on the frozen
 //! [`Radio`] trait; AGC hygiene belongs to [`Radio::maintenance`]), and ZephCore's CAD-offset
 //! persistence (radio control, outside the [`Radio`] trait).
 
@@ -80,7 +80,7 @@ pub const RADIO_STALL_THRESHOLD_MS: u32 = 8_000;
 /// upstream has none.
 pub const MIN_TX_TIMEOUT_MS: u32 = 300;
 
-/// Clocks and randomness lent to the mesh for one call (DESIGN §3.5).
+/// Clocks and randomness lent to the mesh for one call.
 pub struct Env<'a> {
     /// Monotonic millisecond clock.
     pub ms: &'a dyn MillisClock,
@@ -620,7 +620,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         d
     }
 
-    /// An all-zero dispatcher around `radio` (P4-DESIGN section 3): every counter 0, every
+    /// An all-zero dispatcher around `radio`: every counter 0, every
     /// option `None`. Not usable until [`start`](Self::start) has run. Never touches the radio.
     pub const fn blank(radio: R) -> Self {
         Self {
@@ -1769,7 +1769,7 @@ mod tests {
         assert_eq!(f.free(), 32);
     }
 
-    /// Refusal arrives as `TxOutcome::LbtRefused` (DESIGN §3.4) and is collected in the same
+    /// Refusal arrives as `TxOutcome::LbtRefused` and is collected in the same
     /// poll, so the timeline matches ZephCore's synchronous refusal.
     #[test]
     fn unit_dispatch_003_driver_refusal_preserves_priority_schedule_and_accounting() {
@@ -1936,7 +1936,7 @@ mod tests {
         assert_eq!(f.free(), 32);
     }
 
-    /// The `ACTION_MANUAL_HOLD` half is not ported (DESIGN §8 cuts it).
+    /// The `ACTION_MANUAL_HOLD` half is not ported.
     #[test]
     fn unit_dispatch_010_delayed_retransmit_retains_correct_ownership() {
         let mut f = zc(0);

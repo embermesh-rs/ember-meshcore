@@ -1,5 +1,4 @@
-//! ChatMesh: port of upstream `BaseChatMesh` with `ContactInfo` and `ChannelDetails`
-//! (W4c; DESIGN §3.5).
+//! ChatMesh: port of upstream `BaseChatMesh` with `ContactInfo` and `ChannelDetails`.
 //!
 //! [`ChatMesh`] owns a [`ChatHandler`] (what a role overrides in C++), the contact and channel
 //! tables, and implements [`MeshHandler`], so it plugs into [`crate::mesh::Mesh`]. Every
@@ -1384,8 +1383,7 @@ impl<H: ChatHandler, const C: usize, const CH: usize> ChatMesh<H, C, CH> {
     /// A chat engine with empty tables. Contact secrets are computed from the identity the
     /// mesh passes in, and dropped if that identity changes.
     ///
-    /// `const`, and all-zero whenever `handler` is, so a role can live in `.bss`
-    /// (P4-DESIGN section 3).
+    /// `const`, and all-zero whenever `handler` is, so a role can live in `.bss`.
     pub const fn new(handler: H) -> Self {
         const { assert!(C > MAX_ANON_CONTACTS, "C must leave room for real contacts") };
         Self {

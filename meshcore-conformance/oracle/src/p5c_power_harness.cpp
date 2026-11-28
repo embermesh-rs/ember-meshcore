@@ -1,4 +1,4 @@
-// P5c: ZephCore PowerPolicy::handleCommand (text extracted verbatim from app/PowerPolicy.cpp by
+// ZephCore PowerPolicy::handleCommand (text extracted verbatim from app/PowerPolicy.cpp by
 // tests/p3_cli.rs into `pp_extract.inc`) and zephcore_shutdown_reason_str (adapters/board/zephyr_poweroff.c,
 // `sd_extract.inc`). Host-only test program; not part of the oracle library.
 //   stdin line "P <mv> <command as hex>"  -> "<handled> <mv_after> <set_after> <reply hex>"

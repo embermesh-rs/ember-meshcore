@@ -1,4 +1,4 @@
-//! P2 additions to the oracle C ABI (`oracle/include/mcx.h`, "P2 additions") and safe wrappers.
+//! Additions to the oracle C ABI (`oracle/include/mcx.h`, "Additions") and safe wrappers.
 //!
 //! Every wrapper takes an [`Oracle`] and dispatches to the `mcx_up_*` or `mcx_zc_*` symbol.
 

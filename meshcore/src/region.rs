@@ -131,7 +131,7 @@ impl<const N: usize> RegionMap<N> {
         m
     }
 
-    /// An all-zero map for a blank role in `.bss` (P4-DESIGN section 3): no regions and a
+    /// An all-zero map for a blank role in `.bss`: no regions and a
     /// nameless wildcard. [`init`](Self::init) turns it into [`new`](Self::new).
     pub const fn blank() -> Self {
         Self {

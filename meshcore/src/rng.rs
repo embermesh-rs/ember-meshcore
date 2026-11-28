@@ -1,4 +1,4 @@
-//! Random number source (DESIGN §3.3).
+//! Random number source.
 
 /// Random byte source. MUST be a CSPRNG on hardware: identity seeds come from it.
 pub trait Rng {
@@ -20,7 +20,7 @@ pub trait Rng {
 /// Marker for a [`Rng`] fit for key generation.
 ///
 /// Implementing it is a promise that the source is a CSPRNG seeded from hardware entropy that has
-/// been confirmed available (e.g. the RF-on condition on ESP32-S3, DESIGN §4 RNG row). Jitter-only
+/// been confirmed available (e.g. the RF-on condition on ESP32-S3). Jitter-only
 /// sources must implement [`Rng`] alone so they cannot reach [`LocalIdentity::generate`].
 ///
 /// [`LocalIdentity::generate`]: crate::identity::LocalIdentity::generate

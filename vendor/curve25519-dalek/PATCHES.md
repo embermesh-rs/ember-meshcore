@@ -4,9 +4,9 @@ crates.io `curve25519-dalek` 5.0.0 (SHA-256 `b5eed333089e2e1c1ac8c6c0398e5e2497b
 copied unchanged except for the changes below. Wired in through `[patch.crates-io]` in the
 ember-meshcore workspace, and from the `embermesh` firmware repo (its workspace, `fw-nrf` and
 `fw-nrf/host-tests`) through this repository's path, so the host tests, the conformance suites and
-the firmware resolve the same source (D172).
+the firmware resolve the same source.
 
-## 1. Scalar multiply and reduce call the shared `montgomery_mul` (P7b, D172)
+## 1. Scalar multiply and reduce call the shared `montgomery_mul`
 
 Size only: -5.7 KB of flash on every nRF52 image. No behaviour change: the same operations in the
 same order, no new branches and no new secret-dependent memory access.

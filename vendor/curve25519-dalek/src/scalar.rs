@@ -1158,7 +1158,7 @@ impl Scalar {
     #[allow(non_snake_case)]
     fn reduce(&self) -> Scalar {
         let x = self.unpack();
-        // P7b: `montgomery_mul` is `montgomery_reduce(mul_internal(..))`, one shared copy (PATCHES.md).
+        // `montgomery_mul` is `montgomery_reduce(mul_internal(..))`, one shared copy (PATCHES.md).
         UnpackedScalar::montgomery_mul(&x, &constants::R).pack()
     }
 
@@ -1414,7 +1414,7 @@ pub const fn clamp_integer(mut bytes: [u8; 32]) -> [u8; 32] {
 pub(crate) mod test {
     use super::*;
 
-    /// P7b: `reduce` is the upstream `montgomery_reduce(mul_internal(x, R))` (any backend).
+    /// `reduce` is the upstream `montgomery_reduce(mul_internal(x, R))` (any backend).
     #[test]
     fn reduce_matches_inlined_upstream_formula() {
         let mut state = 0x243f_6a88_85a3_08d3u64;

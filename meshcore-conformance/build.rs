@@ -271,7 +271,7 @@ mod oracle {
         }
         b.compile("mcx_zc");
 
-        // ---- P5: upstream sensor: examples/simple_sensor SensorMesh.cpp + TimeSeriesData.cpp + the example's
+        // ---- upstream sensor: examples/simple_sensor SensorMesh.cpp + TimeSeriesData.cpp + the example's
         // own MyMesh class (extracted from main.cpp), nRF52 build, over oracle/sshim (target.h, RTClib,
         // Adafruit_LittleFS, CayenneLPP). A third copy of the upstream mesh classes under the `us_` rename so
         // that its CayenneLPP / FILESYSTEM differ from the `up_` build's without an ODR clash. ----
@@ -344,7 +344,7 @@ mod oracle {
         }
         b.compile("mcx_up_sensor");
 
-        // ---- P3: ZephCore prefs.json (helpers/PrefsJson.cpp, real), nRF52 build defaults ----
+        // ---- ZephCore prefs.json (helpers/PrefsJson.cpp, real), nRF52 build defaults ----
         // Same renames as mcx_zc so ConfigSerializer/Stream/Utils resolve to the ZephCore copies.
         let mut b = cc::Build::new();
         common(&mut b);
@@ -364,7 +364,7 @@ mod oracle {
             .file(zcp.join("helpers/PrefsJson.cpp"));
         b.compile("mcx_zc_prefs");
 
-        // ---- P3: ZephCore repeater CLI: helpers/CommonCLI.cpp (real) + RepeaterMesh members (text
+        // ---- ZephCore repeater CLI: helpers/CommonCLI.cpp (real) + RepeaterMesh members (text
         // extracted from app/RepeaterMesh.cpp), over oracle/cshim (host Zephyr stand-ins, board model) ----
         let rep_cpp = fs::read_to_string(zcp.join("app/RepeaterMesh.cpp")).unwrap();
         let rep_h = fs::read_to_string(zcp.join("app/RepeaterMesh.h")).unwrap();
@@ -429,7 +429,7 @@ mod oracle {
             .file(zcp.join("helpers/CommonCLI.cpp"));
         b.compile("mcx_zc_cli");
 
-        // ---- P3: ZephCore companion: app/CompanionMesh.cpp, app/VContact.cpp,
+        // ---- ZephCore companion: app/CompanionMesh.cpp, app/VContact.cpp,
         // helpers/BaseChatMesh.cpp, helpers/MeshTimeSync.cpp, helpers/CommonCLI.cpp (companion build)
         // and src/StaticPoolPacketManager.cpp (#included by the harness), all real, over oracle/ccshim
         // + oracle/cshim. Names the CLI oracle also defines are renamed `zcc_` here. ----
@@ -524,7 +524,7 @@ mod oracle {
         }
         b.compile("mcx_zc_companion");
 
-        // ---- P5: ZephCore room server: app/RoomServerMesh.cpp, helpers/CommonCLI.cpp (room build),
+        // ---- ZephCore room server: app/RoomServerMesh.cpp, helpers/CommonCLI.cpp (room build),
         // helpers/MeshTimeSync.cpp, real, over oracle/rshim (LoRaRadio, lora.h, devicetree.h) + ccshim +
         // cshim. A third copy of the role-level classes under `zcr_` names so that it links beside the
         // repeater CLI and companion oracles. ----

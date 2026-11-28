@@ -1,5 +1,4 @@
-//! ConfigSerializer engine with Arduino float printing (DESIGN 3.6;
-//! `src/helpers/ConfigSerializer.{h,cpp}`).
+//! ConfigSerializer engine with Arduino float printing (`src/helpers/ConfigSerializer.{h,cpp}`).
 //!
 //! A schema describes its fields once in [`ConfigSchema::structure`]; [`save`] runs it against a
 //! writer visitor and [`load`] re-runs it once per parsed value against a reader visitor, exactly

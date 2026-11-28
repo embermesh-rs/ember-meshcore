@@ -60,8 +60,7 @@ impl<const N: usize> PacketPool<N> {
         pool
     }
 
-    /// An all-zero pool with an empty free list, for a `const`/`.bss` blank (P4-DESIGN section
-    /// 3). Not usable until [`init`](Self::init) has run. `N` must be 1..=255.
+    /// An all-zero pool with an empty free list, for a `const`/`.bss` blank . Not usable until [`init`](Self::init) has run. `N` must be 1..=255.
     pub const fn blank() -> Self {
         const { assert!(N >= 1 && N <= 255, "pool size must fit a u8 handle") };
         Self {

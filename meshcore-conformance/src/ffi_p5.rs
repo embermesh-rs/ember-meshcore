@@ -1,4 +1,4 @@
-//! P5 additions to the oracle C ABI (`oracle/include/mcx.h`, "P5 sensor") and safe wrappers.
+//! Sensor and room additions to the oracle C ABI (`oracle/include/mcx.h`) and safe wrappers.
 
 use serde_json::Value;
 use std::ffi::{CString, c_char, c_void};

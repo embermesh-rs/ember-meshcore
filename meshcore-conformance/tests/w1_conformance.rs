@@ -7,12 +7,12 @@
 //! [`ALLOW`], a list of named, explained, deliberate divergences. An allow-list entry that no longer
 //! diverges also fails (stale entry), so the list cannot silently grow or rot.
 //!
-//! Which oracle each area is meant to match (from DESIGN §3.1/§3.2/§4 and the engineers' reports):
+//! Which oracle each area is meant to match (from the design and the engineers' reports):
 //! * packet `read_from`: ZephCore bounds. Upstream `oob_read` cases have no value: Rust must reject
 //!   without panicking.
 //! * packet hash: upstream (TRACE mixes `path_len` as LE u16). ZephCore's 1-byte form is allow-listed.
 //! * identity keygen/sign/import: upstream/orlp, including the `ge_scalarmult_base` bit-255 quirk.
-//! * verify: decided in W1b: ed25519-dalek `verify_strict` (rejects S >= L and small-order A/R).
+//! * verify: ed25519-dalek `verify_strict` (rejects S >= L and small-order A/R).
 //!   Mismatches are allow-listed under `VERIFY_STRICT_*`; `verify_strictness_table` prints them.
 //! * ECDH: orlp, except off-curve peers and all-zero results -> `None` (intentional).
 //! * storage/import: Rust rejects bad lengths and mismatched pub/prv blobs (also for 96-byte
@@ -52,7 +52,7 @@ const ALLOW: &[Allow] = &[
         name: HASH_ZC,
         reason: "Packet::packet_hash follows upstream (TRACE path_len hashed as LE u16, i.e. \
                  path_len || 0x00). ZephCore hashes path_len as 1 byte. Known divergence between \
-                 the oracles; the Rust targets upstream (DESIGN §3.1).",
+                 the oracles; the Rust targets upstream.",
         entries: &[
             ("packet/hash/013-t9-pl00@zephcore", "hash"),
             ("packet/hash/014-t9-pl01@zephcore", "hash"),
@@ -131,7 +131,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         name: "ECDH_OFF_CURVE_NONE",
-        reason: "Intentional (DESIGN §4 ECDH row): LocalIdentity::shared_secret returns None for a \
+        reason: "Intentional: LocalIdentity::shared_secret returns None for a \
                  peer key that does not decode to a curve point; orlp computes a twist-point value.",
         entries: &[
             ("identity/ecdh/018-seed-a-offcurve0", "secret"),
@@ -210,7 +210,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         name: "VERIFY_STRICT_S_GE_L",
-        reason: "Decided (W1b, cryptographer + PM approved): Identity::verify uses ed25519-dalek \
+        reason: "Intentional: Identity::verify uses ed25519-dalek \
                  verify_strict, which rejects S >= L. Upstream rweather accepts S + kL; ZephCore \
                  Monocypher rejects (Rust matches ZephCore on these).",
         entries: &[
@@ -242,7 +242,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         name: "VERIFY_STRICT_SMALL_ORDER",
-        reason: "Decided (W1b, approved): verify_strict rejects small-order (torsion) A or R. All \
+        reason: "Intentional: verify_strict rejects small-order (torsion) A or R. All \
                  entries have a small-order A (checked independently: [8]A = identity). Monocypher \
                  (cofactored) accepts many; rweather accepts some (incl. non-canonical encodings). \
                  Includes oracle signatures under A = identity (imported scalar 0 or L).",
@@ -449,7 +449,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         name: "ECDH_ALL_ZERO_NONE",
-        reason: "Decided (W1b, approved): LocalIdentity::shared_secret returns None when the X25519 \
+        reason: "Intentional: LocalIdentity::shared_secret returns None when the X25519 \
                  result is all-zero (small-order / torsion peer, incl. non-canonical y = p, p + 1). \
                  orlp returns the all-zero secret. Every entry's vector has secret_is_zero = true.",
         entries: &[
@@ -803,7 +803,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         name: "IMPORT96_KEY_MISMATCH",
-        reason: "Decided (W1b, approved): 96-byte LocalIdentity::import refuses (KeyMismatch) a blob \
+        reason: "Intentional: 96-byte LocalIdentity::import refuses (KeyMismatch) a blob \
                  whose pub is not the one derived from prv. Upstream readFrom(src, 96) trusts the \
                  given pub (including a swapped pub||prv blob).",
         entries: &[

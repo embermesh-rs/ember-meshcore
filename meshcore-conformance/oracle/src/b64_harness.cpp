@@ -1,4 +1,4 @@
-// Upstream channel-PSK base64 decoding (P3): densaugeo/base64 1.4.0 `base64.hpp`, vendored unmodified in
+// Upstream channel-PSK base64 decoding: densaugeo/base64 1.4.0 `base64.hpp`, vendored unmodified in
 // oracle/third_party/densaugeo-base64, built as upstream builds it (no BASE64_URL). The call is the one in
 // BaseChatMesh::addChannel: decode_base64(psk, strlen(psk), secret).
 #include <string.h>

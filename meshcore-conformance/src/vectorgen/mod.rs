@@ -227,7 +227,7 @@ impl Meta {
     }
 
     /// As [`Meta::render`], with suite-specific source files added to `sources_sha256` (after the
-    /// common list, so the P1 suites, which add none, keep their digests).
+    /// common list, so the suites that add none keep their digests).
     pub fn render_with(
         &self,
         suite: &str,
@@ -249,7 +249,7 @@ impl Meta {
     }
 }
 
-/// Extra provenance for a P2 suite: source files (relative to the upstream / ZephCore roots) folded
+/// Extra provenance for a suite: source files (relative to the upstream / ZephCore roots) folded
 /// into `sources_sha256`, and an optional replacement for the `project` text.
 #[derive(Default)]
 pub struct Sources {

@@ -371,7 +371,7 @@ impl Scalar29 {
     /// Compute `a * b` (mod l).
     #[inline(never)]
     pub fn mul(a: &Scalar29, b: &Scalar29) -> Scalar29 {
-        // P7b: the same two Montgomery multiplications, through the shared `montgomery_mul`
+        // The same two Montgomery multiplications, through the shared `montgomery_mul`
         // instead of inlined copies (see PATCHES.md).
         Scalar29::montgomery_mul(&Scalar29::montgomery_mul(a, b), &constants::RR)
     }
@@ -417,7 +417,7 @@ impl Scalar29 {
 mod test {
     use super::*;
 
-    /// P7b: `mul` is the upstream composition `reduce(mul_internal(reduce(mul_internal(a, b)), RR))`,
+    /// `mul` is the upstream composition `reduce(mul_internal(reduce(mul_internal(a, b)), RR))`,
     /// so the patched version (two `montgomery_mul` calls) must match it limb for limb.
     #[test]
     fn mul_matches_inlined_upstream_formula() {

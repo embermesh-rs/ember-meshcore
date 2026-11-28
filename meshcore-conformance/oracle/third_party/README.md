@@ -35,7 +35,7 @@ and AES-128 do not use it).
 
 The base64 decoder upstream MeshCore uses for channel PSKs (`BaseChatMesh::addChannel`,
 `#include <base64.hpp>`), pinned as `densaugeo/base64 @ ~1.4.0` in upstream `variants/*/platformio.ini`.
-Downloaded with the user's approval (P3).
+Downloaded for the conformance oracle.
 
 | | |
 |---|---|

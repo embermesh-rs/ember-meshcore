@@ -1,4 +1,4 @@
-//! P5 sensor suite: transcripts of the upstream `examples/simple_sensor` (the real `SensorMesh` and
+//! Sensor suite: transcripts of the upstream `examples/simple_sensor` (the real `SensorMesh` and
 //! the example's `MyMesh`, nRF52 build, scripted target; `oracle/src/sensor_harness.cpp`). Each case is
 //! one scripted node: boot, then timed inputs (received frames, board changes, local CLI lines), with
 //! every radio TX and CLI reply the oracle produced. Inputs that depend on outputs (an ACK for an alert)
@@ -14,7 +14,7 @@ use crate::ffi_p5::{Sensor, SensorConfig};
 use serde_json::{Value, json};
 
 /// Suite description.
-pub const DESCRIPTION: &str = "P5 sensor transcripts from upstream examples/simple_sensor (SensorMesh + MyMesh over a scripted nRF52 target): login, telemetry, AVG_MIN_MAX, subscriptions, alerts with ACKs, CLI replies";
+pub const DESCRIPTION: &str = "Sensor transcripts from upstream examples/simple_sensor (SensorMesh + MyMesh over a scripted nRF52 target): login, telemetry, AVG_MIN_MAX, subscriptions, alerts with ACKs, CLI replies";
 
 /// Provenance.
 pub const SOURCES: Sources = Sources {
@@ -481,7 +481,7 @@ fn s4(out: &mut Vec<Value>) {
     );
 }
 
-/// S5: a board with no battery reading: Rust omits voltage, alerts and series (D101); the oracle reads 0 V.
+/// S5: a board with no battery reading: Rust omits voltage, alerts and series; the oracle reads 0 V.
 fn s5(out: &mut Vec<Value>) {
     let mut l = Lab::new("s5", 4000);
     l.read_hot = true;
@@ -531,7 +531,7 @@ fn s6(out: &mut Vec<Value>) {
     case(
         out,
         "sensor/s6-no-forward",
-        "S6: a flood advert heard before and after `set repeat on`: upstream forwards the second, the Rust sensor never forwards (D99)",
+        "S6: a flood advert heard before and after `set repeat on`: upstream forwards the second, the Rust sensor never forwards",
         l.finish(70_000),
     );
 }

@@ -1,4 +1,4 @@
-// ZephCore repeater CLI oracle (P3). Compiled once, ZephCore only.
+// ZephCore repeater CLI oracle. Compiled once, ZephCore only.
 //
 // Real code: helpers/CommonCLI.cpp (unmodified), and these RepeaterMesh members, whose text build.rs
 // extracts from app/RepeaterMesh.cpp into zc_cli_repeater.inc: NeighbourInfo, simple_sort,
@@ -7,7 +7,7 @@
 //
 // Harness (not ZephCore code): the `RepeaterMesh` shell below holding the members those functions
 // use, a fixed board / RTC / radio / packet-manager model, and host stubs for the Zephyr, GPS, LED
-// and UI functions CommonCLI calls (oracle/cshim). Features out of P3 scope are configured as
+// and UI functions CommonCLI calls (oracle/cshim). Features outside the repeater CLI's scope are configured as
 // compiled out: no display, no Wi-Fi/BLE OTA, no mem/power/loop-wake stats, no MeshTimeSync, no GPS
 // module (SensorManager without GPS), adaptive CAD at the base Radio defaults.
 //
@@ -86,7 +86,7 @@ extern "C" void zephcore_leds_set_radio_mode(uint8_t m) { (void)m; effect("leds_
 extern "C" void zephcore_leds_set_hb_mode(uint8_t m) { (void)m; effect("leds_hb"); }
 extern "C" void zephcore_led_set_brightness_pct(uint8_t p) { (void)p; effect("led_brightness"); }
 static bool g_input_flipped = false;
-// P5c: board/radio state the CLI reads (defaults = the original fixture: restarts 0, shutdown None, no cad.stats).
+// Board/radio state the CLI reads (defaults = the original fixture: restarts 0, shutdown None, no cad.stats).
 static uint32_t g_dc_restarts = 0;
 static uint8_t g_shutdown_reason = 0;
 static std::string g_cad_text;  // empty: formatCadStatus returns 0 ("not available")
@@ -372,7 +372,7 @@ extern "C" size_t mcx_zc_cli_session(const uint8_t self_prv_pub[96], const uint8
   return s.size();
 }
 
-// P5c: sets the board/radio state of the sessions that follow (restarts, shutdown code, cad.stats text;
+// Sets the board/radio state of the sessions that follow (restarts, shutdown code, cad.stats text;
 // NULL/"" = unavailable). `mcx_zc_cli_ext(0, 0, NULL)` restores the defaults.
 extern "C" void mcx_zc_cli_ext(uint32_t dc_restarts, uint8_t shutdown_reason, const char *cad_text) {
   g_dc_restarts = dc_restarts;

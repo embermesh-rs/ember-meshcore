@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["meshcore", "meshcore-conformance"]
 
-# The vendored curve25519-dalek 5.0.0, shared with the firmware repo (`embermesh`, P7b D172), so the crypto
+# The vendored curve25519-dalek 5.0.0, shared with the firmware repo (`embermesh`), so the crypto
 # vectors and conformance suites run the patched scalar code. See its PATCHES.md.
 [patch.crates-io]
 curve25519-dalek = { path = "vendor/curve25519-dalek" }
