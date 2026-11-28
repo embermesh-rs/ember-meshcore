@@ -1,0 +1,397 @@
+//! Fixed-capacity packet pool and outbound queue (`StaticPoolPacketManager`).
+//!
+//! Packets live in the pool; callers hold a linear [`PacketHandle`] that must be queued,
+//! freed, or handed on. Times are wrapping `u32` ms compared with `wrapping_sub`
+//! (ZephCore `StaticPoolPacketManager.cpp`, `(int32_t)(sched - now) > 0`).
+//!
+//! Not ported: the inbound queue (ZephCore has no RX delay) and eviction on a full send
+//! queue (ZephCore `queueOutbound`): the queue holds as many entries as the pool has
+//! packets and handles are unique, so it cannot overflow.
+
+use heapless::Vec;
+
+use crate::packet::Packet;
+
+/// Owning reference to one packet slot in a [`PacketPool`].
+///
+/// Not `Clone` or `Copy`: every handle must be queued or freed.
+#[must_use = "a PacketHandle must be sent or released, or its pool slot leaks"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct PacketHandle(u8);
+
+impl PacketHandle {
+    /// Slot index, for logging and tests.
+    pub fn index(&self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    slot: u8,
+    priority: u8,
+    scheduled_for: u32,
+}
+
+/// `N` packets (at most 255) plus a priority queue of outbound handles.
+#[derive(Debug)]
+pub struct PacketPool<const N: usize = 32> {
+    packets: [Packet; N],
+    free: Vec<u8, N>,
+    outbound: Vec<Entry, N>,
+}
+
+impl<const N: usize> Default for PacketPool<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// True if `sched` is still in the future relative to `now` (wrapping).
+fn is_future(sched: u32, now: u32) -> bool {
+    (sched.wrapping_sub(now) as i32) > 0
+}
+
+impl<const N: usize> PacketPool<N> {
+    /// A pool with every packet free. `N` must be 1..=255.
+    pub fn new() -> Self {
+        let mut pool = Self::blank();
+        pool.init();
+        pool
+    }
+
+    /// An all-zero pool with an empty free list, for a `const`/`.bss` blank (P4-DESIGN section
+    /// 3). Not usable until [`init`](Self::init) has run. `N` must be 1..=255.
+    pub const fn blank() -> Self {
+        const { assert!(N >= 1 && N <= 255, "pool size must fit a u8 handle") };
+        Self {
+            packets: [const { Packet::new() }; N],
+            free: Vec::new(),
+            outbound: Vec::new(),
+        }
+    }
+
+    /// Frees every packet and empties the outbound queue, in place. Slot 0 is allocated first.
+    pub fn init(&mut self) {
+        self.free.clear();
+        self.outbound.clear();
+        // Push in reverse so slot 0 is allocated first.
+        for i in (0..N).rev() {
+            // Fits in u8 by the assertion in `blank`; capacity N holds all N slots.
+            let _ = self.free.push(i as u8);
+        }
+    }
+
+    /// Takes a free packet, reset to [`Packet::new`] (`allocNew`).
+    pub fn alloc(&mut self) -> Option<PacketHandle> {
+        let slot = self.free.pop()?;
+        self.packets[usize::from(slot)] = Packet::new();
+        Some(PacketHandle(slot))
+    }
+
+    /// Returns a packet to the pool (`free`).
+    pub fn free(&mut self, h: PacketHandle) {
+        debug_assert!(!self.free.contains(&h.0), "slot freed twice");
+        debug_assert!(
+            !self.outbound.iter().any(|e| e.slot == h.0),
+            "freed a queued slot"
+        );
+        let pushed = self.free.push(h.0);
+        // Only fails for a handle from another pool.
+        debug_assert!(pushed.is_ok(), "free list full: foreign handle");
+    }
+
+    /// Shared access to a packet.
+    pub fn get(&self, h: &PacketHandle) -> &Packet {
+        &self.packets[usize::from(h.0)]
+    }
+
+    /// Mutable access to a packet.
+    pub fn get_mut(&mut self, h: &PacketHandle) -> &mut Packet {
+        &mut self.packets[usize::from(h.0)]
+    }
+
+    /// Queues a packet for sending at `scheduled_for` (`queueOutbound`); lower
+    /// `priority` numbers go first.
+    pub fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
+        debug_assert!(!self.free.contains(&h.0), "queued a free slot");
+        let pushed = self.outbound.push(Entry {
+            slot: h.0,
+            priority,
+            scheduled_for,
+        });
+        // Only fails for a handle from another pool.
+        debug_assert!(pushed.is_ok(), "outbound queue full: foreign handle");
+    }
+
+    /// Removes and returns the due packet with the lowest priority number, earliest queued
+    /// first among ties (`PacketQueue::get`), together with its priority so the caller can
+    /// requeue it unchanged (ZephCore `Dispatcher.cpp:344-465`).
+    pub fn next_outbound(&mut self, now: u32) -> Option<(PacketHandle, u8)> {
+        let mut best: Option<(usize, u8)> = None;
+        for (j, e) in self.outbound.iter().enumerate() {
+            if is_future(e.scheduled_for, now) {
+                continue;
+            }
+            if best.is_none_or(|(_, p)| e.priority < p) {
+                best = Some((j, e.priority));
+            }
+        }
+        let (idx, priority) = best?;
+        self.remove_outbound(idx).map(|h| (h, priority))
+    }
+
+    /// Priority [`next_outbound`](Self::next_outbound) would pick, or 0xFF if none is due.
+    pub fn peek_next_outbound_priority(&self, now: u32) -> u8 {
+        self.outbound
+            .iter()
+            .filter(|e| !is_future(e.scheduled_for, now))
+            .map(|e| e.priority)
+            .min()
+            .unwrap_or(0xFF)
+    }
+
+    /// Queued packets due at `now` (`getOutboundCount`); see
+    /// [`outbound_total`](Self::outbound_total) for all.
+    pub fn outbound_count(&self, now: u32) -> usize {
+        self.outbound
+            .iter()
+            .filter(|e| !is_future(e.scheduled_for, now))
+            .count()
+    }
+
+    /// Total queued packets (`getOutboundTotal`).
+    pub fn outbound_total(&self) -> usize {
+        self.outbound.len()
+    }
+
+    /// Free pool slots (`getFreeCount`).
+    pub fn free_count(&self) -> usize {
+        self.free.len()
+    }
+
+    /// The `i`th queued packet in queue order (`getOutboundByIdx`).
+    pub fn outbound_packet(&self, i: usize) -> Option<&Packet> {
+        self.outbound
+            .get(i)
+            .map(|e| &self.packets[usize::from(e.slot)])
+    }
+
+    /// Removes the `i`th queued packet, keeping the order of the rest
+    /// (`removeOutboundByIdx`).
+    pub fn remove_outbound(&mut self, i: usize) -> Option<PacketHandle> {
+        if i >= self.outbound.len() {
+            return None;
+        }
+        Some(PacketHandle(self.outbound.remove(i).slot))
+    }
+
+    /// Schedule time of the `i`th queued packet (ZephCore `getOutboundSchedule`).
+    pub fn outbound_schedule(&self, i: usize) -> Option<u32> {
+        self.outbound.get(i).map(|e| e.scheduled_for)
+    }
+
+    /// Priority of the `i`th queued packet.
+    pub fn outbound_priority(&self, i: usize) -> Option<u8> {
+        self.outbound.get(i).map(|e| e.priority)
+    }
+
+    /// Changes the schedule time of the `i`th queued packet; false if out of range
+    /// (ZephCore `rescheduleOutbound`).
+    pub fn reschedule_outbound(&mut self, i: usize, new_scheduled_for: u32) -> bool {
+        match self.outbound.get_mut(i) {
+            Some(e) => {
+                e.scheduled_for = new_scheduled_for;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec as StdVec;
+
+    /// `blank` + `init` is `new`: slot 0 first, every packet free, nothing queued.
+    #[test]
+    fn blank_then_init_matches_new() {
+        let mut blank = PacketPool::<4>::blank();
+        assert_eq!(blank.free_count(), 0, "a blank pool owns no free slot yet");
+        blank.init();
+        let mut new = PacketPool::<4>::new();
+        assert_eq!(blank.free_count(), new.free_count());
+        assert_eq!(blank.outbound_total(), 0);
+        let a = blank.alloc().unwrap();
+        let b = new.alloc().unwrap();
+        assert_eq!((a.index(), b.index()), (0, 0));
+    }
+
+    fn tagged(pool: &mut PacketPool<4>, tag: u8) -> PacketHandle {
+        let h = pool.alloc().unwrap();
+        pool.get_mut(&h).header = tag;
+        h
+    }
+
+    /// UNIT-POOL-001.
+    #[test]
+    fn exhaust_and_reuse() {
+        let mut pool = PacketPool::<4>::new();
+        let hs: StdVec<_> = (0..4).map(|_| pool.alloc().unwrap()).collect();
+        assert_eq!(pool.free_count(), 0);
+        assert!(pool.alloc().is_none());
+        let mut idx: StdVec<_> = hs.iter().map(PacketHandle::index).collect();
+        idx.sort_unstable();
+        assert_eq!(idx, [0, 1, 2, 3]);
+        for h in hs {
+            pool.free(h);
+        }
+        assert_eq!(pool.free_count(), 4);
+        let h = pool.alloc().unwrap();
+        assert_eq!(*pool.get(&h), Packet::new());
+        pool.free(h);
+    }
+
+    #[test]
+    fn alloc_resets_packet() {
+        let mut pool = PacketPool::<1>::new();
+        let h = pool.alloc().unwrap();
+        pool.get_mut(&h).payload_len = 9;
+        pool.free(h);
+        let h = pool.alloc().unwrap();
+        assert_eq!(pool.get(&h).payload_len, 0);
+        pool.free(h);
+    }
+
+    /// UNIT-POOL-002.
+    #[test]
+    fn only_due_in_priority_then_fifo_order() {
+        let mut pool = PacketPool::<4>::new();
+        let a = tagged(&mut pool, 1);
+        pool.queue_outbound(a, 5, 0);
+        let b = tagged(&mut pool, 2);
+        pool.queue_outbound(b, 1, 0);
+        let c = tagged(&mut pool, 3);
+        pool.queue_outbound(c, 1, 0);
+        let d = tagged(&mut pool, 4);
+        pool.queue_outbound(d, 0, 100);
+        assert_eq!(pool.outbound_count(50), 3);
+        assert_eq!(pool.outbound_total(), 4);
+        assert_eq!(pool.peek_next_outbound_priority(50), 1);
+        let mut order = StdVec::new();
+        while let Some((h, pri)) = pool.next_outbound(50) {
+            assert_eq!(pri, if pool.get(&h).header == 1 { 5 } else { 1 });
+            order.push(pool.get(&h).header);
+            pool.free(h);
+        }
+        assert_eq!(order, [2, 3, 1]);
+        assert_eq!(pool.peek_next_outbound_priority(50), 0xFF);
+        let (h, pri) = pool.next_outbound(100).unwrap();
+        assert_eq!(pri, 0);
+        assert_eq!(pool.get(&h).header, 4);
+        pool.free(h);
+        assert_eq!(pool.free_count(), 4);
+    }
+
+    /// UNIT-POOL-003.
+    #[test]
+    fn schedule_wraps_with_clock() {
+        let mut pool = PacketPool::<4>::new();
+        let a = tagged(&mut pool, 1);
+        pool.queue_outbound(a, 0, 10); // just after the wrap
+        let now = u32::MAX - 5;
+        assert!(pool.next_outbound(now).is_none());
+        assert_eq!(pool.outbound_schedule(0), Some(10));
+        assert!(pool.reschedule_outbound(0, u32::MAX - 2));
+        assert!(!pool.reschedule_outbound(1, 0));
+        assert!(pool.next_outbound(now).is_none());
+        let (h, _) = pool.next_outbound(2).unwrap();
+        pool.free(h);
+    }
+
+    #[test]
+    fn remove_by_index_keeps_order() {
+        let mut pool = PacketPool::<4>::new();
+        for t in 1..=3 {
+            let h = tagged(&mut pool, t);
+            pool.queue_outbound(h, 2, 0);
+        }
+        assert!(pool.remove_outbound(3).is_none());
+        let h = pool.remove_outbound(1).unwrap();
+        assert_eq!(pool.get(&h).header, 2);
+        pool.free(h);
+        assert_eq!(pool.outbound_packet(0).unwrap().header, 1);
+        assert_eq!(pool.outbound_packet(1).unwrap().header, 3);
+        assert!(pool.outbound_packet(2).is_none());
+        assert_eq!(pool.outbound_priority(0), Some(2));
+        while let Some((h, _)) = pool.next_outbound(0) {
+            pool.free(h);
+        }
+    }
+
+    /// UNIT-POOL-004: every slot is always either free or queued.
+    #[test]
+    fn ownership_conserved() {
+        let mut pool = PacketPool::<4>::new();
+        let mut seed = 12345u32;
+        let mut held: StdVec<PacketHandle> = StdVec::new();
+        for step in 0..500u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            match (seed >> 16) % 4 {
+                0 => held.extend(pool.alloc()),
+                1 => {
+                    if let Some(h) = held.pop() {
+                        pool.queue_outbound(h, (seed >> 8) as u8, step);
+                    }
+                }
+                2 => held.extend(pool.next_outbound(step).map(|(h, _)| h)),
+                _ => {
+                    if let Some(h) = held.pop() {
+                        pool.free(h);
+                    }
+                }
+            }
+            assert_eq!(pool.free_count() + pool.outbound_total() + held.len(), 4);
+        }
+    }
+
+    #[test]
+    fn peek_matches_next_when_some_not_due() {
+        let mut pool = PacketPool::<4>::new();
+        for (tag, pri, at) in [(1, 0, 100), (2, 3, 0), (3, 2, 0), (4, 1, 200)] {
+            let h = tagged(&mut pool, tag);
+            pool.queue_outbound(h, pri, at);
+        }
+        for now in [0, 99, 100, 150, 200] {
+            let peek = pool.peek_next_outbound_priority(now);
+            match pool.next_outbound(now) {
+                Some((h, pri)) => {
+                    assert_eq!(peek, pri);
+                    pool.queue_outbound(h, pri, 0); // requeue unchanged
+                }
+                None => assert_eq!(peek, 0xFF),
+            }
+        }
+        while let Some((h, _)) = pool.next_outbound(1000) {
+            pool.free(h);
+        }
+    }
+
+    #[test]
+    fn fifo_ties_survive_middle_removal() {
+        let mut pool = PacketPool::<4>::new();
+        for t in 1..=4 {
+            let h = tagged(&mut pool, t);
+            pool.queue_outbound(h, 1, 0);
+        }
+        let h = pool.remove_outbound(1).unwrap();
+        pool.free(h);
+        let mut order = StdVec::new();
+        while let Some((h, _)) = pool.next_outbound(0) {
+            order.push(pool.get(&h).header);
+            pool.free(h);
+        }
+        assert_eq!(order, [1, 3, 4]);
+    }
+}

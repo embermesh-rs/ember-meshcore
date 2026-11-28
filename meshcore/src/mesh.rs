@@ -1,0 +1,2584 @@
+//! Mesh: payload-type routing, flood/direct forwarding and the [`MeshHandler`] hooks
+//! (upstream `Mesh.cpp`, with ZephCore's fences; DESIGN §3.5).
+//!
+//! [`Mesh`] wraps a [`Dispatcher`] and adds the seen-packet table and the local identity. Roles
+//! implement [`MeshHandler`]. Its defaults reproduce upstream `Mesh` and `Dispatcher`, and
+//! ZephCore's behaviours are chosen per hook (see [`crate::dispatcher`] for the dispatcher
+//! policies).
+//!
+//! # Ownership
+//!
+//! A received packet is dispatched from a receive slot that [`MeshCtx`] does not borrow, so
+//! hooks get `&Packet` and `&mut MeshCtx` together. Its pool slot is still reserved while it
+//! is dispatched, so pool accounting matches upstream. Every [`PacketHandle`] a hook creates
+//! must be sent or released.
+//!
+//! # Intentional divergences from upstream and ZephCore
+//!
+//! - **Long adverts are dropped** (cryptographer finding F5). Upstream signs and verifies only
+//!   the first [`MAX_ADVERT_DATA_SIZE`] bytes of `app_data`, but the packet hash covers the
+//!   whole payload. An attacker could append bytes to a genuine advert and get each variant
+//!   past dedup, then flooded again, with the signature still valid. Adverts with more than 32
+//!   bytes of `app_data` are dropped before the seen table is consulted. [`MeshCtx::create_advert`]
+//!   never produces one.
+//! - **Off-curve ANON_REQ keys.** [`LocalIdentity::shared_secret`] returns `None` for them, so
+//!   no decryption is attempted (upstream decrypts with a garbage key). The packet is still
+//!   routed.
+//! - **63-hop floods** are not forwarded. Upstream would increment the 6-bit hop count into
+//!   the hash-size bits.
+//! - **TRACE hash reads past `payload_len`** count as "no match" (upstream reads stale bytes,
+//!   and past the payload array for 8-byte hashes).
+//! - **Slices are bounded throughout.** An empty CONTROL payload is not treated as having a
+//!   zero first byte; ZephCore's inner PATH-length fence is applied (`Mesh.cpp:235`); and
+//!   [`MeshCtx::send_direct`] releases a packet whose path does not fit the given slice.
+//! - **A consumed direct ACK is released.** When [`MeshHandler::on_ack_recv`] returns true for
+//!   a direct ACK still carrying a path, upstream marks it do-not-retransmit but continues, and
+//!   would retransmit the resulting `0xFF`-header packet if this node is the next hop.
+//! - **Flood sends are queued when the hook or closure returns**, so that
+//!   [`MeshHandler::initial_flood_jitter_ms`] can be added. Seen-marking and the priority are
+//!   still decided at the call. With jitter, RNG draws made after a `send_flood` in the same
+//!   hook come before the jitter draw (ZephCore draws the jitter inside `sendFlood`).
+
+use heapless::{Vec, VecView};
+use zeroize::Zeroizing;
+
+use crate::consts::*;
+use crate::crypto::{encrypt_then_mac, mac_then_decrypt};
+use crate::dispatcher::{
+    AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle, Env,
+    LbtRefusal, PoolOps, RecvAction, Wake, obtain_into, send_packet_into, upstream_rx_delay_ms,
+};
+use crate::identity::{GroupChannel, Identity, LocalIdentity};
+use crate::packet::Packet;
+use crate::pool::PacketHandle;
+use crate::radio::Radio;
+use crate::rng::Rng;
+use crate::tables::SeenTable;
+use crate::time::{MillisClock, RtcClock};
+
+/// Most data a PATH packet's encrypted part can carry (`MAX_COMBINED_PATH`, `Mesh.cpp:357`).
+pub const MAX_COMBINED_PATH: usize = MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE;
+/// Gap between successive (multi-)ACK retransmissions (`Mesh.cpp:186,224`).
+pub const ACK_SPACING_MS: u32 = 300;
+/// Delay before a reciprocal path return is sent (`Mesh.cpp:225`).
+pub const PATH_RETURN_DELAY_MS: u32 = 500;
+/// Most channels one hash lookup may return (`GroupChannel channels[4]`, `Mesh.cpp:236-237`).
+pub const MAX_HASH_MATCHES: usize = 4;
+/// Most peers one hash lookup may return (`MAX_SEARCH_RESULTS`, `BaseChatMesh.h:12`).
+pub const MAX_SEARCH_RESULTS: usize = 24;
+
+/// Signed-advert header: public key, timestamp, signature.
+const ADVERT_HEADER_LEN: usize = PUB_KEY_SIZE + 4 + SIGNATURE_SIZE;
+
+#[derive(Debug)]
+struct PendingFlood {
+    h: PacketHandle,
+    priority: u8,
+    delay_ms: u32,
+}
+
+/// What hooks and role code may use: the pool and outbound queue, the seen table, the local
+/// identity, clocks and the RNG. It never holds the packet being dispatched.
+pub struct MeshCtx<'a> {
+    pool: &'a mut dyn PoolOps,
+    radio: &'a dyn Radio,
+    ms: &'a dyn MillisClock,
+    rtc: &'a mut dyn RtcClock,
+    rng: &'a mut dyn Rng,
+    err_flags: &'a mut u16,
+    tables: &'a mut SeenTable,
+    self_id: &'a LocalIdentity,
+    pending: &'a mut VecView<PendingFlood>,
+}
+
+impl<'a> MeshCtx<'a> {
+    fn new(
+        io: &'a mut DispatchIo<'_>,
+        tables: &'a mut SeenTable,
+        self_id: &'a LocalIdentity,
+        pending: &'a mut VecView<PendingFlood>,
+    ) -> Self {
+        Self {
+            pool: &mut *io.pool,
+            radio: io.radio,
+            ms: io.ms,
+            rtc: &mut *io.rtc,
+            rng: &mut *io.rng,
+            err_flags: &mut *io.err_flags,
+            tables,
+            self_id,
+            pending,
+        }
+    }
+
+    /// This node's identity.
+    pub fn self_id(&self) -> &LocalIdentity {
+        self.self_id
+    }
+
+    /// Current millisecond time.
+    pub fn millis(&self) -> u32 {
+        self.ms.millis()
+    }
+
+    /// The random source.
+    pub fn rng(&mut self) -> &mut dyn Rng {
+        &mut *self.rng
+    }
+
+    /// The wall clock.
+    pub fn rtc(&mut self) -> &mut dyn RtcClock {
+        &mut *self.rtc
+    }
+
+    /// Estimated airtime of a frame of `len` bytes.
+    pub fn airtime_ms(&self, len: usize) -> u32 {
+        self.radio.est_airtime_ms(len)
+    }
+
+    /// Free pool slots.
+    pub fn free_slots(&self) -> usize {
+        self.pool.free_count()
+    }
+
+    /// The seen-packet table.
+    pub fn tables(&mut self) -> &mut SeenTable {
+        self.tables
+    }
+
+    /// Shared access to an owned packet.
+    pub fn packet(&self, h: &PacketHandle) -> &Packet {
+        self.pool.get(h)
+    }
+
+    /// Mutable access to an owned packet.
+    pub fn packet_mut(&mut self, h: &PacketHandle) -> &mut Packet {
+        self.pool.get_mut(h)
+    }
+
+    /// Returns a packet to the pool (`releasePacket`).
+    pub fn release(&mut self, h: PacketHandle) {
+        self.pool.free(h);
+    }
+
+    /// Queued outbound packets, due or not (`getOutboundTotal`).
+    pub fn outbound_total(&self) -> usize {
+        self.pool.outbound_total()
+    }
+
+    /// The `i`th queued packet (`getOutboundByIdx`), e.g. to find a pending retransmit.
+    pub fn outbound_packet(&self, i: usize) -> Option<&Packet> {
+        self.pool.outbound_packet(i)
+    }
+
+    /// Schedule time of the `i`th queued packet (ZephCore `getOutboundSchedule`).
+    pub fn outbound_schedule(&self, i: usize) -> Option<u32> {
+        self.pool.outbound_schedule(i)
+    }
+
+    /// Moves the `i`th queued packet to `at` (ZephCore `rescheduleOutbound`, for reactive
+    /// backoff); false if out of range.
+    pub fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool {
+        self.pool.reschedule_outbound(i, at)
+    }
+
+    /// Allocates an empty packet; sets the dispatcher's `ERR_EVENT_FULL` if the pool is empty
+    /// (`obtainNewPacket`).
+    pub fn obtain_new_packet(&mut self) -> Option<PacketHandle> {
+        obtain_into(self.pool, self.err_flags)
+    }
+
+    fn new_packet(&mut self, ty: u8) -> Option<PacketHandle> {
+        let h = self.obtain_new_packet()?;
+        self.pool.get_mut(&h).header = ty << PH_TYPE_SHIFT;
+        Some(h)
+    }
+
+    /// A signed advert of this node: `pub ‖ ts (LE) ‖ sig ‖ app_data`, with the timestamp from
+    /// the RTC (`createAdvert`). `None` if `app_data` exceeds [`MAX_ADVERT_DATA_SIZE`] or the
+    /// pool is empty. The route is set when it is sent.
+    pub fn create_advert(&mut self, app_data: &[u8]) -> Option<PacketHandle> {
+        if app_data.len() > MAX_ADVERT_DATA_SIZE {
+            return None;
+        }
+        let ts = self.rtc.now().to_le_bytes();
+        let id = self.self_id.identity().pub_key;
+        let mut msg = [0u8; PUB_KEY_SIZE + 4 + MAX_ADVERT_DATA_SIZE];
+        msg[..PUB_KEY_SIZE].copy_from_slice(&id);
+        msg[PUB_KEY_SIZE..PUB_KEY_SIZE + 4].copy_from_slice(&ts);
+        let msg_len = PUB_KEY_SIZE + 4 + app_data.len();
+        msg[PUB_KEY_SIZE + 4..msg_len].copy_from_slice(app_data);
+        let sig = self.self_id.sign(&msg[..msg_len]);
+
+        let h = self.new_packet(PAYLOAD_TYPE_ADVERT)?;
+        let p = self.pool.get_mut(&h);
+        p.payload[..PUB_KEY_SIZE + 4].copy_from_slice(&msg[..PUB_KEY_SIZE + 4]);
+        p.payload[PUB_KEY_SIZE + 4..ADVERT_HEADER_LEN].copy_from_slice(&sig);
+        p.payload[ADVERT_HEADER_LEN..ADVERT_HEADER_LEN + app_data.len()].copy_from_slice(app_data);
+        p.payload_len = (ADVERT_HEADER_LEN + app_data.len()) as u8;
+        Some(h)
+    }
+
+    /// An encrypted TXT_MSG, REQ or RESPONSE: `dest_hash ‖ src_hash ‖ MAC ‖ ciphertext`
+    /// (`createDatagram`). `None` for another type, data too long, or an empty pool.
+    pub fn create_datagram(
+        &mut self,
+        ty: u8,
+        dest: &Identity,
+        secret: &[u8; 32],
+        data: &[u8],
+    ) -> Option<PacketHandle> {
+        if !matches!(
+            ty,
+            PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE
+        ) || data.len() + CIPHER_MAC_SIZE + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD
+        {
+            return None;
+        }
+        let h = self.new_packet(ty)?;
+        let src = self.self_id.identity().pub_key[0];
+        let p = self.pool.get_mut(&h);
+        dest.copy_hash_to(&mut p.payload[..PATH_HASH_SIZE]);
+        p.payload[1] = src;
+        let n = encrypt_then_mac(secret, &mut p.payload[2..], data);
+        p.payload_len = (2 + n) as u8;
+        Some(h)
+    }
+
+    /// An ANON_REQ carrying this node's public key: `dest_hash ‖ pub ‖ MAC ‖ ciphertext`
+    /// (`createAnonDatagram`). `None` for another type, data too long, or an empty pool.
+    pub fn create_anon_datagram(
+        &mut self,
+        ty: u8,
+        dest: &Identity,
+        secret: &[u8; 32],
+        data: &[u8],
+    ) -> Option<PacketHandle> {
+        if ty != PAYLOAD_TYPE_ANON_REQ
+            || data.len() + 1 + PUB_KEY_SIZE + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD
+        {
+            return None;
+        }
+        let h = self.new_packet(ty)?;
+        let id = self.self_id.identity().pub_key;
+        let p = self.pool.get_mut(&h);
+        dest.copy_hash_to(&mut p.payload[..PATH_HASH_SIZE]);
+        p.payload[1..1 + PUB_KEY_SIZE].copy_from_slice(&id);
+        let n = encrypt_then_mac(secret, &mut p.payload[1 + PUB_KEY_SIZE..], data);
+        p.payload_len = (1 + PUB_KEY_SIZE + n) as u8;
+        Some(h)
+    }
+
+    /// A GRP_TXT or GRP_DATA: `channel_hash ‖ MAC ‖ ciphertext` (`createGroupDatagram`).
+    pub fn create_group_datagram(
+        &mut self,
+        ty: u8,
+        ch: &GroupChannel,
+        data: &[u8],
+    ) -> Option<PacketHandle> {
+        if !matches!(ty, PAYLOAD_TYPE_GRP_TXT | PAYLOAD_TYPE_GRP_DATA)
+            || data.len() + 1 + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD
+        {
+            return None;
+        }
+        let h = self.new_packet(ty)?;
+        let p = self.pool.get_mut(&h);
+        p.payload[0] = ch.hash[0];
+        let n = encrypt_then_mac(&ch.secret, &mut p.payload[1..], data);
+        p.payload_len = (1 + n) as u8;
+        Some(h)
+    }
+
+    /// An ACK carrying `ack` as 4 LE bytes (`createAck(uint32_t)`).
+    pub fn create_ack(&mut self, ack: u32) -> Option<PacketHandle> {
+        self.create_ack_bytes(&ack.to_le_bytes())
+    }
+
+    fn create_ack_bytes(&mut self, ack: &[u8]) -> Option<PacketHandle> {
+        if ack.len() > MAX_PACKET_PAYLOAD {
+            return None;
+        }
+        let h = self.new_packet(PAYLOAD_TYPE_ACK)?;
+        let p = self.pool.get_mut(&h);
+        p.payload[..ack.len()].copy_from_slice(ack);
+        p.payload_len = ack.len() as u8;
+        Some(h)
+    }
+
+    /// A MULTIPART ACK: `(remaining << 4 | ACK) ‖ ack (LE)` (`createMultiAck(uint32_t, ..)`).
+    pub fn create_multi_ack(&mut self, ack: u32, remaining: u8) -> Option<PacketHandle> {
+        self.create_multi_ack_bytes(&ack.to_le_bytes(), remaining)
+    }
+
+    fn create_multi_ack_bytes(&mut self, ack: &[u8], remaining: u8) -> Option<PacketHandle> {
+        if 1 + ack.len() > MAX_PACKET_PAYLOAD {
+            return None; // ZephCore Mesh.cpp:653
+        }
+        let h = self.new_packet(PAYLOAD_TYPE_MULTIPART)?;
+        let p = self.pool.get_mut(&h);
+        p.payload[0] = (remaining << 4) | PAYLOAD_TYPE_ACK;
+        p.payload[1..1 + ack.len()].copy_from_slice(ack);
+        p.payload_len = (1 + ack.len()) as u8;
+        Some(h)
+    }
+
+    /// A PATH packet returning `path` (encoded length `path_len`) to the node whose hash is
+    /// `dest_hash[0]`, with optional extra data (`createPathReturn`). Without `extra`, a 0xFF
+    /// marker and 4 random bytes make the hash unique. `None` if the combined data exceeds
+    /// [`MAX_COMBINED_PATH`], `path` is shorter than `path_len` says, `dest_hash` is empty, or
+    /// the pool is empty.
+    pub fn create_path_return(
+        &mut self,
+        dest_hash: &[u8],
+        secret: &[u8; 32],
+        path: &[u8],
+        path_len: u8,
+        extra_type: u8,
+        extra: &[u8],
+    ) -> Option<PacketHandle> {
+        let hs = usize::from(path_len >> PATH_SIZE_SHIFT) + 1;
+        let bl = usize::from(path_len & PATH_COUNT_MASK) * hs;
+        let &dest = dest_hash.first()?;
+        if bl + extra.len() + 5 > MAX_COMBINED_PATH || path.len() < bl {
+            return None;
+        }
+        let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
+        data[0] = path_len;
+        data[1..1 + bl].copy_from_slice(&path[..bl]);
+        let mut n = 1 + bl;
+        if extra.is_empty() {
+            data[n] = 0xFF;
+            self.rng.fill_bytes(&mut data[n + 1..n + 5]);
+            n += 5;
+        } else {
+            data[n] = extra_type;
+            data[n + 1..n + 1 + extra.len()].copy_from_slice(extra);
+            n += 1 + extra.len();
+        }
+        let h = self.new_packet(PAYLOAD_TYPE_PATH)?;
+        let src = self.self_id.identity().pub_key[0];
+        let p = self.pool.get_mut(&h);
+        p.payload[0] = dest;
+        p.payload[1] = src;
+        let enc = encrypt_then_mac(secret, &mut p.payload[2..], &data[..n]);
+        p.payload_len = (2 + enc) as u8;
+        Some(h)
+    }
+
+    /// A RAW_CUSTOM packet (`createRawData`); `None` over [`MAX_PACKET_PAYLOAD`].
+    pub fn create_raw_data(&mut self, data: &[u8]) -> Option<PacketHandle> {
+        self.create_plain(PAYLOAD_TYPE_RAW_CUSTOM, data)
+    }
+
+    /// A CONTROL packet (`createControlData`); `None` over [`MAX_PACKET_PAYLOAD`].
+    pub fn create_control_data(&mut self, data: &[u8]) -> Option<PacketHandle> {
+        self.create_plain(PAYLOAD_TYPE_CONTROL, data)
+    }
+
+    fn create_plain(&mut self, ty: u8, data: &[u8]) -> Option<PacketHandle> {
+        if data.len() > MAX_PACKET_PAYLOAD {
+            return None;
+        }
+        let h = self.new_packet(ty)?;
+        let p = self.pool.get_mut(&h);
+        p.payload[..data.len()].copy_from_slice(data);
+        p.payload_len = data.len() as u8;
+        Some(h)
+    }
+
+    /// A TRACE: `tag (LE) ‖ auth (LE) ‖ flags`; the path is appended by
+    /// [`send_direct`](Self::send_direct) (`createTrace`).
+    pub fn create_trace(&mut self, tag: u32, auth: u32, flags: u8) -> Option<PacketHandle> {
+        let h = self.new_packet(PAYLOAD_TYPE_TRACE)?;
+        let p = self.pool.get_mut(&h);
+        p.payload[..4].copy_from_slice(&tag.to_le_bytes());
+        p.payload[4..8].copy_from_slice(&auth.to_le_bytes());
+        p.payload[8] = flags;
+        p.payload_len = 9;
+        Some(h)
+    }
+
+    /// Queues a packet with an explicit priority (`Dispatcher::sendPacket`). An invalid
+    /// `path_len` or `payload_len` releases it.
+    pub fn send_packet(&mut self, h: PacketHandle, priority: u8, delay_ms: u32) {
+        let now = self.ms.millis();
+        send_packet_into(self.pool, h, priority, delay_ms, now);
+    }
+
+    /// Floods a locally originated packet with `path_hash_size`-byte hashes, optionally with
+    /// transport codes (`sendFlood`). Priority 2 for PATH, 3 for ADVERT, else 1. TRACE packets
+    /// and hash sizes outside 1..=3 are released (ZephCore `Mesh.cpp:720,725`). The packet is
+    /// queued when the current hook or [`Mesh::with_ctx`] closure returns, `delay_ms` plus
+    /// [`MeshHandler::initial_flood_jitter_ms`] from then.
+    pub fn send_flood(
+        &mut self,
+        h: PacketHandle,
+        codes: Option<[u16; 2]>,
+        delay_ms: u32,
+        path_hash_size: u8,
+    ) {
+        let p = self.pool.get_mut(&h);
+        if p.payload_type() == PAYLOAD_TYPE_TRACE || !(1..=3).contains(&path_hash_size) {
+            self.pool.free(h);
+            return;
+        }
+        p.header &= !PH_ROUTE_MASK;
+        match codes {
+            Some(c) => {
+                p.header |= ROUTE_TYPE_TRANSPORT_FLOOD;
+                p.transport_codes = c;
+            }
+            None => p.header |= ROUTE_TYPE_FLOOD,
+        }
+        p.path_len = (path_hash_size - 1) << PATH_SIZE_SHIFT;
+        let priority = match p.payload_type() {
+            PAYLOAD_TYPE_PATH => 2,
+            PAYLOAD_TYPE_ADVERT => 3,
+            _ => 1,
+        };
+        self.tables.mark_seen(p);
+        if let Err(pf) = self.pending.push(PendingFlood {
+            h,
+            priority,
+            delay_ms,
+        }) {
+            // Unreachable: at most one pending entry per pool slot.
+            self.pool.free(pf.h);
+        }
+    }
+
+    /// Sends along `path` (encoded length `path_len`) (`sendDirect`). For TRACE, `path_len`
+    /// bytes of `path` are appended to the payload and the packet goes out zero-hop at
+    /// priority 5. Otherwise priority 1 for PATH, else 0. The packet is released if `path` is
+    /// shorter than `path_len` needs, if `path_len` is invalid, or if a TRACE would exceed
+    /// [`MAX_PACKET_PAYLOAD`] (ZephCore `Mesh.cpp:785`).
+    pub fn send_direct(&mut self, h: PacketHandle, path: &[u8], path_len: u8, delay_ms: u32) {
+        let p = self.pool.get_mut(&h);
+        p.header &= !PH_ROUTE_MASK;
+        p.header |= ROUTE_TYPE_DIRECT;
+        let priority = if p.payload_type() == PAYLOAD_TYPE_TRACE {
+            let n = usize::from(path_len);
+            let pl = usize::from(p.payload_len);
+            if pl + n > MAX_PACKET_PAYLOAD || path.len() < n {
+                self.pool.free(h);
+                return;
+            }
+            p.payload[pl..pl + n].copy_from_slice(&path[..n]);
+            p.payload_len = (pl + n) as u8;
+            p.path_len = 0;
+            5
+        } else {
+            if !set_path(p, path, path_len) {
+                self.pool.free(h);
+                return;
+            }
+            if p.payload_type() == PAYLOAD_TYPE_PATH {
+                1
+            } else {
+                0
+            }
+        };
+        self.tables.mark_seen(p);
+        self.send_packet(h, priority, delay_ms);
+    }
+
+    /// Sends to neighbours only, optionally with transport codes (`sendZeroHop`), priority 0.
+    pub fn send_zero_hop(&mut self, h: PacketHandle, codes: Option<[u16; 2]>, delay_ms: u32) {
+        let p = self.pool.get_mut(&h);
+        p.header &= !PH_ROUTE_MASK;
+        match codes {
+            Some(c) => {
+                p.header |= ROUTE_TYPE_TRANSPORT_DIRECT;
+                p.transport_codes = c;
+            }
+            None => p.header |= ROUTE_TYPE_DIRECT,
+        }
+        p.path_len = 0;
+        self.tables.mark_seen(p);
+        self.send_packet(h, 0, delay_ms);
+    }
+
+    fn take_pending(&mut self) -> Option<PendingFlood> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+}
+
+/// Copies `path` per `path_len` into the packet; false if invalid or `path` is too short.
+fn set_path(p: &mut Packet, path: &[u8], path_len: u8) -> bool {
+    if !Packet::is_valid_path_len(path_len) {
+        return false;
+    }
+    let bl =
+        usize::from(path_len & PATH_COUNT_MASK) * (usize::from(path_len >> PATH_SIZE_SHIFT) + 1);
+    let Some(src) = path.get(..bl) else {
+        return false;
+    };
+    p.path[..bl].copy_from_slice(src);
+    p.path_len = path_len;
+    true
+}
+
+fn read_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// A role's view of the mesh (upstream `Mesh` and `Dispatcher` virtuals, DESIGN §3.5).
+///
+/// Every method has a default; the defaults reproduce upstream. The dispatcher-policy hooks
+/// mirror [`DispatchHandler`]; the rest are `Mesh.h:51-167` plus ZephCore's hooks.
+pub trait MeshHandler {
+    // ---- dispatcher policy (Dispatcher.h:157-173) ----------------------------------------
+
+    /// See [`DispatchHandler::rx_delay_ms`]. ZephCore: 0.
+    fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
+        upstream_rx_delay_ms(score, airtime_ms)
+    }
+    /// Busy-channel retry delay; upstream `Mesh` overrides the dispatcher's 200 ms with
+    /// `next_int(1, 4) * 120` (`Mesh.cpp:30-32`).
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng) -> u32 {
+        rng.next_int(1, 4) * 120
+    }
+    /// See [`DispatchHandler::cad_fail_max_duration_ms`].
+    fn cad_fail_max_duration_ms(&self) -> u32 {
+        4_000
+    }
+    /// See [`DispatchHandler::interference_threshold`].
+    fn interference_threshold(&self) -> i16 {
+        0
+    }
+    /// See [`DispatchHandler::duty_cycle`].
+    fn duty_cycle(&self) -> DutyCycle {
+        DutyCycle::default()
+    }
+    /// See [`DispatchHandler::duty_cycle_window_ms`].
+    fn duty_cycle_window_ms(&self) -> u32 {
+        3_600_000
+    }
+    /// See [`DispatchHandler::lbt_refusal`].
+    fn lbt_refusal(&self) -> LbtRefusal {
+        LbtRefusal::Drop
+    }
+    /// See [`DispatchHandler::tx_starvation_ms`].
+    fn tx_starvation_ms(&self) -> Option<u32> {
+        None
+    }
+    /// See [`DispatchHandler::on_tx_starvation`].
+    fn on_tx_starvation(&mut self, _streak_ms: u32) {}
+    /// See [`DispatchHandler::airtime_accounting`].
+    fn airtime_accounting(&self) -> AirtimeAccounting {
+        AirtimeAccounting::WallClock
+    }
+    /// See [`DispatchHandler::deadline_maintenance`].
+    fn deadline_maintenance(&self) -> bool {
+        false
+    }
+
+    // ---- mesh policy (Mesh.h:51-72) and ZephCore hooks -----------------------------------
+
+    /// Return true to drop a received flood packet before it is dispatched
+    /// (`filterRecvFloodPacket`).
+    fn filter_recv_flood(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+        false
+    }
+    /// Whether this node forwards `p` (`allowPacketForward`); upstream: never.
+    fn allow_packet_forward(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+        false
+    }
+    /// Flood retransmit delay (`getRetransmitDelay`, `Mesh.cpp:17-21`):
+    /// `next_int(0, 5) * (airtime(raw_len) * 52 / 50 / 2)`.
+    fn retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
+        let t = ctx.airtime_ms(p.raw_len()) * 52 / 50 / 2;
+        ctx.rng().next_int(0, 5) * t
+    }
+    /// Direct retransmit delay (`getDirectRetransmitDelay`); upstream 0.
+    fn direct_retransmit_delay_ms(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+        0
+    }
+    /// Added to the delay of every locally originated flood (ZephCore `getInitialFloodJitter`).
+    fn initial_flood_jitter_ms(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+        0
+    }
+    /// Extra multipart ACKs sent ahead of a forwarded direct ACK (`getExtraAckTransmitCount`).
+    fn extra_ack_transmit_count(&self) -> u8 {
+        0
+    }
+    /// Every received flood packet that passed [`filter_recv_flood`](Self::filter_recv_flood),
+    /// before payload dispatch. This is ZephCore's contention insertion point (`Mesh.cpp:169-178`:
+    /// record the dupe if tracked, else track it passively).
+    fn on_flood_heard(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
+    /// A flood packet was found in the seen table: a duplicate was heard (for reactive backoff).
+    fn on_duplicate_heard(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
+    /// A flood packet is being forwarded: this node's hash was appended, and the retransmit
+    /// delay is asked for next (ZephCore `trackRetransmit`, `Mesh.cpp:423-424`).
+    fn on_forward_queued(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
+    /// Milliseconds until [`on_maintenance`](Self::on_maintenance) is wanted; `None` for never.
+    fn ms_until_maintenance(&self, _now: u32) -> Option<u32> {
+        None
+    }
+    /// Periodic role work, from [`Mesh::maintenance`] (ZephCore `_contention.tick`).
+    fn on_maintenance(&mut self, _ctx: &mut MeshCtx<'_>) {}
+
+    // ---- lookups (Mesh.h:78-85,153) --------------------------------------------------------
+
+    /// Pushes ids of up to [`MAX_SEARCH_RESULTS`] peers whose hash is `hash`
+    /// (`searchPeersByHash`). `self_id` is this node's identity, so a handler can check or
+    /// compute shared secrets without holding its own copy of the private key.
+    fn search_peers_by_hash(
+        &mut self,
+        _self_id: &LocalIdentity,
+        _hash: u8,
+        _out: &mut Vec<u16, MAX_SEARCH_RESULTS>,
+    ) {
+    }
+    /// Writes the ECDH secret shared with peer `idx` into `out` (`getPeerSharedSecret`).
+    ///
+    /// `out` is a zeroed buffer the mesh wipes after use; write the secret straight into it
+    /// (e.g. `out.copy_from_slice(secret.as_bytes())`) rather than building a temporary, so no
+    /// un-wiped copy is left on the stack. Left untouched, it stays all zeros (upstream's
+    /// default does nothing too).
+    ///
+    /// `self_id` is this node's identity, for computing the secret lazily
+    /// (`LocalIdentity::shared_secret`).
+    fn peer_shared_secret(&mut self, _self_id: &LocalIdentity, _idx: u16, _out: &mut [u8; 32]) {}
+    /// Pushes up to [`MAX_HASH_MATCHES`] channels whose hash is `hash` (`searchChannelsByHash`).
+    fn search_channels_by_hash(
+        &mut self,
+        _hash: u8,
+        _out: &mut Vec<GroupChannel, MAX_HASH_MATCHES>,
+    ) {
+    }
+
+    // ---- events (Mesh.h:95-167) --------------------------------------------------------------
+
+    /// Decrypted TXT_MSG, REQ or RESPONSE from peer `sender` (`onPeerDataRecv`). `data`
+    /// includes the cipher's zero padding.
+    fn on_peer_data_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        _ty: u8,
+        _sender: u16,
+        _secret: &[u8; 32],
+        _data: &[u8],
+    ) {
+    }
+    /// A path to peer `sender` (`onPeerPathRecv`). Return true to accept it; for a flood, a
+    /// reciprocal path is then sent back along `path`.
+    // The arity mirrors upstream's virtual one to one; bundling would obscure the port.
+    #[allow(clippy::too_many_arguments)]
+    fn on_peer_path_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        _sender: u16,
+        _secret: &[u8; 32],
+        _path: &[u8],
+        _path_len: u8,
+        _extra_type: u8,
+        _extra: &[u8],
+    ) -> bool {
+        false
+    }
+    /// A correctly signed advert from another node (`onAdvertRecv`).
+    fn on_advert_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        _id: &Identity,
+        _ts: u32,
+        _app_data: &[u8],
+    ) {
+    }
+    /// A decrypted ANON_REQ (`onAnonDataRecv`).
+    fn on_anon_data_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        _secret: &[u8; 32],
+        _sender: &Identity,
+        _data: &[u8],
+    ) {
+    }
+    /// A decrypted GRP_TXT or GRP_DATA (`onGroupDataRecv`).
+    fn on_group_data_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        _ty: u8,
+        _ch: &GroupChannel,
+        _data: &[u8],
+    ) {
+    }
+    /// An ACK, including the ACK inside a multipart ACK (`onAckRecv`).
+    ///
+    /// Return true if the ACK was for this node (upstream `BaseChatMesh` then calls
+    /// `markDoNotRetransmit`): the mesh marks the packet do-not-retransmit, so a flood ACK is
+    /// not forwarded and a direct ACK routed through this node is released.
+    fn on_ack_recv(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet, _ack: u32) -> bool {
+        false
+    }
+    /// A TRACE that reached the end of its path (`onTraceRecv`). `snrs` holds one SNR×4 byte
+    /// per hop so far; `hashes` is the path appended to the payload.
+    #[allow(clippy::too_many_arguments)] // mirrors upstream's virtual one to one
+    fn on_trace_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        _tag: u32,
+        _auth: u32,
+        _flags: u8,
+        _snrs: &[u8],
+        _hashes: &[u8],
+    ) {
+    }
+    /// A zero-hop CONTROL packet with bit 7 of the first byte set (`onControlDataRecv`).
+    fn on_control_data_recv(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
+    /// A zero-hop RAW_CUSTOM packet (`onRawDataRecv`).
+    fn on_raw_data_recv(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
+
+    // ---- logging (Dispatcher.h:159-164) ------------------------------------------------------
+
+    /// See [`DispatchHandler::log_rx_raw`].
+    fn log_rx_raw(&mut self, _snr: f32, _rssi: f32, _raw: &[u8]) {}
+    /// See [`DispatchHandler::log_rx`].
+    fn log_rx(&mut self, _p: &Packet, _len: usize, _score: f32) {}
+    /// See [`DispatchHandler::log_tx`].
+    fn log_tx(&mut self, _p: &Packet, _len: usize) {}
+    /// See [`DispatchHandler::log_tx_fail`].
+    fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {}
+}
+
+/// The engine (upstream `Mesh` on `Dispatcher`, `StaticPoolPacketManager` and
+/// `SimpleMeshTables`).
+pub struct Mesh<R: Radio, const POOL: usize = 32> {
+    dispatcher: Dispatcher<R, POOL>,
+    tables: SeenTable,
+    self_id: LocalIdentity,
+    pending: Vec<PendingFlood, POOL>,
+}
+
+impl<R: Radio, const POOL: usize> core::fmt::Debug for Mesh<R, POOL> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Mesh")
+            .field("dispatcher", &self.dispatcher)
+            .field("self_id", &self.self_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
+    /// A mesh started at `now` (`Mesh::begin`).
+    pub fn new(radio: R, self_id: LocalIdentity, now: u32) -> Self {
+        let mut m = Self::blank(radio);
+        m.start(self_id, now);
+        m
+    }
+
+    /// An all-zero mesh around `radio` (P4-DESIGN section 3), const so a role can live in
+    /// `.bss`. Not usable until [`start`](Self::start) has run. Never touches the radio.
+    pub const fn blank(radio: R) -> Self {
+        Self {
+            dispatcher: Dispatcher::blank(radio),
+            tables: SeenTable::new(),
+            self_id: LocalIdentity::BLANK,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Starts a blank mesh with identity `id` at `now` (`Mesh::begin`), in place.
+    pub fn start(&mut self, id: LocalIdentity, now: u32) {
+        self.dispatcher.start(now);
+        self.self_id = id;
+    }
+
+    /// Handles a finished TX, drains received frames and starts the next due TX (`loop()`).
+    /// Call it on every radio event and at the returned [`Wake`].
+    pub fn poll<H: MeshHandler>(&mut self, h: &mut H, env: &mut Env<'_>) -> Wake {
+        let mut a = Adapter {
+            h,
+            tables: &mut self.tables,
+            self_id: &self.self_id,
+            pending: self.pending.as_mut_view(),
+        };
+        self.dispatcher.poll(&mut a, env)
+    }
+
+    /// Dispatcher and radio maintenance, then [`MeshHandler::on_maintenance`] (ZephCore
+    /// `Mesh::maintenanceLoop`). Call it when [`ms_until_maintenance`](Self::ms_until_maintenance)
+    /// says so.
+    pub fn maintenance<H: MeshHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
+        let mut a = Adapter {
+            h,
+            tables: &mut self.tables,
+            self_id: &self.self_id,
+            pending: self.pending.as_mut_view(),
+        };
+        self.dispatcher.maintenance(&mut a, env);
+        self.with_ctx(h, env, |h, ctx| h.on_maintenance(ctx));
+    }
+
+    /// Milliseconds until [`maintenance`](Self::maintenance) is next wanted: the soonest of the
+    /// radio's, the stall watchdog's (deadline-driven mode only) and the handler's deadline.
+    pub fn ms_until_maintenance<H: MeshHandler>(&self, h: &H, now: u32) -> Option<u32> {
+        let d = self
+            .dispatcher
+            .ms_until_maintenance(h.deadline_maintenance(), now);
+        match (d, h.ms_until_maintenance(now)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Runs role code with a [`MeshCtx`], then queues any floods it sent (applying
+    /// [`MeshHandler::initial_flood_jitter_ms`]). Poll afterwards to start the TX.
+    pub fn with_ctx<H: MeshHandler, T>(
+        &mut self,
+        h: &mut H,
+        env: &mut Env<'_>,
+        f: impl FnOnce(&mut H, &mut MeshCtx<'_>) -> T,
+    ) -> T {
+        let mut io = self.dispatcher.io(env);
+        let mut ctx = MeshCtx::new(
+            &mut io,
+            &mut self.tables,
+            &self.self_id,
+            self.pending.as_mut_view(),
+        );
+        let out = f(h, &mut ctx);
+        flush_floods(h, &mut ctx);
+        out
+    }
+
+    /// This node's identity.
+    pub fn self_id(&self) -> &LocalIdentity {
+        &self.self_id
+    }
+
+    /// Replaces this node's identity.
+    pub fn set_self_id(&mut self, id: LocalIdentity) {
+        self.self_id = id;
+    }
+
+    /// The radio.
+    pub fn radio(&mut self) -> &mut R {
+        self.dispatcher.radio_mut()
+    }
+
+    /// The dispatcher, for inspection (pool, queue, in-flight state).
+    pub fn dispatcher(&self) -> &Dispatcher<R, POOL> {
+        &self.dispatcher
+    }
+
+    /// The seen-packet table.
+    pub fn tables(&self) -> &SeenTable {
+        &self.tables
+    }
+
+    /// The seen-packet table, mutably (e.g. `reset_stats`).
+    pub fn tables_mut(&mut self) -> &mut SeenTable {
+        &mut self.tables
+    }
+
+    /// Dispatcher counters.
+    pub fn stats(&self) -> DispatcherStats {
+        self.dispatcher.stats()
+    }
+
+    /// Zeroes the dispatcher's packet counters and error flags (`resetStats`).
+    pub fn reset_stats(&mut self) {
+        self.dispatcher.reset_stats();
+    }
+}
+
+/// Queues the floods sent during a hook or closure, adding the handler's jitter.
+fn flush_floods<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>) {
+    while let Some(pf) = ctx.take_pending() {
+        let snapshot = ctx.pool.get(&pf.h).clone();
+        let jitter = h.initial_flood_jitter_ms(ctx, &snapshot);
+        ctx.send_packet(pf.h, pf.priority, pf.delay_ms.wrapping_add(jitter));
+    }
+}
+
+/// Presents a [`MeshHandler`] plus the mesh's own state as a [`DispatchHandler`].
+struct Adapter<'h, H> {
+    h: &'h mut H,
+    tables: &'h mut SeenTable,
+    self_id: &'h LocalIdentity,
+    pending: &'h mut VecView<PendingFlood>,
+}
+
+impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
+    fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
+        self.h.rx_delay_ms(score, airtime_ms)
+    }
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng) -> u32 {
+        self.h.cad_fail_retry_delay_ms(rng)
+    }
+    fn cad_fail_max_duration_ms(&self) -> u32 {
+        self.h.cad_fail_max_duration_ms()
+    }
+    fn interference_threshold(&self) -> i16 {
+        self.h.interference_threshold()
+    }
+    fn duty_cycle(&self) -> DutyCycle {
+        self.h.duty_cycle()
+    }
+    fn duty_cycle_window_ms(&self) -> u32 {
+        self.h.duty_cycle_window_ms()
+    }
+    fn lbt_refusal(&self) -> LbtRefusal {
+        self.h.lbt_refusal()
+    }
+    fn tx_starvation_ms(&self) -> Option<u32> {
+        self.h.tx_starvation_ms()
+    }
+    fn on_tx_starvation(&mut self, streak_ms: u32) {
+        self.h.on_tx_starvation(streak_ms);
+    }
+    fn airtime_accounting(&self) -> AirtimeAccounting {
+        self.h.airtime_accounting()
+    }
+    fn deadline_maintenance(&self) -> bool {
+        self.h.deadline_maintenance()
+    }
+    fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
+        let mut ctx = MeshCtx::new(io, self.tables, self.self_id, self.pending);
+        let action = on_recv_packet(self.h, &mut ctx, pkt);
+        flush_floods(self.h, &mut ctx);
+        action
+    }
+    fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.h.log_rx_raw(snr, rssi, raw);
+    }
+    fn log_rx(&mut self, p: &Packet, len: usize, score: f32) {
+        self.h.log_rx(p, len, score);
+    }
+    fn log_tx(&mut self, p: &Packet, len: usize) {
+        self.h.log_tx(p, len);
+    }
+    fn log_tx_fail(&mut self, p: &Packet, len: usize) {
+        self.h.log_tx_fail(p, len);
+    }
+}
+
+/// `wasSeen` then `markSeen`: true the first time. Flood duplicates are reported to the handler.
+fn first_sighting<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
+    if ctx.tables.was_seen(p) {
+        if p.is_route_flood() {
+            h.on_duplicate_heard(ctx, p);
+        }
+        false
+    } else {
+        ctx.tables.mark_seen(p);
+        true
+    }
+}
+
+/// `Mesh::onRecvPacket` (`Mesh.cpp:96-403` in ZephCore).
+fn on_recv_packet<H: MeshHandler>(
+    h: &mut H,
+    ctx: &mut MeshCtx<'_>,
+    pkt: &mut Packet,
+) -> RecvAction {
+    let ty = pkt.payload_type();
+    let pl = usize::from(pkt.payload_len);
+
+    if pkt.is_route_direct() && ty == PAYLOAD_TYPE_TRACE {
+        return route_trace(h, ctx, pkt);
+    }
+
+    if pkt.is_route_direct() && ty == PAYLOAD_TYPE_CONTROL && pl > 0 && pkt.payload[0] & 0x80 != 0 {
+        if pkt.path_hash_count() == 0 {
+            h.on_control_data_recv(ctx, pkt);
+        }
+        return RecvAction::Release; // only zero-hop for this subset
+    }
+
+    if pkt.is_route_direct() && pkt.path_hash_count() > 0 {
+        return route_direct(h, ctx, pkt);
+    }
+
+    if pkt.is_route_flood() {
+        if h.filter_recv_flood(ctx, pkt) {
+            return RecvAction::Release;
+        }
+        h.on_flood_heard(ctx, pkt);
+    }
+
+    match ty {
+        PAYLOAD_TYPE_ACK => {
+            if pl >= 4 && first_sighting(h, ctx, pkt) {
+                if h.on_ack_recv(ctx, pkt, read_u32(&pkt.payload)) {
+                    pkt.mark_do_not_retransmit();
+                }
+                return route_recv(h, ctx, pkt);
+            }
+        }
+        PAYLOAD_TYPE_PATH | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_TXT_MSG => {
+            if pl > 2 + CIPHER_MAC_SIZE && first_sighting(h, ctx, pkt) {
+                recv_peer_datagram(h, ctx, pkt);
+                return route_recv(h, ctx, pkt);
+            }
+        }
+        PAYLOAD_TYPE_ANON_REQ => {
+            if pl > 1 + PUB_KEY_SIZE + 2 && first_sighting(h, ctx, pkt) {
+                recv_anon(h, ctx, pkt);
+                return route_recv(h, ctx, pkt);
+            }
+        }
+        PAYLOAD_TYPE_GRP_DATA | PAYLOAD_TYPE_GRP_TXT => {
+            if pl > 1 + 2 && first_sighting(h, ctx, pkt) {
+                recv_group(h, ctx, pkt);
+                return route_recv(h, ctx, pkt);
+            }
+        }
+        PAYLOAD_TYPE_ADVERT => {
+            if pl >= ADVERT_HEADER_LEN
+                && pkt.payload[..PUB_KEY_SIZE] != ctx.self_id.identity().pub_key
+                // F5: only 32 bytes are signed; longer adverts would defeat dedup.
+                && pl - ADVERT_HEADER_LEN <= MAX_ADVERT_DATA_SIZE
+                && first_sighting(h, ctx, pkt)
+                && recv_advert(h, ctx, pkt)
+            {
+                return route_recv(h, ctx, pkt);
+            }
+        }
+        PAYLOAD_TYPE_RAW_CUSTOM => {
+            if pkt.is_route_direct() && !ctx.tables.was_seen(pkt) {
+                ctx.tables.mark_seen(pkt);
+                h.on_raw_data_recv(ctx, pkt);
+            }
+        }
+        PAYLOAD_TYPE_MULTIPART if pl >= 5 && pkt.payload[0] & 0x0F == PAYLOAD_TYPE_ACK => {
+            let tmp = multipart_inner(pkt);
+            if first_sighting(h, ctx, &tmp) {
+                // Marking `tmp` (as upstream) has no effect: multipart ACKs are not routed here.
+                let _ = h.on_ack_recv(ctx, &tmp, read_u32(&tmp.payload));
+            }
+        }
+        _ => {} // unknown types are not flooded
+    }
+    RecvAction::Release
+}
+
+/// The packet inside a multipart ACK: same header and path, payload minus the first byte.
+fn multipart_inner(pkt: &Packet) -> Packet {
+    let pl = usize::from(pkt.payload_len);
+    let mut tmp = Packet::new();
+    tmp.header = pkt.header;
+    tmp.path_len = pkt.path_len;
+    let bl = pkt.path_byte_len();
+    tmp.path[..bl].copy_from_slice(&pkt.path[..bl]);
+    tmp.payload_len = (pl - 1) as u8;
+    tmp.payload[..pl - 1].copy_from_slice(&pkt.payload[1..pl]);
+    tmp
+}
+
+fn route_trace<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) -> RecvAction {
+    let pl = usize::from(pkt.payload_len);
+    if usize::from(pkt.path_len) >= MAX_PATH_SIZE || pl < 9 {
+        return RecvAction::Release; // ZephCore Mesh.cpp:98: header must be present
+    }
+    let tag = read_u32(&pkt.payload[0..4]);
+    let auth = read_u32(&pkt.payload[4..8]);
+    let flags = pkt.payload[8];
+    let path_sz = flags & 0x03;
+    let len = pl - 9;
+    let offset = usize::from(pkt.path_len) << path_sz;
+    if offset >= len {
+        let p: &Packet = pkt;
+        let snrs = &p.path[..usize::from(p.path_len)];
+        h.on_trace_recv(ctx, p, tag, auth, flags, snrs, &p.payload[9..pl]);
+        return RecvAction::Release;
+    }
+    let start = 9 + offset;
+    let end = start + (1usize << path_sz);
+    let is_next = end <= pl
+        && ctx
+            .self_id
+            .identity()
+            .is_hash_match(&pkt.payload[start..end]);
+    if is_next && h.allow_packet_forward(ctx, pkt) && !ctx.tables.was_seen(pkt) {
+        ctx.tables.mark_seen(pkt);
+        pkt.path[usize::from(pkt.path_len)] = pkt.snr_q4 as u8; // SNR, not a hash
+        pkt.path_len += 1;
+        let delay_ms = h.direct_retransmit_delay_ms(ctx, pkt);
+        return RecvAction::Retransmit {
+            priority: 5,
+            delay_ms,
+        };
+    }
+    RecvAction::Release
+}
+
+fn route_direct<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) -> RecvAction {
+    let ty = pkt.payload_type();
+    if ty == PAYLOAD_TYPE_ACK
+        && pkt.payload_len >= 4
+        && h.on_ack_recv(ctx, pkt, read_u32(&pkt.payload))
+    // "early received" ACK
+    {
+        // Upstream marks it and carries on, retransmitting the 0xFF-header packet as an
+        // unknown type if this node is the next hop. It was for this node: release it.
+        pkt.mark_do_not_retransmit();
+        return RecvAction::Release;
+    }
+    let hs = usize::from(pkt.path_hash_size());
+    if ctx.self_id.identity().is_hash_match(&pkt.path[..hs]) && h.allow_packet_forward(ctx, pkt) {
+        let d = h.direct_retransmit_delay_ms(ctx, pkt);
+        if ty == PAYLOAD_TYPE_MULTIPART {
+            forward_multipart_direct(h, ctx, pkt, d);
+            return RecvAction::Release;
+        }
+        if ty == PAYLOAD_TYPE_ACK {
+            if !ctx.tables.was_seen(pkt) {
+                ctx.tables.mark_seen(pkt);
+                remove_self_from_path(pkt);
+                route_direct_acks(h, ctx, pkt, d);
+            }
+            return RecvAction::Release;
+        }
+        if !ctx.tables.was_seen(pkt) {
+            ctx.tables.mark_seen(pkt);
+            remove_self_from_path(pkt);
+            return RecvAction::Retransmit {
+                priority: 0, // routed traffic is the highest priority
+                delay_ms: d,
+            };
+        }
+    }
+    RecvAction::Release
+}
+
+fn remove_self_from_path(pkt: &mut Packet) {
+    let sz = usize::from(pkt.path_hash_size());
+    let n = pkt.path_hash_count();
+    if n == 0 {
+        return;
+    }
+    let old = usize::from(n) * sz;
+    pkt.path_len = (pkt.path_len & !PATH_COUNT_MASK) | (n - 1);
+    pkt.path.copy_within(sz..old, 0);
+}
+
+/// `routeRecvPacket`: append this node's hash and retransmit a flood if allowed.
+fn route_recv<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) -> RecvAction {
+    let n = pkt.path_hash_count();
+    let hs = usize::from(pkt.path_hash_size());
+    let next = (usize::from(n) + 1) * hs;
+    if pkt.is_route_flood()
+        && !pkt.is_marked_do_not_retransmit()
+        && next <= MAX_PATH_SIZE
+        && n < PATH_COUNT_MASK
+        && h.allow_packet_forward(ctx, pkt)
+    {
+        ctx.self_id
+            .identity()
+            .copy_hash_to(&mut pkt.path[next - hs..next]);
+        pkt.path_len = (pkt.path_len & !PATH_COUNT_MASK) | (n + 1);
+        h.on_forward_queued(ctx, pkt);
+        let delay_ms = h.retransmit_delay_ms(ctx, pkt);
+        // Closer sources first: priority grows with the hop count.
+        return RecvAction::Retransmit {
+            priority: n + 1,
+            delay_ms,
+        };
+    }
+    RecvAction::Release
+}
+
+fn forward_multipart_direct<H: MeshHandler>(
+    h: &mut H,
+    ctx: &mut MeshCtx<'_>,
+    pkt: &Packet,
+    delay_ms: u32,
+) {
+    let remaining = pkt.payload[0] >> 4;
+    if pkt.payload[0] & 0x0F == PAYLOAD_TYPE_ACK && pkt.payload_len >= 5 {
+        let mut tmp = multipart_inner(pkt);
+        if !ctx.tables.was_seen(&tmp) {
+            ctx.tables.mark_seen(&tmp);
+            remove_self_from_path(&mut tmp);
+            let d = delay_ms.wrapping_add((u32::from(remaining) + 1) * ACK_SPACING_MS);
+            route_direct_acks(h, ctx, &tmp, d);
+        }
+    }
+}
+
+/// `routeDirectRecvAcks`: the extra multipart ACKs, then the ACK, along the remaining path.
+fn route_direct_acks<H: MeshHandler>(
+    h: &mut H,
+    ctx: &mut MeshCtx<'_>,
+    pkt: &Packet,
+    mut delay_ms: u32,
+) {
+    if pkt.is_marked_do_not_retransmit() {
+        return;
+    }
+    let ack = &pkt.payload[..usize::from(pkt.payload_len)];
+    let bl = pkt.path_byte_len();
+    let direct = |ctx: &mut MeshCtx<'_>, a: &PacketHandle| {
+        let p = ctx.pool.get_mut(a);
+        p.path_len = pkt.path_len;
+        p.path[..bl].copy_from_slice(&pkt.path[..bl]);
+        p.header = (p.header & !PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT;
+    };
+    let mut extra = h.extra_ack_transmit_count();
+    while extra > 0 {
+        if let Some(a1) = ctx.create_multi_ack_bytes(ack, extra) {
+            direct(ctx, &a1);
+            ctx.send_packet(a1, 0, delay_ms);
+            delay_ms = delay_ms.wrapping_add(ACK_SPACING_MS);
+        }
+        extra -= 1;
+    }
+    if let Some(a2) = ctx.create_ack_bytes(ack) {
+        direct(ctx, &a2);
+        ctx.send_packet(a2, 0, delay_ms);
+    }
+}
+
+/// PATH / REQ / RESPONSE / TXT_MSG addressed to this node: try each matching peer's secret.
+fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) {
+    let ty = pkt.payload_type();
+    let pl = usize::from(pkt.payload_len);
+    let dest_hash = pkt.payload[0];
+    let src_hash = pkt.payload[1];
+    if !ctx.self_id.identity().is_hash_match(&[dest_hash]) {
+        return;
+    }
+    let mut peers = Vec::<u16, MAX_SEARCH_RESULTS>::new();
+    h.search_peers_by_hash(ctx.self_id, src_hash, &mut peers);
+    let mut found = false;
+    for &idx in &peers {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        h.peer_shared_secret(ctx.self_id, idx, &mut secret);
+        let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
+        let Some(len) = mac_then_decrypt(&secret, &mut data[..], &pkt.payload[2..pl]) else {
+            continue;
+        };
+        if ty == PAYLOAD_TYPE_PATH {
+            let path_len = data[0];
+            if !Packet::is_valid_path_len(path_len) {
+                break; // reject bad encoding (upstream leaves `found` false)
+            }
+            let bl = usize::from(path_len & PATH_COUNT_MASK)
+                * (usize::from(path_len >> PATH_SIZE_SHIFT) + 1);
+            if 1 + bl + 1 > len {
+                break; // ZephCore Mesh.cpp:235: the inner path must fit
+            }
+            let path = &data[1..1 + bl];
+            let extra_type = data[1 + bl] & 0x0F;
+            let extra = &data[2 + bl..len];
+            let p: &Packet = pkt;
+            if h.on_peer_path_recv(ctx, p, idx, &secret, path, path_len, extra_type, extra)
+                && p.is_route_flood()
+            {
+                // Send a reciprocal path back to the sender, directly.
+                let back = &p.path[..p.path_byte_len()];
+                if let Some(rp) =
+                    ctx.create_path_return(&[src_hash], &secret, back, p.path_len, 0, &[])
+                {
+                    ctx.send_direct(rp, path, path_len, PATH_RETURN_DELAY_MS);
+                }
+            }
+        } else {
+            h.on_peer_data_recv(ctx, pkt, ty, idx, &secret, &data[..len]);
+        }
+        found = true;
+        break;
+    }
+    if found {
+        pkt.mark_do_not_retransmit(); // it was for this node
+    }
+}
+
+fn recv_anon<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) {
+    let pl = usize::from(pkt.payload_len);
+    if !ctx.self_id.identity().is_hash_match(&pkt.payload[..1]) {
+        return;
+    }
+    let mut key = [0u8; PUB_KEY_SIZE];
+    key.copy_from_slice(&pkt.payload[1..1 + PUB_KEY_SIZE]);
+    let sender = Identity::new(key);
+    let Some(secret) = ctx.self_id.shared_secret(&key) else {
+        return; // off-curve or small-order key: never decrypt with a guessable secret
+    };
+    let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
+    let ct = &pkt.payload[1 + PUB_KEY_SIZE..pl];
+    if let Some(len) = mac_then_decrypt(secret.as_bytes(), &mut data[..], ct) {
+        h.on_anon_data_recv(ctx, pkt, secret.as_bytes(), &sender, &data[..len]);
+        pkt.mark_do_not_retransmit();
+    }
+}
+
+fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
+    let ty = pkt.payload_type();
+    let pl = usize::from(pkt.payload_len);
+    let mut channels = Vec::<GroupChannel, MAX_HASH_MATCHES>::new();
+    h.search_channels_by_hash(pkt.payload[0], &mut channels);
+    for ch in &channels {
+        let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
+        if let Some(len) = mac_then_decrypt(&ch.secret, &mut data[..], &pkt.payload[1..pl]) {
+            h.on_group_data_recv(ctx, pkt, ty, ch, &data[..len]);
+            break;
+        }
+    }
+}
+
+/// Verifies an advert's signature and reports it; false if forged.
+fn recv_advert<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) -> bool {
+    let pl = usize::from(pkt.payload_len);
+    let mut key = [0u8; PUB_KEY_SIZE];
+    key.copy_from_slice(&pkt.payload[..PUB_KEY_SIZE]);
+    let id = Identity::new(key);
+    let ts = read_u32(&pkt.payload[PUB_KEY_SIZE..]);
+    let mut sig = [0u8; SIGNATURE_SIZE];
+    sig.copy_from_slice(&pkt.payload[PUB_KEY_SIZE + 4..ADVERT_HEADER_LEN]);
+    let app_data = &pkt.payload[ADVERT_HEADER_LEN..pl];
+    let mut msg = [0u8; PUB_KEY_SIZE + 4 + MAX_ADVERT_DATA_SIZE];
+    let msg_len = PUB_KEY_SIZE + 4 + app_data.len();
+    msg[..PUB_KEY_SIZE + 4].copy_from_slice(&pkt.payload[..PUB_KEY_SIZE + 4]);
+    msg[PUB_KEY_SIZE + 4..msg_len].copy_from_slice(app_data);
+    if !id.verify(&sig, &msg[..msg_len]) {
+        return false;
+    }
+    h.on_advert_recv(ctx, pkt, &id, ts, app_data);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatcher::ERR_EVENT_FULL;
+    use crate::dispatcher::test_support::*;
+    use std::vec;
+    use std::vec::Vec as StdVec;
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Ev {
+        Ack(u32),
+        Peer {
+            ty: u8,
+            sender: u16,
+            data: StdVec<u8>,
+        },
+        Path {
+            sender: u16,
+            path: StdVec<u8>,
+            path_len: u8,
+            extra_type: u8,
+        },
+        Advert {
+            id: [u8; 32],
+            ts: u32,
+            app: StdVec<u8>,
+        },
+        Anon {
+            sender: [u8; 32],
+            data: StdVec<u8>,
+        },
+        Group {
+            ty: u8,
+            data: StdVec<u8>,
+        },
+        Trace {
+            tag: u32,
+            auth: u32,
+            flags: u8,
+            snrs: StdVec<u8>,
+            hashes: StdVec<u8>,
+        },
+        Control(StdVec<u8>),
+        Raw(StdVec<u8>),
+        Dup,
+        FloodHeard,
+        Forwarded,
+        Maint,
+    }
+
+    #[derive(Default)]
+    struct H {
+        forward: bool,
+        filter: bool,
+        accept_path: bool,
+        extra_acks: u8,
+        jitter: u32,
+        maint_in: Option<u32>,
+        peers: StdVec<(u8, u16, [u8; 32])>,
+        /// Peers by public key; the secret is computed from `self_id` on demand.
+        lazy_peers: StdVec<(u16, [u8; 32])>,
+        consume_acks: StdVec<u32>,
+        channels: StdVec<([u8; 1], [u8; 32])>,
+        events: StdVec<Ev>,
+    }
+
+    impl H {
+        fn take(&mut self) -> StdVec<Ev> {
+            core::mem::take(&mut self.events)
+        }
+        /// Events other than the per-flood bookkeeping ones.
+        fn take_main(&mut self) -> StdVec<Ev> {
+            self.take()
+                .into_iter()
+                .filter(|e| !matches!(e, Ev::FloodHeard | Ev::Forwarded | Ev::Dup))
+                .collect()
+        }
+    }
+
+    impl MeshHandler for H {
+        fn filter_recv_flood(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+            self.filter
+        }
+        fn allow_packet_forward(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+            self.forward
+        }
+        fn initial_flood_jitter_ms(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+            self.jitter
+        }
+        fn extra_ack_transmit_count(&self) -> u8 {
+            self.extra_acks
+        }
+        fn on_flood_heard(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) {
+            self.events.push(Ev::FloodHeard);
+        }
+        fn on_duplicate_heard(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) {
+            self.events.push(Ev::Dup);
+        }
+        fn on_forward_queued(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) {
+            self.events.push(Ev::Forwarded);
+        }
+        fn ms_until_maintenance(&self, _now: u32) -> Option<u32> {
+            self.maint_in
+        }
+        fn on_maintenance(&mut self, _c: &mut MeshCtx<'_>) {
+            self.events.push(Ev::Maint);
+        }
+        fn search_peers_by_hash(
+            &mut self,
+            _self_id: &LocalIdentity,
+            hash: u8,
+            out: &mut Vec<u16, MAX_SEARCH_RESULTS>,
+        ) {
+            for (hh, idx, _) in &self.peers {
+                if *hh == hash {
+                    let _ = out.push(*idx);
+                }
+            }
+            for (idx, key) in &self.lazy_peers {
+                if key[0] == hash {
+                    let _ = out.push(*idx);
+                }
+            }
+        }
+        fn peer_shared_secret(&mut self, self_id: &LocalIdentity, idx: u16, out: &mut [u8; 32]) {
+            if let Some(p) = self.peers.iter().find(|p| p.1 == idx) {
+                out.copy_from_slice(&p.2);
+            } else if let Some((_, key)) = self.lazy_peers.iter().find(|p| p.0 == idx)
+                && let Some(ss) = self_id.shared_secret(key)
+            {
+                out.copy_from_slice(ss.as_bytes());
+            }
+        }
+        fn search_channels_by_hash(
+            &mut self,
+            hash: u8,
+            out: &mut Vec<GroupChannel, MAX_HASH_MATCHES>,
+        ) {
+            for (hh, secret) in &self.channels {
+                if hh[0] == hash {
+                    let _ = out.push(GroupChannel {
+                        hash: *hh,
+                        secret: *secret,
+                    });
+                }
+            }
+        }
+        fn on_peer_data_recv(
+            &mut self,
+            _c: &mut MeshCtx<'_>,
+            _p: &Packet,
+            ty: u8,
+            sender: u16,
+            _s: &[u8; 32],
+            data: &[u8],
+        ) {
+            self.events.push(Ev::Peer {
+                ty,
+                sender,
+                data: data.to_vec(),
+            });
+        }
+        fn on_peer_path_recv(
+            &mut self,
+            _c: &mut MeshCtx<'_>,
+            _p: &Packet,
+            sender: u16,
+            _s: &[u8; 32],
+            path: &[u8],
+            path_len: u8,
+            extra_type: u8,
+            _extra: &[u8],
+        ) -> bool {
+            self.events.push(Ev::Path {
+                sender,
+                path: path.to_vec(),
+                path_len,
+                extra_type,
+            });
+            self.accept_path
+        }
+        fn on_advert_recv(
+            &mut self,
+            _c: &mut MeshCtx<'_>,
+            _p: &Packet,
+            id: &Identity,
+            ts: u32,
+            app: &[u8],
+        ) {
+            self.events.push(Ev::Advert {
+                id: id.pub_key,
+                ts,
+                app: app.to_vec(),
+            });
+        }
+        fn on_anon_data_recv(
+            &mut self,
+            _c: &mut MeshCtx<'_>,
+            _p: &Packet,
+            _s: &[u8; 32],
+            sender: &Identity,
+            data: &[u8],
+        ) {
+            self.events.push(Ev::Anon {
+                sender: sender.pub_key,
+                data: data.to_vec(),
+            });
+        }
+        fn on_group_data_recv(
+            &mut self,
+            _c: &mut MeshCtx<'_>,
+            _p: &Packet,
+            ty: u8,
+            _ch: &GroupChannel,
+            data: &[u8],
+        ) {
+            self.events.push(Ev::Group {
+                ty,
+                data: data.to_vec(),
+            });
+        }
+        fn on_ack_recv(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet, ack: u32) -> bool {
+            self.events.push(Ev::Ack(ack));
+            self.consume_acks.contains(&ack)
+        }
+        fn on_trace_recv(
+            &mut self,
+            _c: &mut MeshCtx<'_>,
+            _p: &Packet,
+            tag: u32,
+            auth: u32,
+            flags: u8,
+            snrs: &[u8],
+            hashes: &[u8],
+        ) {
+            self.events.push(Ev::Trace {
+                tag,
+                auth,
+                flags,
+                snrs: snrs.to_vec(),
+                hashes: hashes.to_vec(),
+            });
+        }
+        fn on_control_data_recv(&mut self, _c: &mut MeshCtx<'_>, p: &Packet) {
+            self.events.push(Ev::Control(
+                p.payload[..usize::from(p.payload_len)].to_vec(),
+            ));
+        }
+        fn on_raw_data_recv(&mut self, _c: &mut MeshCtx<'_>, p: &Packet) {
+            self.events
+                .push(Ev::Raw(p.payload[..usize::from(p.payload_len)].to_vec()));
+        }
+    }
+
+    struct Node {
+        clock: TestClock,
+        rtc: TestRtc,
+        rng: ScriptRng,
+        mesh: Mesh<FakeRadio>,
+        h: H,
+    }
+
+    impl Node {
+        fn new(seed: u8) -> Self {
+            let mut radio = FakeRadio::default();
+            radio.score = 1.0; // no score-based RX delay
+            Self {
+                clock: TestClock::new(1000),
+                rtc: TestRtc(1_700_000_000 + u32::from(seed)),
+                rng: ScriptRng::default(),
+                mesh: Mesh::new(radio, LocalIdentity::from_seed(&[seed; 32]), 1000),
+                h: H::default(),
+            }
+        }
+        fn id(&self) -> Identity {
+            *self.mesh.self_id().identity()
+        }
+        fn hash(&self) -> u8 {
+            self.id().pub_key[0]
+        }
+        fn now(&self) -> u32 {
+            self.clock.get()
+        }
+        fn poll(&mut self) -> Wake {
+            let mut env = Env {
+                ms: &self.clock,
+                rtc: &mut self.rtc,
+                rng: &mut self.rng,
+            };
+            self.mesh.poll(&mut self.h, &mut env)
+        }
+        fn ctx<T>(&mut self, f: impl FnOnce(&mut H, &mut MeshCtx<'_>) -> T) -> T {
+            let mut env = Env {
+                ms: &self.clock,
+                rtc: &mut self.rtc,
+                rng: &mut self.rng,
+            };
+            self.mesh.with_ctx(&mut self.h, &mut env, f)
+        }
+        fn rx(&mut self, frame: &[u8]) {
+            self.mesh.radio().push(frame);
+            self.poll();
+        }
+        fn free(&mut self) -> usize {
+            self.mesh.dispatcher().pool().free_count()
+        }
+        fn queued(&self) -> usize {
+            self.mesh.dispatcher().pool().outbound_total()
+        }
+        /// Runs polls (completing each TX at once) until idle or `horizon_ms` passes.
+        fn flush_tx(&mut self, horizon_ms: u32) -> StdVec<StdVec<u8>> {
+            let end = self.now().wrapping_add(horizon_ms);
+            for _ in 0..10_000 {
+                let w = self.poll();
+                if self.mesh.radio().active {
+                    self.mesh.radio().completion = true;
+                    continue;
+                }
+                match w {
+                    Wake::Now => {}
+                    Wake::At(t) if end.wrapping_sub(t) as i32 >= 0 => self.clock.set(t),
+                    _ => return core::mem::take(&mut self.mesh.radio().sent),
+                }
+            }
+            panic!("flush_tx did not settle");
+        }
+    }
+
+    fn frame(header: u8, path_len: u8, path: &[u8], payload: &[u8]) -> StdVec<u8> {
+        let mut f = vec![header, path_len];
+        f.extend_from_slice(path);
+        f.extend_from_slice(payload);
+        f
+    }
+
+    fn hdr(ty: u8, route: u8) -> u8 {
+        (ty << PH_TYPE_SHIFT) | route
+    }
+
+    /// Three nodes with distinct one-byte hashes.
+    fn nodes() -> (Node, Node, Node) {
+        let (a, b, c) = (Node::new(1), Node::new(2), Node::new(3));
+        assert!(a.hash() != b.hash() && a.hash() != c.hash() && b.hash() != c.hash());
+        (a, b, c)
+    }
+
+    /// A hop hash that is none of the given ones.
+    fn other(not: &[u8]) -> u8 {
+        (0u8..=255).find(|x| !not.contains(x)).unwrap()
+    }
+
+    fn secret(a: &Node, b: &Node) -> [u8; 32] {
+        *a.mesh
+            .self_id()
+            .shared_secret(&b.id().pub_key)
+            .unwrap()
+            .as_bytes()
+    }
+
+    fn parse(f: &[u8]) -> Packet {
+        let mut p = Packet::new();
+        assert!(crate::dispatcher::try_parse_packet(&mut p, f));
+        p
+    }
+
+    #[test]
+    fn flood_forward_appends_hash_and_dedups() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let x = other(&[a.hash()]);
+        let payload = [0x55, 0x66, 1, 2, 3, 4, 5];
+        let f = frame(
+            hdr(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_FLOOD),
+            1,
+            &[x],
+            &payload,
+        );
+        a.rx(&f);
+        assert_eq!(a.queued(), 1);
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(2));
+        let sent = a.flush_tx(1000);
+        assert_eq!(sent, vec![frame(0x09, 2, &[x, a.hash()], &payload)]);
+        assert_eq!(a.h.take(), vec![Ev::FloodHeard, Ev::Forwarded]);
+        // the same packet again, and our own retransmission heard back
+        a.rx(&f);
+        a.rx(&sent[0]);
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(
+            a.h.take(),
+            vec![Ev::FloodHeard, Ev::Dup, Ev::FloodHeard, Ev::Dup]
+        );
+        assert_eq!(a.mesh.tables().num_flood_dups(), 2);
+        assert_eq!(a.free(), 32);
+        assert_eq!(a.mesh.stats().sent_flood, 1);
+        assert_eq!(a.mesh.stats().recv_flood, 3);
+    }
+
+    #[test]
+    fn flood_not_forwarded_by_default_or_when_filtered() {
+        let (mut a, _, _) = nodes();
+        let f = frame(0x09, 0, &[], &[0x55, 0x66, 1, 2, 3]);
+        a.rx(&f);
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.h.take(), vec![Ev::FloodHeard]);
+        a.h.forward = true;
+        a.h.filter = true;
+        a.rx(&frame(0x09, 0, &[], &[0x55, 0x66, 9, 9, 9]));
+        assert!(a.flush_tx(1000).is_empty());
+        assert!(a.h.take().is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn flood_at_63_hops_is_not_forwarded() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let path = [other(&[a.hash()]); 63];
+        a.rx(&frame(0x09, 63, &path, &[0x55, 0x66, 1, 2, 3]));
+        assert!(a.flush_tx(1000).is_empty());
+        // 62 hops still forwards, to 63
+        a.rx(&frame(0x09, 62, &path[..62], &[0x55, 0x66, 1, 2, 4]));
+        let sent = a.flush_tx(1000);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][1], 63);
+    }
+
+    #[test]
+    fn direct_forward_strips_self_and_only_when_next_hop() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let x = other(&[a.hash()]);
+        let payload = [0x55, 0x66, 1, 2, 3];
+        let h = hdr(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_DIRECT);
+        a.rx(&frame(h, 2, &[a.hash(), x], &payload));
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(0));
+        assert_eq!(a.flush_tx(1000), vec![frame(h, 1, &[x], &payload)]);
+        a.rx(&frame(h, 2, &[a.hash(), x], &payload)); // duplicate
+        a.rx(&frame(h, 2, &[x, a.hash()], &[0x55, 0x66, 7])); // not the next hop
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.mesh.tables().num_direct_dups(), 1);
+        // two-byte hashes: 0x41 -> 0x40 keeps the width
+        let id = a.id().pub_key;
+        a.rx(&frame(h, 0x41, &id[..2], &[0x55, 0x66, 8]));
+        assert_eq!(
+            a.flush_tx(1000),
+            vec![frame(h, 0x40, &[], &[0x55, 0x66, 8])]
+        );
+        // ... and a two-byte flood gains a two-byte hash
+        let pl = [0x55, 0x66, 9, 9, 9];
+        a.rx(&frame(0x09, 0x40, &[], &pl));
+        assert_eq!(a.flush_tx(1000), vec![frame(0x09, 0x41, &id[..2], &pl)]);
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn trace_forwards_with_snr_and_reports_at_end() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let x = other(&[a.hash()]);
+        let h = hdr(PAYLOAD_TYPE_TRACE, ROUTE_TYPE_DIRECT);
+        let mut payload = StdVec::new();
+        payload.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        payload.extend_from_slice(&0x5566_7788u32.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&[a.hash(), x]);
+        a.rx(&frame(h, 0, &[], &payload));
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(5));
+        assert_eq!(a.flush_tx(1000), vec![frame(h, 1, &[0xF7], &payload)]); // SNR -9
+        // not our turn (offset 1 -> x)
+        a.rx(&frame(h, 1, &[0x10], &payload));
+        assert!(a.flush_tx(1000).is_empty());
+        // end of path: reported, not forwarded
+        a.rx(&frame(h, 2, &[0x10, 0x20], &payload));
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(
+            a.h.take(),
+            vec![Ev::Trace {
+                tag: 0x1122_3344,
+                auth: 0x5566_7788,
+                flags: 0,
+                snrs: vec![0x10, 0x20],
+                hashes: vec![a.hash(), x],
+            }]
+        );
+        // two-byte hashes (flags & 3 == 1)
+        let id = a.id().pub_key;
+        let mut p2 = payload[..8].to_vec();
+        p2.push(1);
+        p2.extend_from_slice(&[id[0], id[1], x, x]);
+        a.rx(&frame(h, 0, &[], &p2));
+        assert_eq!(a.flush_tx(1000).len(), 1);
+        a.rx(&frame(h, 1, &[0x10], &p2));
+        assert!(a.flush_tx(1000).is_empty());
+        // malformed: header shorter than 9, and an 8-byte hash past the payload
+        a.rx(&frame(h, 0, &[], &payload[..8]));
+        let mut p3 = payload[..8].to_vec();
+        p3.push(3);
+        p3.extend_from_slice(&id[..3]);
+        a.rx(&frame(h, 0, &[], &p3));
+        assert!(a.flush_tx(1000).is_empty());
+        assert!(a.h.take().is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn acks_flood_direct_extra_and_multipart() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let x = other(&[a.hash()]);
+        let ack = 0xDEAD_BEEFu32.to_le_bytes();
+        let fh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD);
+        a.rx(&frame(fh, 0, &[], &ack));
+        a.rx(&frame(fh, 0, &[], &ack));
+        a.rx(&frame(fh, 0, &[], &ack[..3])); // incomplete
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0xDEAD_BEEF)]);
+        assert_eq!(a.flush_tx(1000), vec![frame(fh, 1, &[a.hash()], &ack)]);
+
+        // direct ACK through us with two extra multipart ACKs
+        a.h.extra_acks = 2;
+        let dh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT);
+        let ack2 = 0x0102_0304u32.to_le_bytes();
+        let t0 = a.now();
+        a.rx(&frame(dh, 2, &[a.hash(), x], &ack2));
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0x0102_0304)]); // "early received"
+        let pool = a.mesh.dispatcher().pool();
+        assert_eq!(pool.outbound_total(), 3);
+        let mph = hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_DIRECT);
+        let mut want = StdVec::new();
+        for (i, rem) in [2u8, 1].into_iter().enumerate() {
+            let p = pool.outbound_packet(i).unwrap();
+            assert_eq!(p.header, mph);
+            assert_eq!(p.payload[..5], [(rem << 4) | PAYLOAD_TYPE_ACK, 4, 3, 2, 1]);
+            assert_eq!(pool.outbound_schedule(i), Some(t0 + 300 * i as u32));
+            want.push(frame(mph, 1, &[x], &p.payload[..5]));
+        }
+        assert_eq!(pool.outbound_schedule(2), Some(t0 + 600));
+        want.push(frame(dh, 1, &[x], &ack2));
+        assert_eq!(a.flush_tx(1000), want);
+        a.rx(&frame(dh, 2, &[a.hash(), x], &ack2)); // seen: not forwarded again
+        assert!(a.flush_tx(1000).is_empty());
+        a.h.take();
+
+        // multipart ACK heard zero-hop
+        a.h.extra_acks = 0;
+        let mp = [(1 << 4) | PAYLOAD_TYPE_ACK, 9, 8, 7, 6];
+        a.rx(&frame(mph, 0, &[], &mp));
+        a.rx(&frame(mph, 0, &[], &mp));
+        a.rx(&frame(mph, 0, &[], &mp[..4])); // too short
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0x0607_0809)]);
+        // multipart ACK routed through us: becomes a plain ACK after (remaining + 1) * 300
+        let t1 = a.now();
+        let mp2 = [(1 << 4) | PAYLOAD_TYPE_ACK, 1, 1, 1, 1];
+        a.rx(&frame(mph, 2, &[a.hash(), x], &mp2));
+        assert_eq!(
+            a.mesh.dispatcher().pool().outbound_schedule(0),
+            Some(t1 + 600)
+        );
+        assert_eq!(a.flush_tx(1000), vec![frame(dh, 1, &[x], &[1, 1, 1, 1])]);
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn peer_datagram_decrypts_and_is_not_forwarded() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&a, &b);
+        assert_eq!(s, secret(&b, &a));
+        let a_id = a.id();
+        b.ctx(|_, c| {
+            let h = c
+                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"hello")
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let sent = b.flush_tx(1000);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][2..4], [a.hash(), b.hash()]);
+
+        a.h.forward = true;
+        a.h.peers = vec![(b.hash(), 7, [0x99; 32]), (b.hash(), 9, s)];
+        a.rx(&sent[0]);
+        let ev = a.h.take_main();
+        let Ev::Peer { ty, sender, data } = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!((*ty, *sender), (PAYLOAD_TYPE_TXT_MSG, 9));
+        assert_eq!(&data[..5], b"hello");
+        assert_eq!(data.len(), 16);
+        assert!(a.flush_tx(1000).is_empty()); // for us: do not retransmit
+
+        // undecryptable (no matching secret): forwarded as any other flood
+        a.h.peers = vec![(b.hash(), 7, [0x99; 32])];
+        let c_id = b.id();
+        b.ctx(|_, c| {
+            let h = c
+                .create_datagram(PAYLOAD_TYPE_REQ, &a_id, &s, b"second")
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let sent = b.flush_tx(1000);
+        a.rx(&sent[0]);
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.flush_tx(1000).len(), 1);
+        // incomplete: dest + src + MAC only
+        a.rx(&frame(0x09, 0, &[], &[a.hash(), c_id.pub_key[0], 1, 2]));
+        assert!(a.h.take_main().is_empty());
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn peer_lookup_gets_self_id_and_up_to_24_matches() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&a, &b);
+        let a_id = a.id();
+        b.ctx(|_, c| {
+            let h = c
+                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"lazy")
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        // 23 wrong candidates first; the 24th is computed from self_id on demand
+        a.h.peers = (0..23).map(|i| (b.hash(), i, [0x99; 32])).collect();
+        a.h.lazy_peers = vec![(23, b.id().pub_key)];
+        a.rx(&f);
+        assert!(matches!(
+            &a.h.take_main()[..],
+            [Ev::Peer { sender: 23, .. }]
+        ));
+        // a 25th match is beyond MAX_SEARCH_RESULTS and never tried
+        b.ctx(|_, c| {
+            let h = c
+                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"again")
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        a.h.peers = (0..24).map(|i| (b.hash(), i, [0x99; 32])).collect();
+        a.rx(&f);
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn consumed_ack_is_marked_and_not_forwarded() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        a.h.consume_acks = vec![0xC0FF_EE00];
+        let x = other(&[a.hash()]);
+        let mine = 0xC0FF_EE00u32.to_le_bytes();
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &mine,
+        ));
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0xC0FF_EE00)]);
+        assert!(
+            a.flush_tx(1000).is_empty(),
+            "flood ACK for us is not forwarded"
+        );
+        // direct ACK with us as next hop: consumed, released, no ACK retransmission
+        a.h.extra_acks = 1;
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT),
+            2,
+            &[a.hash(), x],
+            &mine,
+        ));
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0xC0FF_EE00)]);
+        assert!(a.flush_tx(1000).is_empty());
+        // someone else's ACK still flows
+        let theirs = 7u32.to_le_bytes();
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &theirs,
+        ));
+        assert_eq!(a.flush_tx(1000).len(), 1);
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn path_return_sends_reciprocal_path_directly() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&a, &b);
+        let (x, y) = (
+            other(&[a.hash(), b.hash()]),
+            other(&[a.hash(), b.hash(), 0]),
+        );
+        let a_hash = a.hash();
+        b.ctx(|_, c| {
+            let h = c
+                .create_path_return(&[a_hash], &s, &[0x11, 0x22], 2, 0, &[])
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let mut f = b.flush_tx(1000).remove(0);
+        // it travelled two hops: x, y
+        f[1] = 2;
+        f.splice(2..2, [x, y]);
+        a.h.peers = vec![(b.hash(), 3, s)];
+        a.h.accept_path = true;
+        let t0 = a.now();
+        a.rx(&f);
+        assert_eq!(
+            a.h.take_main(),
+            vec![Ev::Path {
+                sender: 3,
+                path: vec![0x11, 0x22],
+                path_len: 2,
+                extra_type: 0x0F,
+            }]
+        );
+        let pool = a.mesh.dispatcher().pool();
+        assert_eq!(pool.outbound_total(), 1);
+        assert_eq!(pool.outbound_priority(0), Some(1));
+        assert_eq!(pool.outbound_schedule(0), Some(t0 + PATH_RETURN_DELAY_MS));
+        let sent = a.flush_tx(1000);
+        let p = parse(&sent[0]);
+        assert_eq!(p.header, hdr(PAYLOAD_TYPE_PATH, ROUTE_TYPE_DIRECT));
+        assert_eq!(&p.path[..2], &[0x11, 0x22]);
+        assert_eq!(p.payload[..2], [b.hash(), a.hash()]);
+        let mut data = [0u8; MAX_PACKET_PAYLOAD];
+        let n = mac_then_decrypt(&s, &mut data, &p.payload[2..usize::from(p.payload_len)]).unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(data[..4], [2, x, y, 0xFF]);
+
+        // not accepted: no reply; the original is for us, so not forwarded either
+        a.h.accept_path = false;
+        a.h.forward = true;
+        b.ctx(|_, c| {
+            let h = c
+                .create_path_return(&[a_hash], &s, &[0x33], 1, 5, b"xy")
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        a.rx(&f);
+        assert!(matches!(
+            a.h.take_main()[..],
+            [Ev::Path { extra_type: 5, .. }]
+        ));
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn path_with_bad_or_truncated_inner_path_is_rejected_and_routed() {
+        let (mut a, b, _) = nodes();
+        let s = secret(&a, &b);
+        a.h.peers = vec![(b.hash(), 3, s)];
+        a.h.forward = true;
+        for inner in [&[0xC0u8, 0xFF, 1, 2, 3][..], &[20, 1, 2, 3]] {
+            let mut payload = vec![a.hash(), b.hash()];
+            let mut enc = [0u8; 64];
+            let n = encrypt_then_mac(&s, &mut enc, inner);
+            payload.extend_from_slice(&enc[..n]);
+            a.rx(&frame(
+                hdr(PAYLOAD_TYPE_PATH, ROUTE_TYPE_FLOOD),
+                0,
+                &[],
+                &payload,
+            ));
+            assert!(a.h.take_main().is_empty());
+            assert_eq!(a.flush_tx(1000).len(), 1, "not ours after all: forwarded");
+        }
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn anon_req_decrypts_and_off_curve_key_is_routed() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&b, &a);
+        let a_id = a.id();
+        b.ctx(|_, c| {
+            let h = c
+                .create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &a_id, &s, b"login")
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        a.h.forward = true;
+        a.rx(&f);
+        let ev = a.h.take_main();
+        let Ev::Anon { sender, data } = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(*sender, b.id().pub_key);
+        assert_eq!(&data[..5], b"login");
+        assert!(a.flush_tx(1000).is_empty());
+
+        // a sender key that is not a curve point: no decrypt, still flooded
+        let bad = (0u8..=255)
+            .map(|i| {
+                let mut k = [0u8; 32];
+                k[0] = i;
+                k[1] = 0x5A;
+                k
+            })
+            .find(|k| a.mesh.self_id().shared_secret(k).is_none())
+            .unwrap();
+        let mut payload = vec![a.hash()];
+        payload.extend_from_slice(&bad);
+        payload.extend_from_slice(&[0u8; 18]);
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ANON_REQ, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &payload,
+        ));
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.flush_tx(1000).len(), 1);
+        // incomplete
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ANON_REQ, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &payload[..35],
+        ));
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn group_data_decrypts_and_is_still_flooded() {
+        let (mut a, mut b, _) = nodes();
+        let ch = GroupChannel {
+            hash: [0xAB],
+            secret: [5; 32],
+        };
+        let ch2 = ch.clone();
+        b.ctx(|_, c| {
+            let h = c
+                .create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch2, b"hi all")
+                .unwrap();
+            c.send_flood(h, Some([0x1234, 0xABCD]), 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        assert_eq!(
+            f[..5],
+            [hdr(PAYLOAD_TYPE_GRP_TXT, 0), 0x34, 0x12, 0xCD, 0xAB]
+        );
+        a.h.forward = true;
+        a.h.channels = vec![([0xAB], [6; 32]), ([0xAB], [5; 32])];
+        a.rx(&f);
+        let ev = a.h.take_main();
+        let Ev::Group { ty, data } = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(*ty, PAYLOAD_TYPE_GRP_TXT);
+        assert_eq!(&data[..6], b"hi all");
+        let out = a.flush_tx(1000);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][..7], [f[0], 0x34, 0x12, 0xCD, 0xAB, 1, a.hash()]);
+    }
+
+    #[test]
+    fn advert_verified_self_and_forged_ignored() {
+        let (mut a, mut b, _) = nodes();
+        b.ctx(|_, c| {
+            let h = c.create_advert(b"node-b").unwrap();
+            c.send_flood(h, None, 0, 1);
+            assert!(c.create_advert(&[0; 33]).is_none());
+        });
+        let f = b.flush_tx(1000).remove(0);
+        a.h.forward = true;
+        let mut forged = f.clone();
+        forged[2 + 40] ^= 1;
+        a.rx(&forged);
+        assert!(a.h.take_main().is_empty());
+        a.rx(&f);
+        assert_eq!(
+            a.h.take_main(),
+            vec![Ev::Advert {
+                id: b.id().pub_key,
+                ts: b.rtc.0,
+                app: b"node-b".to_vec(),
+            }]
+        );
+        assert_eq!(a.flush_tx(1000).len(), 1);
+        // our own advert heard back
+        a.ctx(|_, c| {
+            let h = c.create_advert(b"me").unwrap();
+            c.send_zero_hop(h, None, 0);
+        });
+        let own = a.flush_tx(1000).remove(0);
+        let mut own_flood = own.clone();
+        own_flood[0] = hdr(PAYLOAD_TYPE_ADVERT, ROUTE_TYPE_FLOOD);
+        a.rx(&own_flood);
+        assert!(a.h.take_main().is_empty());
+        assert!(a.flush_tx(1000).is_empty());
+        // incomplete
+        a.rx(&f[..f.len() - 7]);
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    /// F5: only 32 bytes of app_data are signed, so a longer advert could be varied freely.
+    #[test]
+    fn advert_with_app_data_over_32_bytes_is_dropped() {
+        let (mut a, mut b, _) = nodes();
+        b.ctx(|_, c| {
+            let h = c.create_advert(&[b'n'; 32]).unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        let mut long = f.clone();
+        long.push(0x42);
+        // Upstream truncation would verify: the signed message is unchanged.
+        let p = parse(&long);
+        let mut msg = p.payload[..36].to_vec();
+        msg.extend_from_slice(&p.payload[100..132]);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&p.payload[36..100]);
+        assert!(b.id().verify(&sig, &msg));
+
+        a.h.forward = true;
+        a.rx(&long);
+        assert!(a.h.take_main().is_empty());
+        assert!(a.flush_tx(1000).is_empty());
+        assert!(
+            !a.mesh.tables_mut().was_seen(&p),
+            "not entered in the seen table"
+        );
+        a.rx(&f);
+        assert_eq!(a.h.take_main().len(), 1);
+        assert_eq!(a.flush_tx(1000).len(), 1);
+    }
+
+    #[test]
+    fn raw_and_control_zero_hop_only() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let rh = hdr(PAYLOAD_TYPE_RAW_CUSTOM, ROUTE_TYPE_DIRECT);
+        a.rx(&frame(rh, 0, &[], &[1, 2, 3]));
+        a.rx(&frame(rh, 0, &[], &[1, 2, 3]));
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_RAW_CUSTOM, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &[4],
+        ));
+        let ch = hdr(PAYLOAD_TYPE_CONTROL, ROUTE_TYPE_DIRECT);
+        a.rx(&frame(ch, 0, &[], &[0x81, 7]));
+        a.rx(&frame(ch, 1, &[a.hash()], &[0x81, 8])); // not zero-hop: dropped
+        a.rx(&frame(ch, 0, &[], &[0x01, 9])); // bit 7 clear: unknown, dropped
+        a.rx(&frame(ch, 0, &[], &[])); // empty payload
+        a.rx(&frame(hdr(0x0E, ROUTE_TYPE_FLOOD), 0, &[], &[1])); // unknown type
+        assert_eq!(
+            a.h.take_main(),
+            vec![Ev::Raw(vec![1, 2, 3]), Ev::Control(vec![0x81, 7])]
+        );
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn send_helpers_release_invalid_packets() {
+        let (mut a, _, _) = nodes();
+        a.ctx(|_, c| {
+            let t = c.create_trace(1, 2, 0).unwrap();
+            c.send_flood(t, None, 0, 1);
+            for size in [0, 4] {
+                let h = c.create_ack(1).unwrap();
+                c.send_flood(h, None, 0, size);
+            }
+            let h = c.create_ack(2).unwrap();
+            c.send_direct(h, &[1], 2, 0); // path shorter than path_len
+            let h = c.create_ack(3).unwrap();
+            c.send_direct(h, &[0; 64], 0xC1, 0); // reserved hash size
+            let t = c.create_trace(1, 2, 0).unwrap();
+            c.send_direct(t, &[0; 200], 176, 0); // 9 + 176 > 184
+            let t = c.create_trace(1, 2, 0).unwrap();
+            c.send_direct(t, &[0; 3], 4, 0); // slice too short
+            assert_eq!(c.free_slots(), 32);
+            assert_eq!(c.outbound_total(), 0);
+        });
+        assert_eq!(a.free(), 32);
+        // valid trace: hashes appended, zero-hop, priority 5
+        a.ctx(|_, c| {
+            let t = c.create_trace(7, 8, 0).unwrap();
+            c.send_direct(t, &[0xA, 0xB, 0xC], 3, 0);
+        });
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(5));
+        let sent = a.flush_tx(1000);
+        assert_eq!(
+            sent,
+            vec![frame(
+                hdr(PAYLOAD_TYPE_TRACE, ROUTE_TYPE_DIRECT),
+                0,
+                &[],
+                &[7, 0, 0, 0, 8, 0, 0, 0, 0, 0xA, 0xB, 0xC]
+            )]
+        );
+    }
+
+    #[test]
+    fn create_limits_match_upstream() {
+        let (mut a, b, _) = nodes();
+        let d = b.id();
+        let ch = GroupChannel::default();
+        a.ctx(|_, c| {
+            let s = [1u8; 32];
+            let mut ok = StdVec::new();
+            assert!(
+                c.create_datagram(PAYLOAD_TYPE_TXT_MSG, &d, &s, &[0; 168])
+                    .is_none()
+            );
+            ok.push(
+                c.create_datagram(PAYLOAD_TYPE_TXT_MSG, &d, &s, &[0; 167])
+                    .unwrap(),
+            );
+            assert!(c.create_datagram(PAYLOAD_TYPE_ACK, &d, &s, &[]).is_none());
+            assert!(
+                c.create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &d, &s, &[0; 137])
+                    .is_none()
+            );
+            ok.push(
+                c.create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &d, &s, &[0; 136])
+                    .unwrap(),
+            );
+            assert!(
+                c.create_anon_datagram(PAYLOAD_TYPE_REQ, &d, &s, &[])
+                    .is_none()
+            );
+            assert!(
+                c.create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch, &[0; 169])
+                    .is_none()
+            );
+            ok.push(
+                c.create_group_datagram(PAYLOAD_TYPE_GRP_DATA, &ch, &[0; 168])
+                    .unwrap(),
+            );
+            assert!(
+                c.create_group_datagram(PAYLOAD_TYPE_TXT_MSG, &ch, &[])
+                    .is_none()
+            );
+            assert!(c.create_raw_data(&[0; 185]).is_none());
+            ok.push(c.create_raw_data(&[0; 184]).unwrap());
+            assert!(c.create_control_data(&[0; 185]).is_none());
+            assert!(
+                c.create_path_return(&[1], &s, &[0; 64], 63, 1, &[0; 99])
+                    .is_none()
+            );
+            ok.push(
+                c.create_path_return(&[1], &s, &[0; 64], 63, 1, &[0; 98])
+                    .unwrap(),
+            );
+            assert!(c.create_path_return(&[], &s, &[], 0, 0, &[]).is_none());
+            assert!(c.create_path_return(&[1], &s, &[0; 2], 3, 0, &[]).is_none());
+            for h in ok {
+                let p = c.packet(&h);
+                assert!(usize::from(p.payload_len) <= MAX_PACKET_PAYLOAD);
+                c.release(h);
+            }
+            let m = c.create_multi_ack(0xA1B2_C3D4, 3).unwrap();
+            assert_eq!(c.packet(&m).payload[..5], [0x33, 0xD4, 0xC3, 0xB2, 0xA1]);
+            c.release(m);
+        });
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn pool_exhaustion_sets_err_full_and_drops_rx() {
+        let (mut a, _, _) = nodes();
+        let held = a.ctx(|_, c| {
+            let v: StdVec<_> = core::iter::from_fn(|| c.obtain_new_packet()).collect();
+            assert!(c.create_ack(1).is_none());
+            assert!(c.create_advert(b"x").is_none());
+            v
+        });
+        assert_eq!(held.len(), 32);
+        assert_ne!(a.mesh.stats().err_flags & ERR_EVENT_FULL, 0);
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &[1, 2, 3, 4],
+        ));
+        assert!(a.h.take().is_empty());
+        a.ctx(|_, c| held.into_iter().for_each(|h| c.release(h)));
+        a.poll();
+        assert_eq!(a.h.take_main(), vec![]); // the frame was lost, not queued
+        assert_eq!(a.free(), 32);
+        a.mesh.reset_stats();
+        assert_eq!(a.mesh.stats().err_flags, 0);
+    }
+
+    #[test]
+    fn flood_jitter_and_priorities_applied_when_closure_returns() {
+        let (mut a, _, _) = nodes();
+        a.h.jitter = 250;
+        let t0 = a.now();
+        a.ctx(|_, c| {
+            let h = c.create_ack(1).unwrap();
+            c.send_flood(h, None, 10, 1);
+            assert_eq!(c.outbound_total(), 0, "queued when the closure returns");
+            let h = c.create_advert(&[]).unwrap();
+            c.send_flood(h, None, 0, 2);
+            let h = c.create_ack(2).unwrap();
+            c.send_zero_hop(h, Some([1, 2]), 5);
+        });
+        let pool = a.mesh.dispatcher().pool();
+        assert_eq!(pool.outbound_total(), 3);
+        // zero-hop is queued directly; floods follow in call order
+        assert_eq!(
+            (0..3)
+                .map(|i| (
+                    pool.outbound_priority(i).unwrap(),
+                    pool.outbound_schedule(i).unwrap()
+                ))
+                .collect::<StdVec<_>>(),
+            vec![(0, t0 + 5), (1, t0 + 260), (3, t0 + 250)]
+        );
+        assert_eq!(pool.outbound_packet(2).unwrap().path_len, 0x40);
+        assert_eq!(a.flush_tx(1000).len(), 3);
+    }
+
+    #[test]
+    fn mesh_default_cad_retry_is_mesh_override() {
+        let (mut a, _, _) = nodes();
+        a.ctx(|_, c| {
+            let h = c.create_ack(1).unwrap();
+            c.send_zero_hop(h, None, 0);
+        });
+        a.mesh.radio().receiving = true;
+        a.clock.set(1001);
+        assert_eq!(a.poll(), Wake::At(1001 + 120 + 1)); // next_int(1,4) = 1 with zero RNG
+    }
+
+    #[test]
+    fn maintenance_runs_handler_and_folds_deadlines() {
+        let (mut a, _, _) = nodes();
+        assert_eq!(a.mesh.ms_until_maintenance(&a.h, a.now()), None);
+        a.h.maint_in = Some(50);
+        a.mesh.radio().maintenance = Some(80);
+        assert_eq!(a.mesh.ms_until_maintenance(&a.h, a.now()), Some(50));
+        a.mesh.radio().maintenance = Some(20);
+        assert_eq!(a.mesh.ms_until_maintenance(&a.h, a.now()), Some(20));
+        let mut env = Env {
+            ms: &a.clock,
+            rtc: &mut a.rtc,
+            rng: &mut a.rng,
+        };
+        a.mesh.maintenance(&mut a.h, &mut env);
+        assert_eq!(a.h.take(), vec![Ev::Maint]);
+        assert_eq!(a.mesh.radio().maint_ticks, 1);
+    }
+
+    #[test]
+    fn hooks_can_reschedule_pending_retransmits() {
+        // ZephCore's reactive backoff: on a duplicate, push our queued copy back.
+        struct Backoff(H);
+        impl MeshHandler for Backoff {
+            fn allow_packet_forward(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+                true
+            }
+            fn retransmit_delay_ms(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+                1000
+            }
+            fn on_duplicate_heard(&mut self, c: &mut MeshCtx<'_>, p: &Packet) {
+                let hash = p.packet_hash();
+                for i in 0..c.outbound_total() {
+                    if c.outbound_packet(i)
+                        .is_some_and(|q| q.packet_hash() == hash)
+                    {
+                        let at = c.millis() + 5000;
+                        assert!(c.reschedule_outbound(i, at));
+                    }
+                }
+                self.0.events.push(Ev::Dup);
+            }
+        }
+        let (mut a, _, _) = nodes();
+        let mut h = Backoff(H::default());
+        let f = frame(0x09, 0, &[], &[0x55, 0x66, 1, 2, 3]);
+        let mut env = Env {
+            ms: &a.clock,
+            rtc: &mut a.rtc,
+            rng: &mut a.rng,
+        };
+        a.mesh.radio().push(&f);
+        a.mesh.poll(&mut h, &mut env);
+        assert_eq!(a.mesh.dispatcher().pool().outbound_schedule(0), Some(2000));
+        a.mesh.radio().push(&f);
+        a.mesh.poll(&mut h, &mut env);
+        assert_eq!(h.0.events, vec![Ev::Dup]);
+        assert_eq!(a.mesh.dispatcher().pool().outbound_schedule(0), Some(6000));
+    }
+
+    /// Arbitrary frames: no panic, every slot returns to the pool.
+    #[test]
+    fn random_frames_never_panic_and_conserve_pool() {
+        let (mut a, b, _) = nodes();
+        a.h.forward = true;
+        a.h.accept_path = true;
+        a.h.extra_acks = 2;
+        a.h.peers = vec![(b.hash(), 1, secret(&a, &b))];
+        a.h.channels = vec![([0x11], [3; 32])];
+        let mut seed = 0x5EED_1234u32;
+        let mut hashes = [a.hash(), b.hash(), 0x11, 0];
+        for i in 0..6000u32 {
+            let len = (next_random(&mut seed) >> 24) as usize;
+            let mut f: StdVec<u8> = (0..len)
+                .map(|_| (next_random(&mut seed) >> 24) as u8)
+                .collect();
+            if f.len() > 3 {
+                f[0] &= 0x3F; // mostly version 1
+                if i % 3 == 0 {
+                    f[1] &= 0x47; // short paths
+                }
+                hashes[3] = f[0];
+                let pick = (next_random(&mut seed) >> 30) as usize;
+                let last = f.len() - 1;
+                f[2.min(last)] = hashes[pick];
+            }
+            a.mesh.radio().push(&f);
+            if i % 7 == 0 {
+                a.flush_tx(5000);
+            } else {
+                a.poll();
+            }
+        }
+        a.flush_tx(60_000);
+        assert_eq!(a.free(), 32);
+        assert_eq!(a.queued(), 0);
+        assert!(a.mesh.stats().recv_flood + a.mesh.stats().recv_direct > 1000);
+    }
+}

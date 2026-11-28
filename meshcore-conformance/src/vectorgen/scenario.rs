@@ -1,0 +1,640 @@
+//! Scenario suite: event traces replayed into the real upstream Mesh/Dispatcher and the real ZephCore
+//! Mesh/Dispatcher through the scripted environment of `oracle/src/script_radio.hpp`. The trace format and
+//! the replay model are specified in `vectors/README.md` ("scenario.json").
+//!
+//! Inbound frames are inputs: they are produced by upstream peer nodes run on the same oracle (so they are
+//! well-formed and correctly signed/encrypted), then pasted into the trace as hex.
+
+use super::{Rng, Sources, emit, hex};
+use crate::ffi::Oracle;
+use crate::ffi_p2::{
+    MeshConfig, MeshNode, MeshPolicy, MeshSend, RADIO_BUSY, RADIO_FAIL_NEXT, RADIO_REFUSE,
+};
+use serde_json::{Map, Value, json};
+
+/// Suite description.
+pub const DESCRIPTION: &str = "Scripted Mesh/Dispatcher scenarios: trace (RX frames, clock, RNG bytes, radio state, role sends) in, TX bytes + callbacks + times + final counters out; upstream Mesh vs ZephCore Mesh";
+
+/// Provenance.
+pub const SOURCES: Sources = Sources {
+    upstream: &[
+        "src/Dispatcher.cpp",
+        "src/Dispatcher.h",
+        "src/Mesh.cpp",
+        "src/Mesh.h",
+        "src/helpers/StaticPoolPacketManager.cpp",
+        "src/helpers/SimpleMeshTables.h",
+    ],
+    zephcore: &[
+        "zephcore/src/Dispatcher.cpp",
+        "zephcore/include/mesh/Dispatcher.h",
+        "zephcore/src/Mesh.cpp",
+        "zephcore/include/mesh/Mesh.h",
+        "zephcore/src/ContentionTracker.cpp",
+        "zephcore/include/mesh/ContentionTracker.h",
+        "zephcore/src/StaticPoolPacketManager.cpp",
+        "zephcore/include/mesh/SimpleMeshTables.h",
+        "zephcore/include/mesh/Maintenance.h",
+        "zephcore/src/Utils.cpp",
+    ],
+    up_project: Some(
+        "MeshCore src/Dispatcher.cpp, Mesh.cpp, helpers/StaticPoolPacketManager.cpp (32 packets), SimpleMeshTables (+ Identity, Utils, orlp, rweather)",
+    ),
+    zc_project: Some(
+        "ZephCore src/Dispatcher.cpp, Mesh.cpp, ContentionTracker.cpp, StaticPoolPacketManager.cpp, SimpleMeshTables (+ Identity/Monocypher, Utils.cpp over the host PSA model)",
+    ),
+};
+
+const SEND_ADVERT: u8 = 0;
+const SEND_DATAGRAM: u8 = 1;
+const SEND_ANON: u8 = 2;
+const SEND_GROUP: u8 = 3;
+const SEND_ACK: u8 = 4;
+const SEND_PATH_RETURN: u8 = 6;
+const SEND_RAW: u8 = 7;
+const SEND_TRACE: u8 = 8;
+const SEND_CONTROL: u8 = 9;
+const ROUTE_FLOOD: u8 = 0;
+const ROUTE_DIRECT: u8 = 1;
+const ROUTE_ZERO: u8 = 2;
+const ROUTE_TFLOOD: u8 = 3;
+const ROUTE_TZERO: u8 = 4;
+
+/// A role-initiated send (serialisable form of `mcx_mesh_send`).
+#[derive(Clone, Default)]
+struct Send {
+    kind: u8,
+    route: u8,
+    path_hash_size: u8,
+    path_len: u8,
+    path: Vec<u8>,
+    rpath_len: u8,
+    rpath: Vec<u8>,
+    codes: [u16; 2],
+    a: [u32; 3],
+    delay_ms: u32,
+    data: Vec<u8>,
+}
+impl Send {
+    fn new(kind: u8, route: u8) -> Send {
+        Send {
+            kind,
+            route,
+            path_hash_size: 1,
+            ..Default::default()
+        }
+    }
+    fn c(&self) -> MeshSend {
+        MeshSend {
+            kind: self.kind,
+            route: self.route,
+            path_hash_size: self.path_hash_size,
+            path_len: self.path_len,
+            rpath_len: self.rpath_len,
+            codes: self.codes,
+            a0: self.a[0],
+            a1: self.a[1],
+            a2: self.a[2],
+            delay_ms: self.delay_ms,
+            path: self.path.as_ptr(),
+            rpath: self.rpath.as_ptr(),
+            data: self.data.as_ptr(),
+            data_len: self.data.len() as u16,
+        }
+    }
+    fn json(&self) -> Value {
+        json!({"kind": self.kind, "route": self.route, "path_hash_size": self.path_hash_size,
+            "path_len": self.path_len, "path": hex(&self.path), "rpath_len": self.rpath_len, "rpath": hex(&self.rpath),
+            "codes": self.codes, "a0": self.a[0], "a1": self.a[1], "a2": self.a[2], "delay_ms": self.delay_ms, "data": hex(&self.data)})
+    }
+}
+
+#[derive(Clone)]
+enum Ev {
+    Rx {
+        frame: Vec<u8>,
+        snr: f32,
+        rssi: f32,
+        score: f32,
+    },
+    Busy(bool),
+    Refuse(i32),
+    FailTx(i32),
+    Send(Send),
+}
+
+struct Node {
+    prv: [u8; 64],
+    pubk: [u8; 32],
+}
+fn node(seed_byte: u8, want_hash_not: &[u8]) -> Node {
+    let mut s = [seed_byte; 32];
+    for k in 0u8.. {
+        s[31] = k;
+        let (pubk, prv) = Oracle::Upstream.keypair(&s);
+        if !want_hash_not.contains(&pubk[0]) && pubk[0] != 0 && pubk[0] != 0xff {
+            return Node { prv, pubk };
+        }
+    }
+    unreachable!()
+}
+fn id96(n: &Node) -> [u8; 96] {
+    let mut id = [0u8; 96];
+    id[..64].copy_from_slice(&n.prv);
+    id[64..].copy_from_slice(&n.pubk);
+    id
+}
+
+#[derive(Clone, Copy)]
+struct Policy {
+    forward: bool,
+    extra_acks: u8,
+    path_accept: bool,
+    zc_adaptive: bool,
+    zc_duty_pct: u8,
+    up_factor: f32,
+    window: u32,
+}
+const DEFAULT_POLICY: Policy = Policy {
+    forward: true,
+    extra_acks: 0,
+    path_accept: true,
+    zc_adaptive: false,
+    zc_duty_pct: 10,
+    up_factor: 1.0,
+    window: 3_600_000,
+};
+
+struct Scenario {
+    label: String,
+    note: String,
+    me: usize, // index into nodes
+    peers: Vec<usize>,
+    channels: Vec<(u8, [u8; 32])>,
+    policy: Policy,
+    t_start: u32,
+    t_end: u32,
+    events: Vec<(u32, Ev)>,
+}
+
+const AIR_BASE: u32 = 20;
+const AIR_PER_BYTE: u32 = 1;
+const RTC_BASE: u32 = 1_700_000_000;
+
+struct World {
+    nodes: Vec<Node>,
+    rng: Vec<u8>,
+}
+
+fn config(n: &Node, p: Policy, t_start: u32) -> MeshConfig {
+    MeshConfig {
+        self_prv_pub: id96(n),
+        policy: MeshPolicy {
+            forward: p.forward as u8,
+            extra_acks: p.extra_acks,
+            path_accept: p.path_accept as u8,
+            zc_adaptive_delays: p.zc_adaptive as u8,
+            zc_duty_pct: p.zc_duty_pct,
+            up_airtime_budget_factor: p.up_factor,
+            duty_window_ms: p.window,
+        },
+        rng: std::ptr::null(),
+        rng_len: 0,
+        rtc_base: RTC_BASE,
+        t_start,
+        airtime_base_ms: AIR_BASE,
+        airtime_per_byte_ms: AIR_PER_BYTE,
+    }
+}
+
+impl World {
+    /// Runs `sends` on an upstream peer node (`me`) and returns the frames it transmits, in order.
+    fn peer_frames(
+        &self,
+        me: usize,
+        peers: &[usize],
+        chans: &[(u8, [u8; 32])],
+        sends: &[Send],
+        t0: u32,
+    ) -> Vec<Vec<u8>> {
+        let mut p = DEFAULT_POLICY;
+        p.forward = false;
+        let mut n = MeshNode::new(
+            Oracle::Upstream,
+            config(&self.nodes[me], p, t0),
+            self.rng.clone(),
+        );
+        for &q in peers {
+            n.add_peer(&self.nodes[q].pubk);
+        }
+        for (h, s) in chans {
+            n.add_channel(*h, s);
+        }
+        n.tick(t0);
+        for s in sends {
+            assert!(n.send(&s.c()), "peer send failed");
+        }
+        let mut frames = Vec::new();
+        for t in t0..t0 + 20_000 {
+            n.tick(t);
+            n.run_loop();
+            for e in n.events() {
+                if e["ev"] == "tx" {
+                    frames.push(crate::vectorgen::unhex(e["bytes"].as_str().unwrap()));
+                }
+            }
+            if frames.len() == sends.len() {
+                break;
+            }
+        }
+        assert_eq!(frames.len(), sends.len(), "peer did not transmit");
+        frames
+    }
+
+    fn run(&self, o: Oracle, s: &Scenario) -> Value {
+        let mut n = MeshNode::new(
+            o,
+            config(&self.nodes[s.me], s.policy, s.t_start),
+            self.rng.clone(),
+        );
+        for &q in &s.peers {
+            n.add_peer(&self.nodes[q].pubk);
+        }
+        for (h, sec) in &s.channels {
+            n.add_channel(*h, sec);
+        }
+        let mut out = n.events();
+        for t in s.t_start..=s.t_end {
+            n.tick(t);
+            for (_, e) in s.events.iter().filter(|(et, _)| *et == t) {
+                match e {
+                    Ev::Rx {
+                        frame,
+                        snr,
+                        rssi,
+                        score,
+                    } => n.rx(frame, *snr, *rssi, *score),
+                    Ev::Busy(b) => n.radio(RADIO_BUSY, *b as i32),
+                    Ev::Refuse(c) => n.radio(RADIO_REFUSE, *c),
+                    Ev::FailTx(c) => n.radio(RADIO_FAIL_NEXT, *c),
+                    Ev::Send(sd) => {
+                        n.send(&sd.c());
+                    }
+                }
+            }
+            n.run_loop();
+            out.extend(n.events());
+        }
+        let st = n.stats();
+        json!({"out": out, "final": {
+            "sent_flood": st.sent_flood, "sent_direct": st.sent_direct, "recv_flood": st.recv_flood, "recv_direct": st.recv_direct,
+            "total_air_ms": st.total_air_ms, "rx_air_ms": st.rx_air_ms, "tx_budget_ms": st.tx_budget_ms,
+            "free_packets": st.free_packets, "queued_outbound": st.queued_outbound, "rng_consumed": st.rng_consumed,
+            "rng_exhausted": st.rng_exhausted != 0, "flood_dups": st.flood_dups, "direct_dups": st.direct_dups,
+            "rx_pending": st.rx_pending, "err_flags": st.err_flags}})
+    }
+
+    fn input(&self, s: &Scenario) -> Value {
+        let me = &self.nodes[s.me];
+        let p = s.policy;
+        let events: Vec<Value> = s
+            .events
+            .iter()
+            .map(|(t, e)| match e {
+                Ev::Rx { frame, snr, rssi, score } => json!({"t": t, "ev": "rx", "frame": hex(frame), "snr": snr, "rssi": rssi, "score": score}),
+                Ev::Busy(b) => json!({"t": t, "ev": "busy", "on": b}),
+                Ev::Refuse(c) => json!({"t": t, "ev": "refuse_tx", "count": c}),
+                Ev::FailTx(c) => json!({"t": t, "ev": "fail_tx", "count": c}),
+                Ev::Send(sd) => {
+                    let mut m = Map::new();
+                    m.insert("t".into(), json!(t));
+                    m.insert("ev".into(), json!("send"));
+                    if let Value::Object(o) = sd.json() {
+                        m.extend(o);
+                    }
+                    Value::Object(m)
+                }
+            })
+            .collect();
+        json!({
+            "node": {"prv": hex(&me.prv), "pub": hex(&me.pubk)},
+            "policy": {"forward": p.forward, "extra_acks": p.extra_acks, "path_accept": p.path_accept,
+                "zc_adaptive_delays": p.zc_adaptive, "zc_duty_pct": p.zc_duty_pct,
+                "up_airtime_budget_factor": p.up_factor, "duty_window_ms": p.window},
+            "radio": {"airtime_base_ms": AIR_BASE, "airtime_per_byte_ms": AIR_PER_BYTE},
+            "peers": s.peers.iter().map(|&q| hex(&self.nodes[q].pubk)).collect::<Vec<_>>(),
+            "channels": s.channels.iter().map(|(h, k)| json!({"hash": h, "secret": hex(k)})).collect::<Vec<_>>(),
+            "rng": hex(&self.rng), "rtc_base": RTC_BASE, "t_start": s.t_start, "t_end": s.t_end, "events": events,
+        })
+    }
+}
+
+fn rx(frame: Vec<u8>, snr: f32, score: f32) -> Ev {
+    Ev::Rx {
+        frame,
+        snr,
+        rssi: -80.0,
+        score,
+    }
+}
+
+/// Generates the cases.
+pub fn cases() -> Vec<Value> {
+    // nodes: 0 = DUT, 1 = A, 2 = B, 3 = C (repeater hashes distinct)
+    let d = node(0xd0, &[]);
+    let a = node(0xa0, &[d.pubk[0]]);
+    let b = node(0xb0, &[d.pubk[0], a.pubk[0]]);
+    let c = node(0xc0, &[d.pubk[0], a.pubk[0], b.pubk[0]]);
+    let (dh, bh, ch) = (d.pubk[0], b.pubk[0], c.pubk[0]);
+    let mut r = Rng(0x5343_454e_4152_4f01);
+    let world = World {
+        nodes: vec![d, a, b, c],
+        rng: r.bytes(2048),
+    };
+    let chan_secret: [u8; 32] = {
+        let mut s = [0u8; 32];
+        s[..16].copy_from_slice(&r.bytes(16));
+        s
+    };
+    let chan_hash = crate::ffi::up_sha256(&chan_secret[..16], 1)[0];
+    let chans = vec![(chan_hash, chan_secret)];
+
+    let mut adv = Send::new(SEND_ADVERT, ROUTE_FLOOD);
+    adv.data = b"\x81PeerA".to_vec();
+    let a_adv = world.peer_frames(1, &[], &[], &[adv.clone()], 5000)[0].clone();
+    // the same advert as relayed by C (C's hash appended to the path, path_len 1)
+    let mut a_adv_via_c = a_adv.clone();
+    a_adv_via_c[1] = 1;
+    a_adv_via_c.insert(2, ch);
+    let mut forged = a_adv.clone();
+    forged[2 + 32 + 4 + 5] ^= 0x40;
+    let mut dadv = Send::new(SEND_ADVERT, ROUTE_FLOOD);
+    dadv.data = b"\x82DUT".to_vec();
+    let d_adv_echo = {
+        // the DUT's own advert as a neighbour relays it back (path = [C])
+        let mut f = world.peer_frames(0, &[], &[], &[dadv.clone()], 5000)[0].clone();
+        f[1] = 1;
+        f.insert(2, ch);
+        f
+    };
+    let mut txt = Send::new(SEND_DATAGRAM, ROUTE_DIRECT);
+    txt.a = [2, 0, 0];
+    txt.data = b"\x10\x00\x00\x00\x00hello direct".to_vec();
+    txt.path = vec![dh, bh];
+    txt.path_len = 2;
+    // A -> B through the DUT (A knows B as peer 0)
+    let a_txt_via_dut = world.peer_frames(1, &[2], &[], &[txt.clone()], 6000)[0].clone();
+    let mut txt_other = txt.clone();
+    txt_other.path = vec![ch, bh];
+    let a_txt_not_me = world.peer_frames(1, &[2], &[], &[txt_other], 6000)[0].clone();
+    let mut txt_to_dut = Send::new(SEND_DATAGRAM, ROUTE_FLOOD);
+    txt_to_dut.a = [2, 0, 0];
+    txt_to_dut.data = b"\x11\x00\x00\x00\x00hi DUT".to_vec();
+    let a_txt_to_dut = world.peer_frames(1, &[0], &[], &[txt_to_dut], 6000)[0].clone();
+    let mut pr = Send::new(SEND_PATH_RETURN, ROUTE_FLOOD);
+    pr.a = [3, 0, 0];
+    pr.rpath = vec![ch, bh];
+    pr.rpath_len = 2;
+    pr.data = vec![0x78, 0x56, 0x34, 0x12, 0x01, 0x02];
+    let a_path_to_dut = {
+        let mut f = world.peer_frames(1, &[0], &[], &[pr], 7000)[0].clone();
+        f[1] = 1; // as relayed by C
+        f.insert(2, ch);
+        f
+    };
+    let mut ack = Send::new(SEND_ACK, ROUTE_FLOOD);
+    ack.a = [0xdead_beef, 0, 0];
+    let a_ack_flood = world.peer_frames(1, &[], &[], &[ack.clone()], 7000)[0].clone();
+    let mut ackd = ack.clone();
+    ackd.route = ROUTE_DIRECT;
+    ackd.path = vec![dh, bh];
+    ackd.path_len = 2;
+    ackd.a = [0x0102_0304, 0, 0];
+    let a_ack_direct = world.peer_frames(1, &[], &[], &[ackd], 7000)[0].clone();
+    let mut tr = Send::new(SEND_TRACE, ROUTE_DIRECT);
+    tr.a = [0x1111_2222, 0x3333_4444, 0];
+    tr.path = vec![dh, bh];
+    tr.path_len = 2;
+    let a_trace = world.peer_frames(1, &[], &[], &[tr.clone()], 7000)[0].clone();
+    let mut tr_end = tr.clone();
+    tr_end.path = vec![ch, dh];
+    // TRACE that has already passed C (one SNR byte) and ends at the DUT
+    let a_trace_end = {
+        let mut f = world.peer_frames(1, &[], &[], &[tr_end], 7000)[0].clone();
+        f[1] = 2;
+        f.insert(2, 0x18);
+        f.insert(3, 0xf4);
+        f
+    };
+    let mut grp = Send::new(SEND_GROUP, ROUTE_FLOOD);
+    grp.a = [5, 0, 0];
+    grp.data = b"\x00\x00\x00\x00\x00PeerA: hi channel".to_vec();
+    let a_grp = world.peer_frames(1, &[], &chans, &[grp], 7000)[0].clone();
+    let mut anon = Send::new(SEND_ANON, ROUTE_FLOOD);
+    anon.a = [7, 0, 0];
+    anon.data = b"\x01\x02\x03\x04login".to_vec();
+    let a_anon = world.peer_frames(1, &[0], &[], &[anon], 7000)[0].clone();
+    let mut ctl = Send::new(SEND_CONTROL, ROUTE_ZERO);
+    ctl.data = vec![0x80, 1, 2, 3];
+    let a_ctl = world.peer_frames(1, &[], &[], &[ctl], 7000)[0].clone();
+    let mut raw = Send::new(SEND_RAW, ROUTE_DIRECT);
+    raw.data = b"raw custom".to_vec();
+    let a_raw = world.peer_frames(1, &[], &[], &[raw], 7000)[0].clone();
+
+    let base = |label: &str, note: &str, events: Vec<(u32, Ev)>, t_end: u32| Scenario {
+        label: label.into(),
+        note: note.into(),
+        me: 0,
+        peers: vec![1, 2],
+        channels: chans.clone(),
+        policy: DEFAULT_POLICY,
+        t_start: 1000,
+        t_end,
+        events,
+    };
+    let mut sc: Vec<Scenario> = Vec::new();
+    sc.push(base("advert-flood-repeat", "flood advert from A: verified, onAdvertRecv, re-flooded with the DUT hash appended. Upstream delays processing by calcRxDelay(score, airtime) and retransmits after nextInt(0,5) x airtime-based slot", vec![(1100, rx(a_adv.clone(), 6.25, 0.5))], 4000));
+    let mut s = base(
+        "advert-flood-repeat-adaptive",
+        "as advert-flood-repeat with ZephCore's adaptive flood delay (repeater/companion policy)",
+        vec![(1100, rx(a_adv.clone(), 6.25, 0.5))],
+        4000,
+    );
+    s.policy.zc_adaptive = true;
+    sc.push(s);
+    let mut s = base(
+        "advert-no-forward",
+        "forward disabled: onAdvertRecv only",
+        vec![(1100, rx(a_adv.clone(), -3.5, 0.9))],
+        2500,
+    );
+    s.policy.forward = false;
+    sc.push(s);
+    sc.push(base(
+        "advert-high-score",
+        "score 1.0: calcRxDelay < 50 ms, processed at once upstream",
+        vec![(1100, rx(a_adv.clone(), 10.0, 1.0))],
+        3000,
+    ));
+    sc.push(base("advert-dedup", "the same advert three times (direct, relayed by C, much later): one onAdvertRecv, one retransmit; later copies count as flood dups. ZephCore records dupes heard while its own copy is pending", vec![(1100, rx(a_adv.clone(), 6.0, 0.5)), (1150, rx(a_adv_via_c.clone(), 2.0, 0.5)), (1200, rx(a_adv.clone(), 6.0, 0.5)), (5000, rx(a_adv_via_c.clone(), 2.0, 0.5))], 6000));
+    let mut s = base(
+        "advert-dedup-adaptive",
+        "advert-dedup with ZephCore adaptive delays: a dupe heard while the retransmit is pending pushes it back (reactive backoff)",
+        vec![
+            (1100, rx(a_adv.clone(), 6.0, 0.5)),
+            (1150, rx(a_adv_via_c.clone(), 2.0, 0.5)),
+            (1160, rx(a_adv_via_c.clone(), 2.0, 0.5)),
+        ],
+        6000,
+    );
+    s.policy.zc_adaptive = true;
+    sc.push(s);
+    sc.push(base(
+        "advert-self-and-forged",
+        "own advert echoed back (ignored) and a forged signature (dropped)",
+        vec![
+            (1100, rx(d_adv_echo.clone(), 6.0, 0.5)),
+            (1200, rx(forged.clone(), 6.0, 0.5)),
+        ],
+        2500,
+    ));
+    let mut s1 = dadv.clone();
+    s1.delay_ms = 0;
+    let mut s2 = dadv.clone();
+    s2.route = ROUTE_ZERO;
+    let mut s3 = dadv.clone();
+    s3.route = ROUTE_TFLOOD;
+    s3.codes = [0x1234, 0];
+    s3.path_hash_size = 2;
+    let mut s4 = dadv.clone();
+    s4.route = ROUTE_TZERO;
+    s4.codes = [0xabcd, 0x0001];
+    s4.delay_ms = 300;
+    sc.push(base("advert-originate", "DUT sends its advert: flood, zero-hop, transport flood (2-byte path hashes), transport zero-hop (delay 300); priority 3 floods vs 0 zero-hop", vec![(1010, Ev::Send(s1)), (1010, Ev::Send(s2)), (1010, Ev::Send(s3)), (1010, Ev::Send(s4))], 3500));
+    sc.push(base("direct-forward", "direct TXT_MSG A->B with path [DUT, B]: DUT strips itself and forwards at priority 0; a second copy is a direct dup; a packet whose next hop is C is dropped", vec![(1100, rx(a_txt_via_dut.clone(), 4.0, 0.5)), (1500, rx(a_txt_via_dut.clone(), 4.0, 0.5)), (1600, rx(a_txt_not_me.clone(), 4.0, 0.5))], 2500));
+    let mut s = base(
+        "direct-forward-adaptive",
+        "direct-forward with ZephCore's adaptive direct delay",
+        vec![(1100, rx(a_txt_via_dut.clone(), 4.0, 0.5))],
+        2500,
+    );
+    s.policy.zc_adaptive = true;
+    sc.push(s);
+    sc.push(base("txt-to-dut", "flood TXT_MSG from known peer A to the DUT: onPeerDataRecv, marked do-not-retransmit (no relay)", vec![(1100, rx(a_txt_to_dut.clone(), 4.0, 0.5))], 2500));
+    sc.push(base("path-return", "PATH from A (via C) to the DUT carrying an ACK extra: onPeerPathRecv returns true, so the DUT sends a reciprocal PATH directly along the received path after 500 ms (4 RNG bytes in it)", vec![(1100, rx(a_path_to_dut.clone(), 4.0, 0.5))], 3500));
+    let mut s = base(
+        "path-return-refused",
+        "as path-return, onPeerPathRecv returns false",
+        vec![(1100, rx(a_path_to_dut.clone(), 4.0, 0.5))],
+        3000,
+    );
+    s.policy.path_accept = false;
+    sc.push(s);
+    sc.push(base(
+        "ack-flood",
+        "flood ACK: onAckRecv then re-flooded",
+        vec![
+            (1100, rx(a_ack_flood.clone(), 4.0, 0.5)),
+            (1300, rx(a_ack_flood.clone(), 4.0, 0.5)),
+        ],
+        3000,
+    ));
+    let mut s = base(
+        "ack-direct-multi",
+        "direct ACK with the DUT as next hop and extra_acks 2: early onAckRecv, two MULTIPART acks 300 ms apart then the ACK",
+        vec![(1100, rx(a_ack_direct.clone(), 4.0, 0.5))],
+        3000,
+    );
+    s.policy.extra_acks = 2;
+    sc.push(s);
+    sc.push(base("trace-forward", "direct TRACE with path [DUT, B] in the payload: DUT appends its SNR x4 to path[] and forwards at priority 5", vec![(1100, rx(a_trace.clone(), -7.25, 0.5)), (1400, rx(a_trace.clone(), -7.25, 0.5))], 2500));
+    let mut tro = tr.clone();
+    tro.path = vec![bh, ch];
+    sc.push(base("trace-end-and-originate", "TRACE whose path ends at the DUT -> onTraceRecv; then the DUT originates a TRACE along [B, C]", vec![(1100, rx(a_trace_end.clone(), 3.0, 0.5)), (1500, Ev::Send(tro))], 2500));
+    sc.push(base("group-and-anon", "GRP_TXT on a known channel (onGroupDataRecv + relay); ANON_REQ to the DUT (onAnonDataRecv, not relayed)", vec![(1100, rx(a_grp.clone(), 4.0, 0.5)), (1500, rx(a_anon.clone(), 4.0, 0.5))], 3500));
+    sc.push(base("control-and-raw", "zero-hop CONTROL with bit 7 set (onControlDataRecv) and a direct RAW_CUSTOM (onRawDataRecv), each twice", vec![(1100, rx(a_ctl.clone(), 4.0, 0.5)), (1150, rx(a_ctl.clone(), 4.0, 0.5)), (1200, rx(a_raw.clone(), 4.0, 0.5)), (1250, rx(a_raw.clone(), 4.0, 0.5))], 1500));
+    // Frames shorter than their header are left out: upstream tryParsePacket then reads uninitialised
+    // stack bytes past `len` (undefined, not reproducible); ZephCore rejects them (see packet.json parse).
+    sc.push(base("rx-garbage", "frames the dispatcher must refuse: version 1, path mode 3, path longer than the frame; and a 0-length payload (parsed, then dropped by Mesh as an unknown/short packet)", vec![
+        (1101, rx(vec![0x51, 0x00, 0x01], 0.0, 0.5)), (1102, rx(vec![0x11, 0xc1, 0x01, 0x02], 0.0, 0.5)),
+        (1103, rx(vec![0x11, 0x05, 0x01], 0.0, 0.5)), (1105, rx(vec![0x11, 0x00], 0.0, 0.5))], 1300));
+    // duty cycle: 12 raw floods of 100 bytes queued at once
+    let mut raws = Vec::new();
+    for k in 0..16u8 {
+        let mut s = Send::new(SEND_RAW, ROUTE_FLOOD);
+        s.data = vec![k; 150];
+        raws.push((1010, Ev::Send(s)));
+    }
+    let mut s = base(
+        "duty-cycle",
+        "16 x 150-byte floods queued at once with a 10% duty cycle over a 10 s window (1 s budget) (upstream budget factor 9, ZephCore 10%): sends stop when the budget falls under half an MTU's airtime and resume as it refills",
+        raws.clone(),
+        40_000,
+    );
+    s.policy.up_factor = 9.0;
+    s.policy.zc_duty_pct = 10;
+    s.policy.window = 10_000;
+    sc.push(s);
+    let mut req = Send::new(SEND_DATAGRAM, ROUTE_FLOOD);
+    req.a = [0, 0, 0];
+    req.data = b"\x01\x00\x00\x00admin".to_vec();
+    let mut ev = raws.clone();
+    ev.push((2500, Ev::Send(req)));
+    let mut s = base(
+        "duty-cycle-admin",
+        "duty-cycle plus a REQ datagram at 2.5 s, when the budget is spent: ZephCore lets due admin packets past an empty budget",
+        ev,
+        20_000,
+    );
+    s.policy.up_factor = 9.0;
+    s.policy.window = 10_000;
+    sc.push(s);
+    let mut q3 = Vec::new();
+    for k in 0..3u8 {
+        let mut s = Send::new(SEND_RAW, ROUTE_FLOOD);
+        s.data = vec![0x40 + k; 20];
+        q3.push((1010, Ev::Send(s)));
+    }
+    let mut ev = vec![(1005, Ev::Busy(true))];
+    ev.extend(q3.clone());
+    ev.push((2500, Ev::Busy(false)));
+    sc.push(base("channel-busy", "isReceiving() true from 1005 to 2500 ms with 3 packets queued: CAD retry delays (upstream nextInt(1,4) x 120 via Mesh), then all three go out", ev, 4000));
+    let mut ev = vec![(1005, Ev::Busy(true))];
+    ev.extend(q3.clone());
+    sc.push(base("channel-busy-timeout", "channel busy forever: after getCADFailMaxDuration (4 s) the dispatcher forces the send (ZephCore also calls recoverRxState)", ev, 8000));
+    let mut ev = vec![(1005, Ev::Refuse(3))];
+    ev.extend(q3.clone());
+    sc.push(base("lbt-refusal", "startSendRaw refuses 3 times: upstream drops each refused packet (logTxFail); ZephCore re-queues it after getCADFailRetryDelay", ev, 4000));
+    let mut ev = vec![(1005, Ev::FailTx(1))];
+    ev.extend(q3);
+    sc.push(base("tx-timeout", "the first transmit never completes: the dispatcher times out after 1.5 x airtime (ZephCore: at least 300 ms, and only once the radio has concluded)", ev, 4000));
+    let mut many = Vec::new();
+    for k in 0..34u8 {
+        let mut s = Send::new(SEND_RAW, ROUTE_FLOOD);
+        s.data = vec![k; 10];
+        many.push((1010, Ev::Send(s)));
+    }
+    sc.push(base(
+        "pool-exhaustion",
+        "34 sends into a 32-packet pool: the last creations fail (created:false)",
+        many,
+        8000,
+    ));
+
+    let mut out = Vec::new();
+    for (i, s) in sc.iter().enumerate() {
+        let input = world.input(s);
+        let u = world.run(Oracle::Upstream, s);
+        let z = world.run(Oracle::Zephcore, s);
+        emit(
+            &mut out,
+            &format!("scenario/{i:02}-{}", s.label),
+            "scenario",
+            input,
+            Some(u),
+            Some(z),
+            Some(&s.note),
+        );
+    }
+    out
+}

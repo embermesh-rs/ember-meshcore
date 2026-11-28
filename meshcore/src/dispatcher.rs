@@ -1,0 +1,2540 @@
+//! Dispatcher: receive drain, outbound scheduling, duty cycle, CAD/LBT retry (upstream
+//! `Dispatcher.cpp`, with ZephCore's fences and policies selectable through
+//! [`DispatchHandler`]).
+//!
+//! The [`Dispatcher`] owns the radio, the packet pool, the delayed-inbound queue and one
+//! receive slot. [`crate::mesh::Mesh`] wraps it; it is public so dispatcher-level behaviour can
+//! be driven and tested on its own (the ZephCore `UNIT-DISPATCH-*` cases).
+//!
+//! # Policies
+//!
+//! Every hook on [`DispatchHandler`] defaults to upstream behaviour. ZephCore's behaviour is
+//! selected per hook:
+//!
+//! | ZephCore behaviour | Hook |
+//! |---|---|
+//! | no RX delay / inbound queue | [`DispatchHandler::rx_delay_ms`] returns 0 |
+//! | requeue on LBT refusal, busy-only retry timer, `recover_rx_state` on CAD timeout, final RX gate, 300 ms TX-timeout floor | [`DispatchHandler::lbt_refusal`] = [`LbtRefusal::Requeue`] |
+//! | starvation escalation | [`DispatchHandler::tx_starvation_ms`] + [`DispatchHandler::on_tx_starvation`] |
+//! | percentage duty cycle, admin exemption | [`DispatchHandler::duty_cycle`] = [`DutyCycle::Percent`] |
+//! | charge modem airtime, not wall time | [`DispatchHandler::airtime_accounting`] = [`AirtimeAccounting::Reported`] |
+//! | deadline-driven maintenance | [`DispatchHandler::deadline_maintenance`] = `true` |
+//!
+//! # Fences applied whatever the policy
+//!
+//! These change nothing on valid input, or only make a failure path safe:
+//! - Received frames are parsed with ZephCore's bounds ([`try_parse_packet`], `Dispatcher.cpp:518,528`).
+//! - The receive ring is drained completely on each [`Dispatcher::poll`], and every due delayed
+//!   inbound packet is processed (upstream handles one of each per `loop()`). A scenario
+//!   differential that needs upstream's interleaving should deliver one frame per poll.
+//! - A TX that produced no outcome is timed out only once the radio reports it is no longer
+//!   transmitting (ZephCore `Dispatcher.cpp:454`). This keeps a late outcome from being
+//!   attributed to the next frame. The timeout itself is upstream's `est_airtime * 3 / 2`; the
+//!   [`MIN_TX_TIMEOUT_MS`] floor applies only under [`LbtRefusal::Requeue`].
+//! - Times are wrapping `u32` ms. The CAD and LBT busy-start markers are `Option`s, not the
+//!   `0` sentinel upstream uses (which misfires when the clock reads exactly 0).
+//! - A retransmit delay is a full `u32`. Upstream packs it into 24 bits of `DispatcherAction`,
+//!   which corrupts the priority above about 4.6 hours.
+//!
+//! # Not ported
+//!
+//! `ACTION_MANUAL_HOLD` (DESIGN §8), `setCADEnabled`/`resetAGC` (not on the frozen
+//! [`Radio`] trait; AGC hygiene belongs to [`Radio::maintenance`]), and ZephCore's CAD-offset
+//! persistence (radio control, outside the [`Radio`] trait).
+
+use heapless::Vec;
+
+use crate::consts::{
+    MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, MAX_TRANS_UNIT, PATH_COUNT_MASK, PATH_SIZE_SHIFT,
+    PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_CONTROL, PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE,
+    PAYLOAD_VER_1, PH_ROUTE_MASK, PH_VER_MASK, PH_VER_SHIFT, ROUTE_TYPE_TRANSPORT_DIRECT,
+    ROUTE_TYPE_TRANSPORT_FLOOD,
+};
+use crate::packet::Packet;
+use crate::pool::{PacketHandle, PacketPool};
+use crate::radio::{Radio, TxOutcome, TxStartError};
+use crate::rng::Rng;
+use crate::time::{MillisClock, RtcClock};
+
+/// `_err_flags` bit: a packet could not be allocated (`ERR_EVENT_FULL`).
+pub const ERR_EVENT_FULL: u16 = 1 << 0;
+/// `_err_flags` bit: the channel stayed busy past the CAD limit (`ERR_EVENT_CAD_TIMEOUT`).
+pub const ERR_EVENT_CAD_TIMEOUT: u16 = 1 << 1;
+/// `_err_flags` bit: the radio left receive mode for too long (`ERR_EVENT_STARTRX_TIMEOUT`).
+pub const ERR_EVENT_STARTRX_TIMEOUT: u16 = 1 << 2;
+
+/// Upper bound on the score-based RX delay (`MAX_RX_DELAY_MILLIS`).
+pub const MAX_RX_DELAY_MS: u32 = 32_000;
+/// RX delays below this are processed immediately (`Dispatcher.cpp:278`).
+pub const RX_DELAY_IMMEDIATE_BELOW_MS: u32 = 50;
+/// Budget kept back after a TX under [`DutyCycle::AirtimeBudgetFactor`] (`MIN_TX_BUDGET_RESERVE_MS`).
+pub const MIN_TX_BUDGET_RESERVE_MS: u32 = 100;
+/// A TX needs `est_airtime(MAX_TRANS_UNIT) / 2` of budget (`MIN_TX_BUDGET_AIRTIME_DIV`).
+const MIN_TX_BUDGET_AIRTIME_DIV: u32 = 2;
+/// Noise-floor calibration period when maintenance is not deadline-driven
+/// (`NOISE_FLOOR_CALIB_INTERVAL`).
+pub const NOISE_FLOOR_CALIB_INTERVAL_MS: u32 = 2_000;
+/// The radio counts as stalled after this long out of receive mode (`RADIO_STALL_THRESHOLD_MS`).
+pub const RADIO_STALL_THRESHOLD_MS: u32 = 8_000;
+/// Floor on the TX timeout under [`LbtRefusal::Requeue`] (ZephCore `Dispatcher.cpp:750`);
+/// upstream has none.
+pub const MIN_TX_TIMEOUT_MS: u32 = 300;
+
+/// Clocks and randomness lent to the mesh for one call (DESIGN §3.5).
+pub struct Env<'a> {
+    /// Monotonic millisecond clock.
+    pub ms: &'a dyn MillisClock,
+    /// Wall clock, for advert timestamps.
+    pub rtc: &'a mut dyn RtcClock,
+    /// Random source, for jitter and path-return blobs.
+    pub rng: &'a mut dyn Rng,
+}
+
+/// When the caller should next call [`Dispatcher::poll`] (or [`crate::mesh::Mesh::poll`]).
+///
+/// Radio events (a frame received, a TX concluded) always warrant a poll as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// Work is ready now.
+    Now,
+    /// Poll at this millisecond timestamp (wrapping).
+    At(u32),
+    /// Nothing scheduled; wait for a radio event or a new send.
+    Idle,
+}
+
+/// How the transmit budget is computed (`getAirtimeBudgetFactor` / ZephCore `getDutyCyclePercent`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DutyCycle {
+    /// Upstream: duty cycle is `1 / (1 + factor)`, computed in `f32`; after each TX the next TX
+    /// waits until [`MIN_TX_BUDGET_RESERVE_MS`] of budget is back.
+    AirtimeBudgetFactor(f32),
+    /// ZephCore: duty cycle in percent, integer arithmetic; `0` disables the gate. With
+    /// `admin_exempt`, a due REQ, RESPONSE, ANON_REQ or CONTROL packet bypasses the gate
+    /// (ZephCore `Dispatcher.cpp:622-642`).
+    Percent {
+        /// Duty cycle in percent.
+        pct: u8,
+        /// Whether due admin packets bypass the gate.
+        admin_exempt: bool,
+    },
+}
+
+impl Default for DutyCycle {
+    /// Upstream's factor of 1.0: a 50 % duty cycle.
+    fn default() -> Self {
+        Self::AirtimeBudgetFactor(1.0)
+    }
+}
+
+/// What to do when the channel is busy at transmit time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LbtRefusal {
+    /// Upstream: a refused or failed start drops the packet. The busy check runs after the
+    /// `next_tx_time` gate, and a CAD timeout forces the TX.
+    #[default]
+    Drop,
+    /// ZephCore: requeue at the same priority after [`DispatchHandler::cad_fail_retry_delay_ms`].
+    /// The `next_tx_time` gate only applies while the channel is busy, a CAD timeout calls
+    /// [`Radio::recover_rx_state`], the TX timeout has a [`MIN_TX_TIMEOUT_MS`] floor, and the
+    /// busy state is checked again just before the start
+    /// (ZephCore `Dispatcher.cpp:344-465` and `682-773`).
+    Requeue,
+}
+
+/// Which airtime a completed TX is charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AirtimeAccounting {
+    /// Upstream: wall time from start to the outcome being seen.
+    #[default]
+    WallClock,
+    /// ZephCore: the modem's computed airtime for the frame, `est_airtime_ms(raw_len)`,
+    /// which excludes LBT, ISR and SPI latency (ZephCore `Dispatcher.cpp:431-433`). The
+    /// `airtime_ms` the radio puts in [`TxOutcome::Sent`] is measured from SetTx to TX_DONE and
+    /// includes that latency, so it is not used.
+    Reported,
+}
+
+/// Dispatcher counters (`getNumSentFlood` and friends).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatcherStats {
+    /// Flood packets sent.
+    pub sent_flood: u32,
+    /// Direct packets sent.
+    pub sent_direct: u32,
+    /// Flood packets received.
+    pub recv_flood: u32,
+    /// Direct packets received.
+    pub recv_direct: u32,
+    /// Total airtime charged for sent packets, ms.
+    pub total_air_ms: u32,
+    /// Estimated airtime of received packets, ms.
+    pub rx_air_ms: u32,
+    /// Remaining TX budget, ms. Reads 0 until the first poll has initialised it.
+    pub tx_budget_ms: u32,
+    /// `ERR_EVENT_*` bits.
+    pub err_flags: u16,
+}
+
+/// What to do with a received packet once [`DispatchHandler::on_recv`] has seen it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvAction {
+    /// Return its slot to the pool (`ACTION_RELEASE`).
+    Release,
+    /// Queue the (possibly modified) packet for retransmission (`ACTION_RETRANSMIT_DELAYED`).
+    Retransmit {
+        /// Queue priority; lower goes first.
+        priority: u8,
+        /// Delay before it becomes due, ms.
+        delay_ms: u32,
+    },
+}
+
+/// Upstream `calcRxDelay`: `(10^(0.85 - score) - 1) * airtime`, truncated, negatives as 0.
+///
+/// Evaluated in `f64` like the C++ (`pow` takes doubles; `0.85f - score` is `f32`). `pow` is
+/// replaced by an in-crate `exp` accurate to a few ulp, so a result within about `1e-12` of an
+/// integer could truncate differently from libm.
+pub fn upstream_rx_delay_ms(score: f32, airtime_ms: u32) -> u32 {
+    let x = f64::from(0.85f32 - score);
+    let v = (pow10(x) - 1.0) * f64::from(airtime_ms);
+    // `as` saturates (C's (int) is undefined out of range); negative means "no delay".
+    let d = v as i32;
+    if d < 0 { 0 } else { d as u32 }
+}
+
+// fdlibm's split of ln 2: `LN_2_HI` has its low 32 bits zero, so `k * LN_2_HI` is exact.
+const LN_2_HI: f64 = f64::from_bits(0x3FE6_2E42_FEE0_0000);
+const LN_2_LO: f64 = f64::from_bits(0x3DEA_39EF_3579_3C76);
+const LN_10: f64 = core::f64::consts::LN_10;
+
+fn pow10(x: f64) -> f64 {
+    exp(x * LN_10)
+}
+
+/// `e^x` without libm: range reduction by `ln 2`, then a Taylor series on `|r| <= ln2 / 2`.
+fn exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
+    if x < -745.0 {
+        return 0.0;
+    }
+    let kf = x * core::f64::consts::LOG2_E;
+    let k = (if kf < 0.0 { kf - 0.5 } else { kf + 0.5 }) as i32;
+    let r = (x - f64::from(k) * LN_2_HI) - f64::from(k) * LN_2_LO;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for n in 1..=20 {
+        term *= r / f64::from(n);
+        sum += term;
+    }
+    scale_pow2(sum, k)
+}
+
+/// `v * 2^k` for `k` in `-1100..=1024`, in two steps so subnormal results are reached.
+fn scale_pow2(v: f64, k: i32) -> f64 {
+    let pow2 = |e: i32| f64::from_bits(((e + 1023) as u64) << 52);
+    if k > 1023 {
+        v * pow2(1023) * pow2(k - 1023)
+    } else if k < -1022 {
+        v * pow2(-1022) * pow2((k + 1022).max(-1022))
+    } else {
+        v * pow2(k)
+    }
+}
+
+/// Parses a received frame as `Dispatcher::tryParsePacket` with ZephCore's bounds
+/// (`Dispatcher.cpp:517-559`).
+///
+/// Rejects frames shorter than 2 or longer than [`MAX_TRANS_UNIT`] bytes, payload versions above
+/// V1, transport routes shorter than 6 bytes, the reserved path hash size, and paths over
+/// [`MAX_PATH_SIZE`] or past the frame. Unlike [`Packet::read_from`], an empty payload is
+/// accepted (`{9, 0}` parses). `pkt` is only written on success, and `snr_q4` is left alone.
+pub fn try_parse_packet(pkt: &mut Packet, raw: &[u8]) -> bool {
+    let len = raw.len();
+    if !(2..=MAX_TRANS_UNIT).contains(&len) {
+        return false;
+    }
+    let header = raw[0];
+    if (header >> PH_VER_SHIFT) & PH_VER_MASK > PAYLOAD_VER_1 {
+        return false;
+    }
+    let mut i = 1;
+    let mut codes = [0u16; 2];
+    if matches!(
+        header & PH_ROUTE_MASK,
+        ROUTE_TYPE_TRANSPORT_FLOOD | ROUTE_TYPE_TRANSPORT_DIRECT
+    ) {
+        if len < 6 {
+            return false;
+        }
+        codes[0] = u16::from_le_bytes([raw[1], raw[2]]);
+        codes[1] = u16::from_le_bytes([raw[3], raw[4]]);
+        i += 4;
+    }
+    let path_len = raw[i];
+    i += 1;
+    let mode = path_len >> PATH_SIZE_SHIFT;
+    if mode == 3 {
+        return false;
+    }
+    let path_bytes = usize::from(path_len & PATH_COUNT_MASK) * (usize::from(mode) + 1);
+    if path_bytes > MAX_PATH_SIZE || i + path_bytes > len {
+        return false;
+    }
+    let payload_len = len - i - path_bytes;
+    if payload_len > MAX_PACKET_PAYLOAD {
+        return false;
+    }
+    pkt.header = header;
+    pkt.transport_codes = codes;
+    pkt.path_len = path_len;
+    pkt.path[..path_bytes].copy_from_slice(&raw[i..i + path_bytes]);
+    i += path_bytes;
+    // Fits in u8: at most MAX_PACKET_PAYLOAD (184).
+    pkt.payload_len = payload_len as u8;
+    pkt.payload[..payload_len].copy_from_slice(&raw[i..]);
+    true
+}
+
+/// Whether ZephCore exempts a packet type from the duty-cycle gate (`isAdminPacket`).
+pub fn is_admin_packet(pkt: &Packet) -> bool {
+    matches!(
+        pkt.payload_type(),
+        PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_ANON_REQ | PAYLOAD_TYPE_CONTROL
+    )
+}
+
+/// True once `now` is strictly past `t` (`millisHasNowPassed`).
+fn has_passed(now: u32, t: u32) -> bool {
+    (now.wrapping_sub(t) as i32) > 0
+}
+
+/// True while `t` is not yet reached (`StaticPoolPacketManager`'s "scheduled for future").
+fn is_future(t: u32, now: u32) -> bool {
+    (t.wrapping_sub(now) as i32) > 0
+}
+
+/// Milliseconds from `now` to `deadline`, 0 if already passed (ZephCore `maintenanceUntil`).
+pub(crate) fn ms_until(now: u32, deadline: u32) -> u32 {
+    let r = deadline.wrapping_sub(now) as i32;
+    if r <= 0 { 0 } else { r as u32 }
+}
+
+/// Earliest of several wrapping timestamps relative to `now`.
+struct Soonest {
+    now: u32,
+    best: Option<u32>,
+}
+
+impl Soonest {
+    fn new(now: u32) -> Self {
+        Self { now, best: None }
+    }
+
+    fn at(&mut self, t: u32) {
+        let d = ms_until(self.now, t);
+        if self.best.is_none_or(|b| d < ms_until(self.now, b)) {
+            self.best = Some(t);
+        }
+    }
+
+    fn wake(self) -> Wake {
+        match self.best {
+            None => Wake::Idle,
+            Some(t) if ms_until(self.now, t) == 0 => Wake::Now,
+            Some(t) => Wake::At(t),
+        }
+    }
+}
+
+/// Pool operations without the pool's size parameter, so [`DispatchIo`] and
+/// [`crate::mesh::MeshCtx`] need no const generic.
+pub(crate) trait PoolOps {
+    fn alloc(&mut self) -> Option<PacketHandle>;
+    fn free(&mut self, h: PacketHandle);
+    fn get(&self, h: &PacketHandle) -> &Packet;
+    fn get_mut(&mut self, h: &PacketHandle) -> &mut Packet;
+    fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32);
+    fn free_count(&self) -> usize;
+    fn outbound_total(&self) -> usize;
+    fn outbound_packet(&self, i: usize) -> Option<&Packet>;
+    fn outbound_schedule(&self, i: usize) -> Option<u32>;
+    fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool;
+}
+
+impl<const N: usize> PoolOps for PacketPool<N> {
+    fn alloc(&mut self) -> Option<PacketHandle> {
+        PacketPool::alloc(self)
+    }
+    fn free(&mut self, h: PacketHandle) {
+        PacketPool::free(self, h)
+    }
+    fn get(&self, h: &PacketHandle) -> &Packet {
+        PacketPool::get(self, h)
+    }
+    fn get_mut(&mut self, h: &PacketHandle) -> &mut Packet {
+        PacketPool::get_mut(self, h)
+    }
+    fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
+        PacketPool::queue_outbound(self, h, priority, scheduled_for)
+    }
+    fn free_count(&self) -> usize {
+        PacketPool::free_count(self)
+    }
+    fn outbound_total(&self) -> usize {
+        PacketPool::outbound_total(self)
+    }
+    fn outbound_packet(&self, i: usize) -> Option<&Packet> {
+        PacketPool::outbound_packet(self, i)
+    }
+    fn outbound_schedule(&self, i: usize) -> Option<u32> {
+        PacketPool::outbound_schedule(self, i)
+    }
+    fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool {
+        PacketPool::reschedule_outbound(self, i, at)
+    }
+}
+
+/// Queue validation and insertion shared by [`Dispatcher::send_packet`], [`DispatchIo`] and
+/// [`crate::mesh::MeshCtx`] (`Dispatcher::sendPacket`).
+pub(crate) fn send_packet_into(
+    pool: &mut dyn PoolOps,
+    h: PacketHandle,
+    priority: u8,
+    delay_ms: u32,
+    now: u32,
+) {
+    let p = pool.get(&h);
+    if !Packet::is_valid_path_len(p.path_len) || usize::from(p.payload_len) > MAX_PACKET_PAYLOAD {
+        pool.free(h);
+    } else {
+        pool.queue_outbound(h, priority, now.wrapping_add(delay_ms));
+    }
+}
+
+/// Allocation that records [`ERR_EVENT_FULL`] on exhaustion (`obtainNewPacket`).
+pub(crate) fn obtain_into(pool: &mut dyn PoolOps, err_flags: &mut u16) -> Option<PacketHandle> {
+    let h = pool.alloc();
+    if h.is_none() {
+        *err_flags |= ERR_EVENT_FULL;
+    }
+    h
+}
+
+/// What [`DispatchHandler::on_recv`] may touch: the pool, clocks, RNG and the radio's airtime
+/// estimate. It does not include the packet being dispatched.
+pub struct DispatchIo<'a> {
+    pub(crate) pool: &'a mut dyn PoolOps,
+    pub(crate) radio: &'a dyn Radio,
+    pub(crate) ms: &'a dyn MillisClock,
+    pub(crate) rtc: &'a mut dyn RtcClock,
+    pub(crate) rng: &'a mut dyn Rng,
+    pub(crate) err_flags: &'a mut u16,
+}
+
+impl DispatchIo<'_> {
+    /// Current millisecond time.
+    pub fn millis(&self) -> u32 {
+        self.ms.millis()
+    }
+
+    /// The random source.
+    pub fn rng(&mut self) -> &mut dyn Rng {
+        &mut *self.rng
+    }
+
+    /// The wall clock.
+    pub fn rtc(&mut self) -> &mut dyn RtcClock {
+        &mut *self.rtc
+    }
+
+    /// Estimated airtime of a frame of `len` bytes.
+    pub fn airtime_ms(&self, len: usize) -> u32 {
+        self.radio.est_airtime_ms(len)
+    }
+
+    /// Free pool slots.
+    pub fn free_slots(&self) -> usize {
+        self.pool.free_count()
+    }
+
+    /// Allocates an empty packet; sets [`ERR_EVENT_FULL`] if none is free.
+    pub fn obtain_new_packet(&mut self) -> Option<PacketHandle> {
+        obtain_into(self.pool, self.err_flags)
+    }
+
+    /// Returns a packet to the pool.
+    pub fn release(&mut self, h: PacketHandle) {
+        self.pool.free(h);
+    }
+
+    /// Shared access to an owned packet.
+    pub fn packet(&self, h: &PacketHandle) -> &Packet {
+        self.pool.get(h)
+    }
+
+    /// Mutable access to an owned packet.
+    pub fn packet_mut(&mut self, h: &PacketHandle) -> &mut Packet {
+        self.pool.get_mut(h)
+    }
+
+    /// Queues a packet (`sendPacket`); an invalid `path_len` or `payload_len` frees it instead.
+    pub fn send_packet(&mut self, h: PacketHandle, priority: u8, delay_ms: u32) {
+        let now = self.ms.millis();
+        send_packet_into(self.pool, h, priority, delay_ms, now);
+    }
+}
+
+/// The dispatcher's policy hooks and receive callback (upstream `Dispatcher` virtuals).
+///
+/// Defaults reproduce upstream `Dispatcher`. [`crate::mesh::Mesh`] implements this for you
+/// from a [`crate::mesh::MeshHandler`]; implement it directly only to drive a bare
+/// [`Dispatcher`].
+pub trait DispatchHandler {
+    /// A received flood packet is delayed this long before dispatch (`calcRxDelay`); below
+    /// [`RX_DELAY_IMMEDIATE_BELOW_MS`] it is dispatched at once, and it is capped at
+    /// [`MAX_RX_DELAY_MS`]. ZephCore: 0.
+    fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
+        upstream_rx_delay_ms(score, airtime_ms)
+    }
+    /// Retry delay after a busy channel (`getCADFailRetryDelay`; `Dispatcher.cpp` returns 200).
+    fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng) -> u32 {
+        200
+    }
+    /// How long the channel may stay busy before the TX is forced (`getCADFailMaxDuration`).
+    fn cad_fail_max_duration_ms(&self) -> u32 {
+        4_000
+    }
+    /// Threshold passed to [`Radio::trigger_noise_floor_calibrate`] (`getInterferenceThreshold`).
+    fn interference_threshold(&self) -> i16 {
+        0
+    }
+    /// Budget policy.
+    fn duty_cycle(&self) -> DutyCycle {
+        DutyCycle::default()
+    }
+    /// Budget window (`getDutyCycleWindowMs`).
+    fn duty_cycle_window_ms(&self) -> u32 {
+        3_600_000
+    }
+    /// Busy-channel policy.
+    fn lbt_refusal(&self) -> LbtRefusal {
+        LbtRefusal::Drop
+    }
+    /// After this long of nothing but LBT refusals, [`on_tx_starvation`](Self::on_tx_starvation)
+    /// is called (ZephCore `getTxStarvationDuration`, 60 000). `None` disables it. Only used
+    /// with [`LbtRefusal::Requeue`].
+    fn tx_starvation_ms(&self) -> Option<u32> {
+        None
+    }
+    /// The LBT refusal streak exceeded [`tx_starvation_ms`](Self::tx_starvation_ms). ZephCore
+    /// relaxes the CAD detector here (`cadRelaxOnTxStarvation`) through its radio control.
+    fn on_tx_starvation(&mut self, _streak_ms: u32) {}
+    /// Airtime charged per TX.
+    fn airtime_accounting(&self) -> AirtimeAccounting {
+        AirtimeAccounting::WallClock
+    }
+    /// `false` (upstream): noise-floor calibration every 2 s and the stall watchdog run inside
+    /// [`Dispatcher::poll`]. `true` (ZephCore): they run in [`Dispatcher::maintenance`] only.
+    fn deadline_maintenance(&self) -> bool {
+        false
+    }
+    /// A packet was received and parsed (`onRecvPacket`). It may be modified in place; it is
+    /// retransmitted as it stands if [`RecvAction::Retransmit`] is returned.
+    fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction;
+    /// Raw frame hook (`logRxRaw`).
+    fn log_rx_raw(&mut self, _snr: f32, _rssi: f32, _raw: &[u8]) {}
+    /// Parsed packet hook (`logRx`).
+    fn log_rx(&mut self, _p: &Packet, _len: usize, _score: f32) {}
+    /// A TX completed (`logTx`).
+    fn log_tx(&mut self, _p: &Packet, _len: usize) {}
+    /// A TX failed, timed out or was refused (`logTxFail`).
+    fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {}
+}
+
+#[derive(Debug)]
+struct InFlight {
+    h: PacketHandle,
+    priority: u8,
+    start: u32,
+    expiry: u32,
+}
+
+#[derive(Debug)]
+struct Inbound {
+    h: PacketHandle,
+    at: u32,
+}
+
+/// Upstream `Dispatcher` plus the `StaticPoolPacketManager` it drives.
+///
+/// Not `Clone`: it owns packet handles.
+pub struct Dispatcher<R: Radio, const POOL: usize = 32> {
+    radio: R,
+    pool: PacketPool<POOL>,
+    inbound: Vec<Inbound, POOL>,
+    rx: Packet,
+    outbound: Option<InFlight>,
+    total_air_time: u32,
+    rx_air_time: u32,
+    next_tx_time: u32,
+    cad_busy_start: Option<u32>,
+    radio_nonrx_start: u32,
+    prev_isrecv_mode: bool,
+    next_floor_calib: Option<u32>,
+    n_sent_flood: u32,
+    n_sent_direct: u32,
+    n_recv_flood: u32,
+    n_recv_direct: u32,
+    tx_budget_ms: Option<u32>,
+    last_budget_update: u32,
+    lbt_busy_start: Option<u32>,
+    lbt_next_warn: u32,
+    err_flags: u16,
+    send_retry_at: Option<u32>,
+}
+
+impl<R: Radio, const POOL: usize> core::fmt::Debug for Dispatcher<R, POOL> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Dispatcher")
+            .field("stats", &self.stats())
+            .field("outbound_total", &self.pool.outbound_total())
+            .field("inbound", &self.inbound.len())
+            .field("free", &self.pool.free_count())
+            .field("in_flight", &self.outbound.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
+    /// A dispatcher started at `now` (constructor plus `begin()`; the budget is filled on the
+    /// first poll, when the policy is known).
+    pub fn new(radio: R, now: u32) -> Self {
+        let mut d = Self::blank(radio);
+        d.start(now);
+        d
+    }
+
+    /// An all-zero dispatcher around `radio` (P4-DESIGN section 3): every counter 0, every
+    /// option `None`. Not usable until [`start`](Self::start) has run. Never touches the radio.
+    pub const fn blank(radio: R) -> Self {
+        Self {
+            radio,
+            pool: PacketPool::blank(),
+            inbound: Vec::new(),
+            rx: Packet::new(),
+            outbound: None,
+            total_air_time: 0,
+            rx_air_time: 0,
+            next_tx_time: 0,
+            cad_busy_start: None,
+            radio_nonrx_start: 0,
+            prev_isrecv_mode: false,
+            next_floor_calib: None,
+            n_sent_flood: 0,
+            n_sent_direct: 0,
+            n_recv_flood: 0,
+            n_recv_direct: 0,
+            tx_budget_ms: None,
+            last_budget_update: 0,
+            lbt_busy_start: None,
+            lbt_next_warn: 0,
+            err_flags: 0,
+            send_retry_at: None,
+        }
+    }
+
+    /// Starts a blank dispatcher at `now` (`begin()`): fills the pool and reads the radio mode.
+    pub fn start(&mut self, now: u32) {
+        self.pool.init();
+        self.next_tx_time = now;
+        self.radio_nonrx_start = now;
+        self.last_budget_update = now;
+        self.prev_isrecv_mode = self.radio.is_in_recv_mode();
+    }
+
+    /// The radio.
+    pub fn radio(&self) -> &R {
+        &self.radio
+    }
+
+    /// The radio, mutably.
+    pub fn radio_mut(&mut self) -> &mut R {
+        &mut self.radio
+    }
+
+    /// The packet pool and outbound queue, for inspection.
+    pub fn pool(&self) -> &PacketPool<POOL> {
+        &self.pool
+    }
+
+    /// Whether a TX is in flight.
+    pub fn is_sending(&self) -> bool {
+        self.outbound.is_some()
+    }
+
+    /// Packets waiting in the delayed-inbound queue.
+    pub fn inbound_len(&self) -> usize {
+        self.inbound.len()
+    }
+
+    /// Counters.
+    pub fn stats(&self) -> DispatcherStats {
+        DispatcherStats {
+            sent_flood: self.n_sent_flood,
+            sent_direct: self.n_sent_direct,
+            recv_flood: self.n_recv_flood,
+            recv_direct: self.n_recv_direct,
+            total_air_ms: self.total_air_time,
+            rx_air_ms: self.rx_air_time,
+            tx_budget_ms: self.tx_budget_ms.unwrap_or(0),
+            err_flags: self.err_flags,
+        }
+    }
+
+    /// `ERR_EVENT_*` bits.
+    pub fn err_flags(&self) -> u16 {
+        self.err_flags
+    }
+
+    /// Zeroes the packet counters and error flags, not the airtime totals (`resetStats`).
+    pub fn reset_stats(&mut self) {
+        self.n_sent_flood = 0;
+        self.n_sent_direct = 0;
+        self.n_recv_flood = 0;
+        self.n_recv_direct = 0;
+        self.err_flags = 0;
+    }
+
+    /// Allocates an empty packet; sets [`ERR_EVENT_FULL`] if none is free (`obtainNewPacket`).
+    pub fn obtain_new_packet(&mut self) -> Option<PacketHandle> {
+        obtain_into(&mut self.pool, &mut self.err_flags)
+    }
+
+    /// Returns a packet to the pool (`releasePacket`).
+    pub fn release_packet(&mut self, h: PacketHandle) {
+        self.pool.free(h);
+    }
+
+    /// Shared access to an owned packet.
+    pub fn packet(&self, h: &PacketHandle) -> &Packet {
+        self.pool.get(h)
+    }
+
+    /// Mutable access to an owned packet.
+    pub fn packet_mut(&mut self, h: &PacketHandle) -> &mut Packet {
+        self.pool.get_mut(h)
+    }
+
+    /// Queues a packet to become due `delay_ms` after `now` (`sendPacket`). An invalid
+    /// `path_len` or a `payload_len` over [`MAX_PACKET_PAYLOAD`] frees it instead.
+    pub fn send_packet(&mut self, h: PacketHandle, priority: u8, delay_ms: u32, now: u32) {
+        send_packet_into(&mut self.pool, h, priority, delay_ms, now);
+    }
+
+    /// Everything [`DispatchHandler::on_recv`] gets, for role-initiated work between polls.
+    pub(crate) fn io<'a>(&'a mut self, env: &'a mut Env<'_>) -> DispatchIo<'a> {
+        DispatchIo {
+            pool: &mut self.pool,
+            radio: &self.radio,
+            ms: env.ms,
+            rtc: &mut *env.rtc,
+            rng: &mut *env.rng,
+            err_flags: &mut self.err_flags,
+        }
+    }
+
+    /// One pass of upstream `loop()`: TX completion, delayed inbound, RX drain, `checkSend`.
+    pub fn poll<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) -> Wake {
+        let now = env.ms.millis();
+        self.ensure_budget(h);
+        if !h.deadline_maintenance() {
+            self.per_poll_upkeep(h, now);
+        }
+        if self.outbound.is_some() && !self.check_outbound(h, env) {
+            return self.wake(h, env.ms.millis());
+        }
+        self.process_due_inbound(h, env);
+        self.check_recv(h, env);
+        self.check_send(h, env);
+        if self.outbound.is_some() {
+            // An outcome may already be available (an instant LBT refusal, a scripted radio).
+            self.check_outbound(h, env);
+        }
+        self.wake(h, env.ms.millis())
+    }
+
+    /// ZephCore `maintenanceLoop`: noise-floor calibration and the stall watchdog (only with
+    /// [`DispatchHandler::deadline_maintenance`]), then [`Radio::maintenance`]. Never takes a TX
+    /// outcome.
+    pub fn maintenance<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
+        let now = env.ms.millis();
+        self.ensure_budget(h);
+        if h.deadline_maintenance() {
+            self.radio
+                .trigger_noise_floor_calibrate(h.interference_threshold());
+            let active = self.radio.is_in_recv_mode() || self.radio.is_tx_active();
+            self.watch_stall(active, now);
+        }
+        self.radio.maintenance(now);
+    }
+
+    /// Milliseconds until [`maintenance`](Self::maintenance) is next wanted: the radio's own
+    /// deadline and, under deadline-driven maintenance, the stall watchdog's (until it latches).
+    pub fn ms_until_maintenance(&self, deadline_driven: bool, now: u32) -> Option<u32> {
+        let mut next = self.radio.ms_until_maintenance(now);
+        if deadline_driven
+            && !self.prev_isrecv_mode
+            && self.err_flags & ERR_EVENT_STARTRX_TIMEOUT == 0
+        {
+            let stall = ms_until(
+                now,
+                self.radio_nonrx_start
+                    .wrapping_add(RADIO_STALL_THRESHOLD_MS),
+            );
+            next = Some(next.map_or(stall, |n| n.min(stall)));
+        }
+        next
+    }
+
+    fn per_poll_upkeep<H: DispatchHandler>(&mut self, h: &H, now: u32) {
+        if self.next_floor_calib.is_none_or(|t| has_passed(now, t)) {
+            self.radio
+                .trigger_noise_floor_calibrate(h.interference_threshold());
+            self.next_floor_calib = Some(now.wrapping_add(NOISE_FLOOR_CALIB_INTERVAL_MS));
+        }
+        let is_recv = self.radio.is_in_recv_mode();
+        self.watch_stall(is_recv, now);
+    }
+
+    fn watch_stall(&mut self, active: bool, now: u32) {
+        if active != self.prev_isrecv_mode {
+            self.prev_isrecv_mode = active;
+            if !active {
+                self.radio_nonrx_start = now;
+            }
+        }
+        if !active && now.wrapping_sub(self.radio_nonrx_start) > RADIO_STALL_THRESHOLD_MS {
+            self.err_flags |= ERR_EVENT_STARTRX_TIMEOUT;
+        }
+    }
+
+    fn wake<H: DispatchHandler>(&self, h: &H, now: u32) -> Wake {
+        let mut s = Soonest::new(now);
+        if !h.deadline_maintenance()
+            && let Some(t) = self.next_floor_calib
+        {
+            s.at(t.wrapping_add(1));
+        }
+        if let Some(of) = &self.outbound {
+            // The radio's completion event is the normal wake; the timeout is a backstop.
+            let timeout = of.expiry.wrapping_add(1);
+            if is_future(timeout, now) {
+                s.at(timeout);
+            }
+            return s.wake();
+        }
+        for e in &self.inbound {
+            s.at(e.at);
+        }
+        if self.pool.outbound_count(now) > 0 {
+            match self.send_retry_at {
+                Some(t) => s.at(t),
+                None => return Wake::Now,
+            }
+        } else {
+            for i in 0..self.pool.outbound_total() {
+                if let Some(t) = self.pool.outbound_schedule(i) {
+                    s.at(t);
+                }
+            }
+        }
+        s.wake()
+    }
+
+    // ---- budget -------------------------------------------------------------------------
+
+    fn max_budget<H: DispatchHandler>(h: &H) -> u32 {
+        let window = h.duty_cycle_window_ms();
+        match h.duty_cycle() {
+            DutyCycle::AirtimeBudgetFactor(f) => {
+                let duty = 1.0f32 / (1.0 + f);
+                (window as f32 * duty) as u32
+            }
+            DutyCycle::Percent { pct, .. } => {
+                // u64 so a window above ~42 M ms cannot overflow (ZephCore multiplies in u32).
+                (u64::from(window) * u64::from(pct) / 100) as u32
+            }
+        }
+    }
+
+    fn ensure_budget<H: DispatchHandler>(&mut self, h: &H) {
+        if self.tx_budget_ms.is_none() {
+            self.tx_budget_ms = Some(Self::max_budget(h));
+        }
+    }
+
+    fn budget(&self) -> u32 {
+        self.tx_budget_ms.unwrap_or(0)
+    }
+
+    /// `updateTxBudget`, in upstream (`f32`) or ZephCore (integer percent) arithmetic.
+    fn update_budget<H: DispatchHandler>(&mut self, h: &H, now: u32) {
+        let elapsed = now.wrapping_sub(self.last_budget_update);
+        let refill = match h.duty_cycle() {
+            DutyCycle::AirtimeBudgetFactor(f) => {
+                let duty = 1.0f32 / (1.0 + f);
+                (elapsed as f32 * duty) as u32
+            }
+            DutyCycle::Percent { pct, .. } => {
+                if pct == 0 || h.duty_cycle_window_ms() == 0 || elapsed == 0 {
+                    return;
+                }
+                (u64::from(elapsed) * u64::from(pct) / 100) as u32
+            }
+        };
+        if refill > 0 {
+            let max = Self::max_budget(h);
+            self.tx_budget_ms = Some(self.budget().saturating_add(refill).min(max));
+            self.last_budget_update = now;
+        }
+    }
+
+    /// ZephCore `txBudgetAllowsSend`; on refusal returns the time to look again.
+    fn percent_gate(&self, now: u32, pct: u8, admin_exempt: bool) -> Result<(), u32> {
+        if pct == 0 {
+            return Ok(());
+        }
+        if admin_exempt {
+            for i in 0..self.pool.outbound_total() {
+                let due = self
+                    .pool
+                    .outbound_schedule(i)
+                    .is_some_and(|t| !is_future(t, now));
+                if due && self.pool.outbound_packet(i).is_some_and(is_admin_packet) {
+                    return Ok(());
+                }
+            }
+        }
+        let threshold = self.radio.est_airtime_ms(MAX_TRANS_UNIT) / MIN_TX_BUDGET_AIRTIME_DIV;
+        let budget = self.budget();
+        if budget >= threshold {
+            return Ok(());
+        }
+        let needed = u64::from(threshold - budget);
+        let pct = u64::from(pct);
+        let delay = (needed * 100).div_ceil(pct) as u32;
+        Err(now.wrapping_add(delay).wrapping_add(1))
+    }
+
+    // ---- TX completion ------------------------------------------------------------------
+
+    /// Collects the in-flight TX's outcome or timeout. Returns false while still in flight.
+    fn check_outbound<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) -> bool {
+        let now = env.ms.millis();
+        let tx_active = self.radio.is_tx_active();
+        let outcome = self.radio.take_send_outcome();
+        let Some(of) = self.outbound.take() else {
+            return true;
+        };
+        match outcome {
+            Some(TxOutcome::Sent { .. }) => {
+                let t = match h.airtime_accounting() {
+                    AirtimeAccounting::WallClock => now.wrapping_sub(of.start),
+                    AirtimeAccounting::Reported => {
+                        self.radio.est_airtime_ms(self.pool.get(&of.h).raw_len())
+                    }
+                };
+                self.total_air_time = self.total_air_time.wrapping_add(t);
+                self.update_budget(h, now);
+                let budget = self.budget().saturating_sub(t);
+                self.tx_budget_ms = Some(budget);
+                if let DutyCycle::AirtimeBudgetFactor(f) = h.duty_cycle() {
+                    self.next_tx_time = if budget < MIN_TX_BUDGET_RESERVE_MS {
+                        let duty = 1.0f32 / (1.0 + f);
+                        let needed = MIN_TX_BUDGET_RESERVE_MS - budget;
+                        now.wrapping_add((needed as f32 / duty) as u32)
+                    } else {
+                        now
+                    };
+                }
+                self.radio.on_send_finished();
+                let p = self.pool.get(&of.h);
+                h.log_tx(p, 2 + p.path_byte_len() + usize::from(p.payload_len));
+                if p.is_route_flood() {
+                    self.n_sent_flood = self.n_sent_flood.wrapping_add(1);
+                } else {
+                    self.n_sent_direct = self.n_sent_direct.wrapping_add(1);
+                }
+                self.pool.free(of.h);
+                self.lbt_busy_start = None;
+            }
+            Some(TxOutcome::LbtRefused) => {
+                self.radio.on_send_finished();
+                match h.lbt_refusal() {
+                    LbtRefusal::Drop => {
+                        let p = self.pool.get(&of.h);
+                        h.log_tx_fail(p, p.raw_len());
+                        self.pool.free(of.h);
+                    }
+                    LbtRefusal::Requeue => self.on_lbt_refused(h, env, of.h, of.priority, now),
+                }
+            }
+            Some(TxOutcome::Failed) => {
+                // The channel let us transmit (lost after SetTx): the LBT streak is over, as
+                // ZephCore ends it on any started TX (`Dispatcher.cpp:770`).
+                self.lbt_busy_start = None;
+                self.radio.on_send_finished();
+                self.fail_outbound(h, of);
+            }
+            None => {
+                if !tx_active && has_passed(now, of.expiry) {
+                    self.radio.on_send_finished();
+                    self.fail_outbound(h, of);
+                } else {
+                    self.outbound = Some(of);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn fail_outbound<H: DispatchHandler>(&mut self, h: &mut H, of: InFlight) {
+        let p = self.pool.get(&of.h);
+        h.log_tx_fail(p, 2 + p.path_byte_len() + usize::from(p.payload_len));
+        self.pool.free(of.h);
+    }
+
+    /// ZephCore `onLbtRefused`: requeue, warn every CAD period, escalate after starvation.
+    /// Used for every refusal under [`LbtRefusal::Requeue`]: an `LbtRefused` outcome and a
+    /// `Busy`/`NotReady` start error alike (ZephCore `Dispatcher.cpp:763-766`).
+    fn on_lbt_refused<H: DispatchHandler>(
+        &mut self,
+        h: &mut H,
+        env: &mut Env<'_>,
+        oh: PacketHandle,
+        priority: u8,
+        now: u32,
+    ) {
+        let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+        let max = h.cad_fail_max_duration_ms();
+        match self.lbt_busy_start {
+            None => {
+                self.lbt_busy_start = Some(now);
+                self.lbt_next_warn = now.wrapping_add(max);
+            }
+            Some(start) => {
+                let streak = now.wrapping_sub(start);
+                if now.wrapping_sub(self.lbt_next_warn) as i32 >= 0 {
+                    self.err_flags |= ERR_EVENT_CAD_TIMEOUT;
+                    self.lbt_next_warn = now.wrapping_add(max);
+                }
+                if h.tx_starvation_ms().is_some_and(|s| streak > s) {
+                    h.on_tx_starvation(streak);
+                    self.lbt_busy_start = Some(now);
+                    self.lbt_next_warn = now.wrapping_add(max);
+                }
+            }
+        }
+        let p = self.pool.get(&oh);
+        h.log_tx_fail(p, p.raw_len());
+        self.pool
+            .queue_outbound(oh, priority, now.wrapping_add(retry));
+    }
+
+    // ---- RX -------------------------------------------------------------------------------
+
+    fn process_due_inbound<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
+        loop {
+            let now = env.ms.millis();
+            let Some(i) = self.inbound.iter().position(|e| !is_future(e.at, now)) else {
+                return;
+            };
+            let e = self.inbound.remove(i);
+            self.rx.clone_from(self.pool.get(&e.h));
+            self.dispatch_rx(h, env, e.h);
+        }
+    }
+
+    /// Drains the receive ring (ZephCore `checkRecv`).
+    fn check_recv<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
+        let mut raw = [0u8; MAX_TRANS_UNIT];
+        while let Some(meta) = self.radio.recv_raw(&mut raw) {
+            let len = usize::from(meta.len);
+            if len == 0 {
+                break;
+            }
+            let snr = f32::from(meta.snr_q4) / 4.0;
+            h.log_rx_raw(snr, f32::from(meta.rssi_dbm), &raw[..len]);
+            let Some(slot) = self.pool.alloc() else {
+                // The frame is lost, as upstream; the rest stay in the ring.
+                break;
+            };
+            if !try_parse_packet(&mut self.rx, &raw[..len]) {
+                self.pool.free(slot);
+                continue;
+            }
+            self.rx.snr_q4 = meta.snr_q4;
+            let score = self.radio.packet_score(snr, len);
+            let air_time = self.radio.est_airtime_ms(len);
+            self.rx_air_time = self.rx_air_time.wrapping_add(air_time);
+            h.log_rx(&self.rx, self.rx.raw_len(), score);
+            if self.rx.is_route_flood() {
+                self.n_recv_flood = self.n_recv_flood.wrapping_add(1);
+                let delay = h.rx_delay_ms(score, air_time);
+                if delay >= RX_DELAY_IMMEDIATE_BELOW_MS {
+                    let at = env.ms.millis().wrapping_add(delay.min(MAX_RX_DELAY_MS));
+                    self.pool.get_mut(&slot).clone_from(&self.rx);
+                    if let Err(e) = self.inbound.push(Inbound { h: slot, at }) {
+                        // Unreachable: one entry per pool slot.
+                        self.pool.free(e.h);
+                    }
+                    continue;
+                }
+            } else {
+                self.n_recv_direct = self.n_recv_direct.wrapping_add(1);
+            }
+            self.dispatch_rx(h, env, slot);
+        }
+    }
+
+    /// `processRecvPacket` on the packet in `self.rx`, whose pool slot is `slot`.
+    fn dispatch_rx<H: DispatchHandler>(
+        &mut self,
+        h: &mut H,
+        env: &mut Env<'_>,
+        slot: PacketHandle,
+    ) {
+        let action = {
+            let mut io = DispatchIo {
+                pool: &mut self.pool,
+                radio: &self.radio,
+                ms: env.ms,
+                rtc: &mut *env.rtc,
+                rng: &mut *env.rng,
+                err_flags: &mut self.err_flags,
+            };
+            h.on_recv(&mut io, &mut self.rx)
+        };
+        match action {
+            RecvAction::Release => self.pool.free(slot),
+            RecvAction::Retransmit { priority, delay_ms } => {
+                self.pool.get_mut(&slot).clone_from(&self.rx);
+                let at = env.ms.millis().wrapping_add(delay_ms);
+                self.pool.queue_outbound(slot, priority, at);
+            }
+        }
+    }
+
+    // ---- TX start ---------------------------------------------------------------------------
+
+    /// `checkSend`, upstream or ZephCore ordering per [`DispatchHandler::lbt_refusal`].
+    fn check_send<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
+        let now = env.ms.millis();
+        self.send_retry_at = None;
+        let requeue = h.lbt_refusal() == LbtRefusal::Requeue;
+        if self.pool.outbound_count(now) == 0 {
+            if requeue {
+                self.cad_busy_start = None;
+                if self.pool.outbound_total() == 0 {
+                    self.lbt_busy_start = None;
+                }
+            }
+            return;
+        }
+
+        self.update_budget(h, now);
+        match h.duty_cycle() {
+            DutyCycle::AirtimeBudgetFactor(f) => {
+                let threshold =
+                    self.radio.est_airtime_ms(MAX_TRANS_UNIT) / MIN_TX_BUDGET_AIRTIME_DIV;
+                let budget = self.budget();
+                if budget < threshold {
+                    let duty = 1.0f32 / (1.0 + f);
+                    let needed = threshold - budget;
+                    self.next_tx_time = now.wrapping_add((needed as f32 / duty) as u32);
+                    self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
+                    return;
+                }
+            }
+            DutyCycle::Percent { pct, admin_exempt } => {
+                if let Err(at) = self.percent_gate(now, pct, admin_exempt) {
+                    self.send_retry_at = Some(at);
+                    return;
+                }
+            }
+        }
+
+        if requeue {
+            let receiving = self.radio.is_receiving();
+            let ready = self.radio.is_radio_ready();
+            if (receiving || !ready) && !self.channel_busy(h, env, now, true) {
+                return;
+            }
+        } else {
+            if !has_passed(now, self.next_tx_time) {
+                self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
+                return;
+            }
+            if self.radio.is_receiving() && !self.channel_busy(h, env, now, false) {
+                return;
+            }
+        }
+        self.cad_busy_start = None;
+
+        let Some((oh, priority)) = self.pool.next_outbound(now) else {
+            return;
+        };
+        let p = self.pool.get(&oh);
+        let head = 1 + if p.has_transport_codes() { 4 } else { 0 } + 1;
+        let path_bytes = if p.path_byte_len() <= MAX_PATH_SIZE {
+            p.path_byte_len()
+        } else {
+            0
+        };
+        let payload = usize::from(p.payload_len);
+        if head + path_bytes + payload > MAX_TRANS_UNIT || payload > MAX_PACKET_PAYLOAD {
+            // "FATAL: Invalid packet queued... too long" (`Dispatcher.cpp:342`).
+            self.pool.free(oh);
+            return;
+        }
+        let mut raw = [0u8; MAX_TRANS_UNIT];
+        let len = p.write_to(&mut raw);
+        let mut max_airtime = self.radio.est_airtime_ms(len).saturating_mul(3) / 2;
+        if requeue {
+            max_airtime = max_airtime.max(MIN_TX_TIMEOUT_MS); // ZephCore only
+        }
+
+        if requeue
+            && (self.radio.is_receiving()
+                || !self.radio.is_radio_ready()
+                || self.radio.is_tx_active())
+        {
+            // ZephCore final gate (`Dispatcher.cpp:755-761`): requeue, no driver call.
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+            self.pool
+                .queue_outbound(oh, priority, now.wrapping_add(retry));
+            return;
+        }
+        if self.radio.is_tx_active() {
+            // Both policies: a radio that has published the previous outcome may still be
+            // re-arming RX. Upstream never sees this state, so requeueing changes nothing on
+            // its traffic, and a back-to-back TX is not lost.
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+            self.pool
+                .queue_outbound(oh, priority, now.wrapping_add(retry));
+            return;
+        }
+
+        match self.radio.start_send_raw(&raw[..len]) {
+            Ok(()) => {
+                self.outbound = Some(InFlight {
+                    h: oh,
+                    priority,
+                    start: now,
+                    expiry: now.wrapping_add(max_airtime),
+                });
+                self.cad_busy_start = None;
+            }
+            Err(TxStartError::Busy | TxStartError::NotReady) => {
+                if requeue {
+                    self.on_lbt_refused(h, env, oh, priority, now);
+                } else {
+                    // Busy (re-arming after a TX) or NotReady (reconfiguring) is transient and
+                    // never reaches upstream's driver, so requeue rather than drop.
+                    let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+                    self.pool
+                        .queue_outbound(oh, priority, now.wrapping_add(retry));
+                }
+            }
+            Err(_) => {
+                let p = self.pool.get(&oh);
+                h.log_tx_fail(p, p.raw_len());
+                self.pool.free(oh);
+            }
+        }
+    }
+
+    /// The channel is busy. Returns true to force the TX after the CAD limit, false to retry.
+    fn channel_busy<H: DispatchHandler>(
+        &mut self,
+        h: &mut H,
+        env: &mut Env<'_>,
+        now: u32,
+        zephcore: bool,
+    ) -> bool {
+        if zephcore && !has_passed(now, self.next_tx_time) {
+            self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
+            return false;
+        }
+        let start = *self.cad_busy_start.get_or_insert(now);
+        if now.wrapping_sub(start) > h.cad_fail_max_duration_ms() {
+            self.err_flags |= ERR_EVENT_CAD_TIMEOUT;
+            if zephcore {
+                self.radio.recover_rx_state();
+            }
+            true
+        } else {
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+            self.next_tx_time = now.wrapping_add(retry);
+            self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Scripted radio, clock, RTC and RNG shared by the dispatcher and mesh tests.
+
+    use core::cell::Cell;
+    use std::collections::VecDeque;
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::radio::RxMeta;
+    use crate::time::{ClockError, TimeSource};
+
+    /// Mirrors ZephCore `tests/unit/dispatcher_fixture.h` `Radio`.
+    pub struct FakeRadio {
+        pub receiving: bool,
+        pub ready: bool,
+        pub recv_mode: bool,
+        pub active: bool,
+        /// false: the next start is refused by LBT (reported as an outcome).
+        pub accept: bool,
+        pub completion: bool,
+        pub block_final_gate: bool,
+        pub start_err: Option<TxStartError>,
+        pub fail_next: bool,
+        /// Like RadioPort: `tx_active` stays set after the outcome until cleared by the test.
+        pub sticky_active: bool,
+        /// Airtime put in `TxOutcome::Sent` (measured SetTx -> TX_DONE); default `airtime`.
+        pub measured_airtime: Option<u32>,
+        pub receiving_queries: u32,
+        pub attempts: u32,
+        pub finished: u32,
+        pub recoveries: u32,
+        pub completion_queries: u32,
+        pub calibrations: u32,
+        pub maint_ticks: u32,
+        pub airtime: u32,
+        pub score: f32,
+        pub maintenance: Option<u32>,
+        pub incoming: VecDeque<(Vec<u8>, i8)>,
+        pub sent: Vec<Vec<u8>>,
+        pending: Option<TxOutcome>,
+    }
+
+    impl Default for FakeRadio {
+        fn default() -> Self {
+            Self {
+                receiving: false,
+                ready: true,
+                recv_mode: true,
+                active: false,
+                accept: true,
+                completion: false,
+                block_final_gate: false,
+                start_err: None,
+                fail_next: false,
+                sticky_active: false,
+                measured_airtime: None,
+                receiving_queries: 0,
+                attempts: 0,
+                finished: 0,
+                recoveries: 0,
+                completion_queries: 0,
+                calibrations: 0,
+                maint_ticks: 0,
+                airtime: 100,
+                score: 0.5,
+                maintenance: None,
+                incoming: VecDeque::new(),
+                sent: Vec::new(),
+                pending: None,
+            }
+        }
+    }
+
+    impl FakeRadio {
+        /// Queues a frame with SNR -2.25 dB, as the ZephCore fixture.
+        pub fn push(&mut self, raw: &[u8]) {
+            self.incoming.push_back((raw.to_vec(), -9));
+        }
+    }
+
+    impl Radio for FakeRadio {
+        fn recv_raw(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+            let (raw, snr_q4) = self.incoming.pop_front()?;
+            let n = raw.len().min(MAX_TRANS_UNIT);
+            buf[..n].copy_from_slice(&raw[..n]);
+            Some(RxMeta {
+                len: n as u8,
+                snr_q4,
+                rssi_dbm: -90,
+            })
+        }
+        fn est_airtime_ms(&self, _len: usize) -> u32 {
+            self.airtime
+        }
+        fn packet_score(&self, _snr: f32, _len: usize) -> f32 {
+            self.score
+        }
+        fn start_send_raw(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+            self.attempts += 1;
+            if let Some(e) = self.start_err {
+                return Err(e);
+            }
+            if self.active {
+                return Err(TxStartError::Busy); // RadioPort's CAS on tx_active
+            }
+            if !self.accept {
+                self.pending = Some(TxOutcome::LbtRefused);
+                return Ok(());
+            }
+            if self.fail_next {
+                self.fail_next = false;
+                self.pending = Some(TxOutcome::Failed);
+                return Ok(());
+            }
+            self.sent.push(frame.to_vec());
+            self.active = true;
+            self.recv_mode = false;
+            Ok(())
+        }
+        fn take_send_outcome(&mut self) -> Option<TxOutcome> {
+            self.completion_queries += 1;
+            if let Some(o) = self.pending.take() {
+                self.active = self.sticky_active && self.active;
+                return Some(o);
+            }
+            if !self.completion {
+                return None;
+            }
+            self.completion = false;
+            self.active = self.sticky_active;
+            Some(TxOutcome::Sent {
+                airtime_ms: self.measured_airtime.unwrap_or(self.airtime),
+            })
+        }
+        fn is_tx_active(&self) -> bool {
+            self.active
+        }
+        fn on_send_finished(&mut self) {
+            self.finished += 1;
+            self.active = self.sticky_active && self.active;
+            self.recv_mode = true;
+        }
+        fn is_in_recv_mode(&self) -> bool {
+            self.recv_mode
+        }
+        fn is_receiving(&mut self) -> bool {
+            self.receiving_queries += 1;
+            self.receiving || (self.block_final_gate && self.receiving_queries == 2)
+        }
+        fn is_radio_ready(&self) -> bool {
+            self.ready
+        }
+        fn recover_rx_state(&mut self) {
+            self.recoveries += 1;
+            self.receiving = false;
+            self.ready = true;
+            self.recv_mode = true;
+        }
+        fn trigger_noise_floor_calibrate(&mut self, _threshold: i16) {
+            self.calibrations += 1;
+        }
+        fn last_snr(&self) -> f32 {
+            -2.25
+        }
+        fn last_rssi(&self) -> f32 {
+            -90.0
+        }
+        fn ms_until_maintenance(&self, _now: u32) -> Option<u32> {
+            self.maintenance
+        }
+        fn maintenance(&mut self, _now: u32) {
+            self.maint_ticks += 1;
+        }
+    }
+
+    /// Settable millisecond clock.
+    pub struct TestClock(pub Cell<u32>);
+
+    impl TestClock {
+        pub fn new(now: u32) -> Self {
+            Self(Cell::new(now))
+        }
+        pub fn set(&self, now: u32) {
+            self.0.set(now);
+        }
+        pub fn get(&self) -> u32 {
+            self.0.get()
+        }
+    }
+
+    impl MillisClock for TestClock {
+        fn millis(&self) -> u32 {
+            self.0.get()
+        }
+    }
+
+    /// Fixed wall clock.
+    pub struct TestRtc(pub u32);
+
+    impl RtcClock for TestRtc {
+        fn now(&self) -> u32 {
+            self.0
+        }
+        fn set(&mut self, t: u32, _src: TimeSource) -> Result<(), ClockError> {
+            self.0 = t;
+            Ok(())
+        }
+    }
+
+    /// Byte source cycling through a script; all zeros by default, so `next_int` returns `min`.
+    #[derive(Default)]
+    pub struct ScriptRng {
+        pub bytes: Vec<u8>,
+        pub pos: usize,
+    }
+
+    impl Rng for ScriptRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            for b in dest {
+                *b = if self.bytes.is_empty() {
+                    0
+                } else {
+                    let v = self.bytes[self.pos % self.bytes.len()];
+                    self.pos += 1;
+                    v
+                };
+            }
+        }
+    }
+
+    /// Specified LCG from ZephCore `tests/unit/test.h` (`nextRandom`).
+    pub fn next_random(state: &mut u32) -> u32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::consts::*;
+    use std::vec;
+    use std::vec::Vec as StdVec;
+
+    /// ZephCore fixture `Dispatcher`: ZephCore policies throughout.
+    struct ZcHandler {
+        duty: u8,
+        window: u32,
+        action: RecvAction,
+        received: StdVec<Packet>,
+        successes: u32,
+        failures: u32,
+        relaxations: u32,
+    }
+
+    impl Default for ZcHandler {
+        fn default() -> Self {
+            Self {
+                duty: 0,
+                window: 1000,
+                action: RecvAction::Release,
+                received: StdVec::new(),
+                successes: 0,
+                failures: 0,
+                relaxations: 0,
+            }
+        }
+    }
+
+    impl DispatchHandler for ZcHandler {
+        fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {
+            0
+        }
+        fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng) -> u32 {
+            100
+        }
+        fn duty_cycle(&self) -> DutyCycle {
+            DutyCycle::Percent {
+                pct: self.duty,
+                admin_exempt: true,
+            }
+        }
+        fn duty_cycle_window_ms(&self) -> u32 {
+            self.window
+        }
+        fn lbt_refusal(&self) -> LbtRefusal {
+            LbtRefusal::Requeue
+        }
+        fn tx_starvation_ms(&self) -> Option<u32> {
+            Some(60_000)
+        }
+        fn on_tx_starvation(&mut self, _streak_ms: u32) {
+            self.relaxations += 1;
+        }
+        fn airtime_accounting(&self) -> AirtimeAccounting {
+            AirtimeAccounting::Reported
+        }
+        fn deadline_maintenance(&self) -> bool {
+            true
+        }
+        fn on_recv(&mut self, _io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
+            self.received.push(pkt.clone());
+            self.action
+        }
+        fn log_tx(&mut self, _p: &Packet, _len: usize) {
+            self.successes += 1;
+        }
+        fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {
+            self.failures += 1;
+        }
+    }
+
+    /// Upstream defaults except the receive callback.
+    #[derive(Default)]
+    struct UpHandler {
+        factor: Option<f32>,
+        window: Option<u32>,
+        received: StdVec<(u32, Packet)>,
+        failures: u32,
+        now: u32,
+    }
+
+    impl DispatchHandler for UpHandler {
+        fn duty_cycle(&self) -> DutyCycle {
+            DutyCycle::AirtimeBudgetFactor(self.factor.unwrap_or(1.0))
+        }
+        fn duty_cycle_window_ms(&self) -> u32 {
+            self.window.unwrap_or(3_600_000)
+        }
+        fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
+            self.now = io.millis();
+            self.received.push((self.now, pkt.clone()));
+            RecvAction::Release
+        }
+        fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {
+            self.failures += 1;
+        }
+    }
+
+    struct Fx<H> {
+        clock: TestClock,
+        rtc: TestRtc,
+        rng: ScriptRng,
+        d: Dispatcher<FakeRadio, 32>,
+        h: H,
+        last_wake: Wake,
+    }
+
+    impl<H: DispatchHandler> Fx<H> {
+        fn new(h: H) -> Self {
+            Self::at(100, h)
+        }
+        fn at(now: u32, h: H) -> Self {
+            Self {
+                clock: TestClock::new(now),
+                rtc: TestRtc(1_700_000_000),
+                rng: ScriptRng::default(),
+                d: Dispatcher::new(FakeRadio::default(), now),
+                h,
+                last_wake: Wake::Idle,
+            }
+        }
+        fn set(&mut self, now: u32) {
+            self.clock.set(now);
+        }
+        fn now(&self) -> u32 {
+            self.clock.get()
+        }
+        fn poll(&mut self) -> Wake {
+            let mut env = Env {
+                ms: &self.clock,
+                rtc: &mut self.rtc,
+                rng: &mut self.rng,
+            };
+            self.last_wake = self.d.poll(&mut self.h, &mut env);
+            self.last_wake
+        }
+        fn maintenance(&mut self) {
+            let mut env = Env {
+                ms: &self.clock,
+                rtc: &mut self.rtc,
+                rng: &mut self.rng,
+            };
+            self.d.maintenance(&mut self.h, &mut env);
+        }
+        fn radio(&mut self) -> &mut FakeRadio {
+            self.d.radio_mut()
+        }
+        /// `Fixture::packet`.
+        fn packet_of(&mut self, ty: u8, route: u8) -> PacketHandle {
+            let h = self.d.obtain_new_packet().expect("pool has room");
+            let p = self.d.packet_mut(&h);
+            p.header = (ty << PH_TYPE_SHIFT) | route;
+            p.transport_codes = [0; 2];
+            p.payload_len = 1;
+            p.payload[0] = 0xAA;
+            h
+        }
+        fn packet(&mut self) -> PacketHandle {
+            self.packet_of(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_FLOOD)
+        }
+        fn send(&mut self, h: PacketHandle, pri: u8, delay: u32) {
+            let now = self.now();
+            self.d.send_packet(h, pri, delay, now);
+        }
+        /// `Fixture::complete`.
+        fn complete(&mut self) {
+            self.radio().completion = true;
+            self.poll();
+        }
+        fn free(&self) -> usize {
+            self.d.pool().free_count()
+        }
+    }
+
+    fn zc(duty: u8) -> Fx<ZcHandler> {
+        Fx::new(ZcHandler {
+            duty,
+            ..ZcHandler::default()
+        })
+    }
+
+    #[test]
+    fn unit_dispatch_001_immediate_wake_delayed_dispatch_exactly_once_completion() {
+        let mut f = zc(0);
+        let p = f.packet();
+        f.send(p, 2, 20);
+        f.set(119);
+        assert_eq!(f.poll(), Wake::At(120));
+        assert_eq!(f.radio().attempts, 0);
+        f.set(120);
+        f.poll();
+        assert_eq!(f.radio().sent, vec![vec![9u8, 0, 0xAA]]);
+        assert_eq!(f.free(), 31);
+        assert_eq!(f.d.stats().sent_flood, 0);
+        f.complete();
+        assert_eq!(f.radio().finished, 1);
+        assert_eq!(f.free(), 32);
+        assert_eq!(f.d.stats().sent_flood, 1);
+        assert_eq!(f.d.stats().total_air_ms, 100);
+        let p = f.packet();
+        f.send(p, 2, 0);
+        assert_eq!(f.d.pool().outbound_count(f.now()), 1);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_002_tx_timeout_releases_ownership_and_next_send_recovers() {
+        let mut f = zc(0);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.set(400);
+        f.poll();
+        assert_eq!(f.free(), 31);
+        f.set(401);
+        f.poll(); // expired, but the radio has not concluded: hold
+        assert_eq!(f.h.failures, 0);
+        assert_eq!(f.radio().finished, 0);
+        assert_eq!(f.free(), 31);
+        assert_eq!(f.last_wake, Wake::Idle);
+        f.radio().active = false;
+        f.poll(); // the radio's own TX watchdog gave up
+        assert_eq!(f.h.failures, 1);
+        assert_eq!(f.radio().finished, 1);
+        assert_eq!(f.free(), 32);
+        assert_eq!(f.d.stats().sent_flood, 0);
+        assert_eq!(f.d.stats().total_air_ms, 0);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.complete();
+        assert_eq!(f.d.stats().sent_flood, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    /// Refusal arrives as `TxOutcome::LbtRefused` (DESIGN §3.4) and is collected in the same
+    /// poll, so the timeline matches ZephCore's synchronous refusal.
+    #[test]
+    fn unit_dispatch_003_driver_refusal_preserves_priority_schedule_and_accounting() {
+        let mut f = zc(0);
+        f.radio().accept = false;
+        let p = f.packet();
+        f.d.packet_mut(&p).payload[0] = 0x5A;
+        f.send(p, 3, 0);
+        f.poll();
+        assert_eq!(
+            f.d.pool().outbound_packet(0).map(|p| p.payload[0]),
+            Some(0x5A)
+        );
+        assert_eq!(f.d.pool().outbound_schedule(0), Some(200));
+        assert_eq!(f.d.pool().peek_next_outbound_priority(200), 3);
+        assert_eq!(f.d.stats().total_air_ms, 0);
+        assert_eq!(f.d.stats().sent_flood, 0);
+        assert_eq!(f.free(), 31);
+        assert_eq!(f.last_wake, Wake::At(200));
+        f.set(199);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.radio().accept = true;
+        f.set(200);
+        f.poll();
+        f.complete();
+        assert_eq!(f.radio().attempts, 2);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_004_lbt_starvation_survives_interleaved_retry_gap_wakes() {
+        let mut f = zc(0);
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        let mut now = 100;
+        while now <= 60_200 {
+            f.set(now);
+            f.poll();
+            f.set(now + 50);
+            f.poll(); // RX wake while nothing is due
+            now += 100;
+        }
+        assert_ne!(f.d.err_flags() & ERR_EVENT_CAD_TIMEOUT, 0);
+        assert_eq!(f.h.relaxations, 1);
+        assert_eq!(f.radio().recoveries, 0);
+        assert_eq!(f.d.stats().sent_flood, 0);
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        f.radio().accept = true;
+        f.set(60_300);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.poll();
+        assert_eq!(f.h.relaxations, 1); // successful send ended the old streak
+        f.radio().accept = true;
+        let t = f.now() + 100;
+        f.set(t);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_005_final_rx_gate_requeues_without_driver_call_or_lost_priority() {
+        let mut f = zc(0);
+        f.radio().block_final_gate = true;
+        let p = f.packet();
+        f.send(p, 3, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        assert_eq!(f.d.pool().peek_next_outbound_priority(200), 3);
+        assert_eq!(f.last_wake, Wake::At(100 + 100)); // wake in 100 ms
+        f.radio().block_final_gate = false;
+        f.set(200);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_006_persistent_rx_busy_recovers_and_resumes_sending() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.set(101);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        f.set(4102);
+        f.poll();
+        assert_eq!(f.radio().recoveries, 1);
+        assert_eq!(f.radio().attempts, 1);
+        assert_ne!(f.d.err_flags() & ERR_EVENT_CAD_TIMEOUT, 0);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_007_airtime_budget_gates_and_refills_at_the_exact_threshold() {
+        let mut f = zc(10); // 100ms initial budget, 50ms admission threshold
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.complete();
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        assert_eq!(f.last_wake, Wake::At(100 + 501));
+        f.set(599);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.set(609);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_008_due_admin_packet_can_transmit_after_budget_depletion() {
+        let mut f = zc(10);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.complete();
+        let p = f.packet_of(PAYLOAD_TYPE_REQ, ROUTE_TYPE_FLOOD);
+        f.send(p, 0, 10);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        let t = f.now() + 10;
+        f.set(t);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_009_one_wake_drains_rx_ring_rejects_invalid_packets_and_returns_slots() {
+        let mut f = zc(0);
+        for raw in [
+            &[8u8][..],
+            &[9, 0, 0xAA],
+            &[0x49, 0, 0xAA],
+            &[9, 0xC0, 0xAA],
+            &[10, 0, 0xBB],
+        ] {
+            f.radio().push(raw);
+        }
+        f.poll();
+        assert!(f.radio().incoming.is_empty());
+        assert_eq!(f.h.received.len(), 2);
+        assert_eq!(f.h.received[0].snr_q4, -9);
+        assert_eq!(f.d.stats().recv_flood, 1);
+        assert_eq!(f.d.stats().recv_direct, 1);
+        assert_eq!(f.d.stats().rx_air_ms, 200);
+        assert_eq!(f.free(), 32);
+    }
+
+    /// The `ACTION_MANUAL_HOLD` half is not ported (DESIGN §8 cuts it).
+    #[test]
+    fn unit_dispatch_010_delayed_retransmit_retains_correct_ownership() {
+        let mut f = zc(0);
+        f.h.action = RecvAction::Retransmit {
+            priority: 3,
+            delay_ms: 200,
+        };
+        f.radio().push(&[9, 0, 0xBB]);
+        f.poll();
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(100 + 200));
+        assert_eq!(f.d.pool().peek_next_outbound_priority(300), 3);
+        f.set(300);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// CAD-offset reporting is radio control outside the frozen `Radio` trait; not ported.
+    #[test]
+    fn unit_dispatch_011_maintenance_never_consumes_tx_completion() {
+        let mut f = zc(0);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.radio().completion = true;
+        let queries = f.radio().completion_queries;
+        f.maintenance();
+        assert_eq!(f.radio().completion_queries, queries);
+        assert!(f.radio().completion);
+        f.maintenance();
+        f.maintenance();
+        assert_eq!(f.radio().maint_ticks, 3);
+        assert_eq!(f.radio().calibrations, 3);
+        f.poll();
+        assert_eq!(f.d.stats().sent_flood, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_012_stall_watchdog_latches_without_perpetual_immediate_deadline() {
+        let mut f = zc(0);
+        f.radio().recv_mode = false;
+        f.maintenance();
+        assert_eq!(f.d.ms_until_maintenance(true, f.now()), Some(8000));
+        let t = f.now() + 8001;
+        f.set(t);
+        f.maintenance();
+        assert_ne!(f.d.err_flags() & ERR_EVENT_STARTRX_TIMEOUT, 0);
+        assert_eq!(f.d.ms_until_maintenance(true, f.now()), None);
+        f.radio().maintenance = Some(75);
+        assert_eq!(f.d.ms_until_maintenance(true, f.now()), Some(75));
+    }
+
+    #[test]
+    fn unit_dispatch_013_invalid_outbound_packet_releases_slot_without_queue_wake() {
+        let mut f = zc(0);
+        let p = f.packet();
+        f.d.packet_mut(&p).path_len = 0xC0;
+        f.send(p, 0, 0);
+        let p = f.packet();
+        f.d.packet_mut(&p).payload_len = 185;
+        f.send(p, 0, 0);
+        assert_eq!(f.free(), 32);
+        assert_eq!(f.d.pool().outbound_total(), 0);
+        assert_eq!(f.poll(), Wake::Idle);
+        let held: StdVec<_> = (0..32).map(|_| f.packet()).collect();
+        assert!(f.d.obtain_new_packet().is_none());
+        assert_ne!(f.d.err_flags() & ERR_EVENT_FULL, 0);
+        for h in held {
+            f.d.release_packet(h);
+        }
+        f.d.reset_stats();
+        assert_eq!(f.d.err_flags(), 0);
+    }
+
+    #[test]
+    fn unit_dispatch_014_parser_rejects_incomplete_route_headers_before_reading() {
+        for header in [0x08u8, 0x09, 0x0A, 0x0B] {
+            let required = if header == 0x08 || header == 0x0B {
+                6
+            } else {
+                2
+            };
+            for len in 1..required {
+                let mut input = vec![0u8; len];
+                input[0] = header;
+                let mut p = Packet::new();
+                assert!(!try_parse_packet(&mut p, &input), "{header:#x} len {len}");
+            }
+        }
+        let mut p = Packet::new();
+        assert!(!try_parse_packet(&mut p, &[]));
+        assert!(!try_parse_packet(&mut p, &[0u8; 256]));
+    }
+
+    #[test]
+    fn unit_dispatch_015_tx_accounting_uses_modem_airtime_across_stats_reset_while_active() {
+        let mut f = zc(0);
+        let p = f.packet_of(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_DIRECT);
+        f.send(p, 0, 0);
+        f.poll();
+        f.set(350);
+        f.d.reset_stats();
+        f.complete();
+        assert_eq!(f.d.stats().sent_direct, 1);
+        assert_eq!(f.d.stats().sent_flood, 0);
+        assert_eq!(f.d.stats().total_air_ms, 100); // wall time was 250ms
+        assert_eq!(f.radio().finished, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_016_delayed_send_and_tx_expiry_operate_across_clock_wrap() {
+        let mut f = Fx::at(0xFFFF_FFF0, ZcHandler::default());
+        let p = f.packet();
+        f.send(p, 1, 32);
+        f.set(0x0F);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        f.set(0x10);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.set(0x10 + 301);
+        f.poll();
+        assert_eq!(f.h.failures, 0);
+        f.radio().active = false;
+        f.poll();
+        assert_eq!(f.h.failures, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn unit_dispatch_017_generated_inputs_obey_version_header_and_path_bounds() {
+        let mut seed = 0xD15C_A7C4u32;
+        for len in 0..=255usize {
+            for _ in 0..16 {
+                let input: StdVec<u8> = (0..len)
+                    .map(|_| (next_random(&mut seed) >> 24) as u8)
+                    .collect();
+                let mut p = Packet::new();
+                if try_parse_packet(&mut p, &input) {
+                    assert_eq!(p.payload_ver(), 0);
+                    assert!(p.path_hash_size() <= 3);
+                    assert!(p.path_byte_len() <= 64);
+                    assert!(usize::from(p.payload_len) <= 184);
+                    assert_eq!(p.raw_len(), len);
+                }
+            }
+        }
+        // A complete, empty-payload frame parses (stricter `Packet::read_from` does not).
+        let mut p = Packet::new();
+        assert!(try_parse_packet(&mut p, &[9, 0]));
+        assert_eq!(p.payload_len, 0);
+    }
+
+    // ---- upstream policy ------------------------------------------------------------------
+
+    #[test]
+    fn upstream_rx_delay_matches_pow() {
+        for s in -40..=60 {
+            let score = s as f32 / 40.0;
+            for air in [0u32, 1, 37, 100, 500, 1234, 5000] {
+                let x = f64::from(0.85f32 - score);
+                let want = ((10f64.powf(x) - 1.0) * f64::from(air)) as i32;
+                assert_eq!(
+                    upstream_rx_delay_ms(score, air),
+                    want.max(0) as u32,
+                    "score {score} air {air}"
+                );
+            }
+        }
+        assert_eq!(upstream_rx_delay_ms(0.5, 100), 123);
+        assert_eq!(upstream_rx_delay_ms(f32::NAN, 100), 0);
+        assert_eq!(upstream_rx_delay_ms(-1000.0, 100), i32::MAX as u32);
+        assert!(exp(-800.0) == 0.0 && exp(800.0).is_infinite());
+        assert!((exp(-740.0) / 4.2e-322 - 1.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn upstream_flood_rx_is_delayed_by_score_and_direct_is_not() {
+        let mut f = Fx::new(UpHandler::default());
+        f.radio().push(&[9, 0, 0xAA]); // flood, score 0.5, airtime 100 -> 123 ms
+        f.radio().push(&[10, 0, 0xBB]); // direct
+        f.poll();
+        assert_eq!(f.h.received.len(), 1);
+        assert_eq!(f.h.received[0].1.payload[0], 0xBB);
+        assert_eq!(f.d.inbound_len(), 1);
+        assert_eq!(f.free(), 31);
+        assert_eq!(f.last_wake, Wake::At(223));
+        f.set(222);
+        f.poll();
+        assert_eq!(f.h.received.len(), 1);
+        f.set(223);
+        f.poll();
+        assert_eq!(f.h.received.len(), 2);
+        assert_eq!(f.h.received[1].1.payload[0], 0xAA);
+        assert_eq!(f.h.received[1].1.snr_q4, -9);
+        assert_eq!(f.free(), 32);
+        // a large delay is capped
+        f.radio().score = -10.0;
+        f.radio().push(&[9, 0, 0xCC]);
+        f.poll();
+        assert_eq!(f.d.inbound[0].at, 223 + MAX_RX_DELAY_MS);
+        assert_eq!(f.last_wake, Wake::At(2101)); // the calibration deadline is sooner
+        f.set(223 + MAX_RX_DELAY_MS);
+        f.poll();
+        assert_eq!(f.h.received.last().unwrap().1.payload[0], 0xCC);
+        // a good score (negative delay) is immediate
+        f.radio().score = 1.0;
+        f.radio().push(&[9, 0, 0xDD]);
+        f.poll();
+        assert_eq!(f.h.received.last().unwrap().1.payload[0], 0xDD);
+    }
+
+    #[test]
+    fn upstream_lbt_refusal_drops_and_start_error_drops() {
+        let mut f = Fx::new(UpHandler::default());
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.poll();
+        // upstream: next_tx_time (= start time) must be strictly passed
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(101));
+        f.set(101);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        assert_eq!(f.h.failures, 1);
+        assert_eq!(f.free(), 32);
+        assert_eq!(f.d.pool().outbound_total(), 0);
+        f.radio().accept = true;
+        // A1: Busy/NotReady are transient; requeued at the same priority, not dropped
+        for e in [TxStartError::Busy, TxStartError::NotReady] {
+            f.radio().start_err = Some(e);
+            let p = f.packet();
+            f.send(p, 1, 0);
+            let t = f.now() + 1; // upstream: strictly after next_tx_time
+            f.set(t);
+            f.poll();
+            assert_eq!(
+                f.radio().attempts,
+                1 + 1 + u32::from(e == TxStartError::NotReady) * 2
+            );
+            assert_eq!(f.h.failures, 1);
+            assert_eq!(f.d.pool().outbound_priority(0), Some(1));
+            assert_eq!(f.d.pool().outbound_schedule(0), Some(f.now() + 200));
+            f.radio().start_err = None;
+            let t = f.now() + 201;
+            f.set(t);
+            f.poll();
+            f.complete();
+            assert_eq!(f.free(), 32);
+        }
+        // TooLong still drops
+        f.radio().start_err = Some(TxStartError::TooLong);
+        let p = f.packet();
+        f.send(p, 1, 0);
+        let t = f.now() + 1000;
+        f.set(t);
+        f.poll();
+        assert_eq!(f.h.failures, 2);
+        assert_eq!(f.free(), 32);
+        assert_eq!(f.d.pool().outbound_total(), 0);
+    }
+
+    /// A1: RadioPort publishes the outcome before clearing `tx_active`. A back-to-back TX
+    /// polled in that window must be requeued, under either policy, with no driver call.
+    #[test]
+    fn back_to_back_tx_survives_tx_active_after_outcome() {
+        fn run<H: DispatchHandler>(mut f: Fx<H>, failures: impl Fn(&H) -> u32) {
+            f.radio().sticky_active = true;
+            let a = f.packet();
+            f.send(a, 0, 0);
+            let b = f.packet();
+            f.send(b, 0, 0);
+            f.set(101);
+            f.poll();
+            assert_eq!(f.radio().attempts, 1);
+            f.complete(); // outcome taken, tx_active still set
+            assert_eq!(f.d.stats().sent_flood, 1);
+            assert_eq!(f.radio().attempts, 1, "no driver call while tx_active");
+            assert_eq!(f.d.pool().outbound_total(), 1, "second packet kept");
+            assert_eq!(failures(&f.h), 0);
+            let t = f.now() + 1;
+            f.set(t);
+            f.poll(); // still re-arming: the is_tx_active gate holds it again
+            assert_eq!(f.radio().attempts, 1);
+            assert_eq!(f.d.pool().outbound_total(), 1);
+            assert_eq!(failures(&f.h), 0);
+            f.radio().active = false; // RX re-armed
+            let t = f.now() + 1000;
+            f.set(t);
+            f.poll();
+            assert_eq!(f.radio().attempts, 2);
+            f.radio().sticky_active = false;
+            f.complete();
+            assert_eq!(f.d.stats().sent_flood, 2);
+            assert_eq!(f.free(), 32);
+        }
+        run(Fx::new(UpHandler::default()), |h| h.failures);
+        run(zc(0), |h| h.failures);
+    }
+
+    /// Upstream has no TX-timeout floor: expiry is `start + est_airtime * 3 / 2` (here 150 ms).
+    #[test]
+    fn upstream_tx_timeout_has_no_floor() {
+        let mut f = Fx::new(UpHandler::default());
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.set(101);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.radio().active = false; // radio concluded without an outcome
+        f.set(251);
+        f.poll();
+        assert_eq!(f.h.failures, 0, "expiry not yet strictly passed");
+        f.set(252);
+        f.poll();
+        assert_eq!(f.h.failures, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A3: a Failed outcome proves the channel let us transmit; the LBT streak ends.
+    #[test]
+    fn failed_outcome_ends_lbt_streak() {
+        let mut f = zc(0);
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.d.lbt_busy_start, Some(100));
+        f.radio().accept = true;
+        f.radio().fail_next = true;
+        f.set(200);
+        f.poll();
+        assert_eq!(f.h.failures, 2);
+        assert_eq!(f.d.lbt_busy_start, None);
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A4: `Reported` charges `est_airtime_ms(raw_len)`, not the radio's measured time.
+    #[test]
+    fn reported_accounting_charges_modem_estimate_not_measured_time() {
+        let mut f = zc(0);
+        f.radio().measured_airtime = Some(137);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.complete();
+        assert_eq!(f.d.stats().total_air_ms, 100);
+    }
+
+    #[test]
+    fn requeue_policy_requeues_start_busy_but_drops_too_long() {
+        let mut f = zc(0);
+        f.radio().start_err = Some(TxStartError::NotReady);
+        let p = f.packet();
+        f.send(p, 4, 0);
+        f.poll();
+        assert_eq!(f.d.pool().outbound_schedule(0), Some(200));
+        assert_eq!(f.d.pool().outbound_priority(0), Some(4));
+        // A2: routed through onLbtRefused: logged, and the streak is counted
+        assert_eq!(f.h.failures, 1);
+        assert_eq!(f.d.lbt_busy_start, Some(100));
+        f.radio().start_err = Some(TxStartError::TooLong);
+        f.set(200);
+        f.poll();
+        assert_eq!(f.h.failures, 2);
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A radio whose transmit guard is closed answers `Blocked`: the frame is dropped (logged as a
+    /// failed TX) under both policies, never requeued for later.
+    #[test]
+    fn blocked_start_drops_the_frame_under_both_policies() {
+        fn check<H: DispatchHandler>(name: &str, mut f: Fx<H>, failures: impl Fn(&H) -> u32) {
+            f.radio().start_err = Some(TxStartError::Blocked);
+            let p = f.packet();
+            f.send(p, 4, 0);
+            // The upstream policy waits out its receive delay first.
+            for t in (0..10_000).step_by(100) {
+                f.set(t);
+                f.poll();
+                if f.radio().attempts > 0 {
+                    break;
+                }
+            }
+            assert_eq!(f.radio().attempts, 1, "{name}: one attempt");
+            assert_eq!(failures(&f.h), 1, "{name}");
+            assert_eq!(f.free(), 32, "{name}: freed, not requeued");
+            assert_eq!(f.d.pool().outbound_total(), 0, "{name}");
+            // Opening the guard later does not resurrect it.
+            f.radio().start_err = None;
+            f.set(60_000);
+            f.poll();
+            assert_eq!(f.radio().attempts, 1, "{name}: not retried");
+            assert_eq!(f.free(), 32);
+            assert_eq!(f.d.pool().outbound_total(), 0);
+        }
+        check("zephcore", zc(0), |h| h.failures);
+        check("upstream", Fx::new(UpHandler::default()), |h| h.failures);
+    }
+
+    /// A2: start errors feed the starvation escalation like LBT-refused outcomes.
+    #[test]
+    fn requeue_policy_start_busy_counts_toward_starvation() {
+        let mut f = zc(0);
+        f.radio().start_err = Some(TxStartError::Busy);
+        let p = f.packet();
+        f.send(p, 1, 0);
+        let mut now = 100;
+        while now <= 60_200 {
+            f.set(now);
+            f.poll();
+            now += 100;
+        }
+        assert_eq!(f.h.relaxations, 1);
+        assert_ne!(f.d.err_flags() & ERR_EVENT_CAD_TIMEOUT, 0);
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        f.radio().start_err = None;
+        f.set(60_300);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn failed_outcome_releases() {
+        let mut f = zc(0);
+        f.radio().fail_next = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.h.failures, 1);
+        assert_eq!(f.radio().finished, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn upstream_cad_busy_retries_then_forces_after_max_duration() {
+        let mut f = Fx::new(UpHandler::default());
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.set(101);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(101 + 200 + 1));
+        // next_tx_time gate is checked before the busy check under upstream policy
+        f.radio().receiving = false;
+        f.set(300);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        f.set(302);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+        // persistent busy: forced after 4000 ms, no recovery call
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        let mut t = f.now();
+        while f.radio().attempts == 1 {
+            t += 201;
+            f.set(t);
+            f.poll();
+            assert!(t < 10_000);
+        }
+        assert_ne!(f.d.err_flags() & ERR_EVENT_CAD_TIMEOUT, 0);
+        assert_eq!(f.radio().recoveries, 0);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn upstream_budget_factor_gates_and_reserves() {
+        let mut f = Fx::new(UpHandler {
+            factor: Some(1.0),
+            window: Some(1000),
+            ..UpHandler::default()
+        });
+        // budget 500, threshold 50
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.set(101);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.set(581); // wall-clock charge 480; refill (481 * 0.5 = 240) is capped at 500
+        f.complete();
+        // 500 - 480 = 20 < 100 reserve: next_tx_time = 581 + 80 / 0.5 = 741
+        assert_eq!(f.d.stats().tx_budget_ms, 20);
+        assert_eq!(f.d.stats().total_air_ms, 480);
+        assert_eq!(f.d.next_tx_time, 741);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        // budget gate (no refill at the same ms): 20 < 50 -> next_tx_time = 581 + 30 / 0.5
+        assert_eq!(f.radio().attempts, 1);
+        assert_eq!(f.last_wake, Wake::At(642));
+        f.set(641);
+        f.poll(); // refill 30 -> 50 >= 50, but next_tx_time 641 not yet passed
+        assert_eq!(f.radio().attempts, 1);
+        f.set(642);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn upstream_stall_watchdog_and_calibration_run_per_poll() {
+        let mut f = Fx::new(UpHandler::default());
+        f.poll();
+        assert_eq!(f.radio().calibrations, 1);
+        f.set(2100);
+        f.poll();
+        assert_eq!(f.radio().calibrations, 1);
+        f.set(2101);
+        f.poll();
+        assert_eq!(f.radio().calibrations, 2);
+        f.radio().recv_mode = false;
+        f.poll();
+        f.set(2101 + 8000);
+        f.poll();
+        assert_eq!(f.d.err_flags() & ERR_EVENT_STARTRX_TIMEOUT, 0);
+        f.set(2102 + 8000);
+        f.poll();
+        assert_ne!(f.d.err_flags() & ERR_EVENT_STARTRX_TIMEOUT, 0);
+        // maintenance only forwards to the radio in this mode
+        f.maintenance();
+        assert_eq!(f.radio().maint_ticks, 1);
+        assert_eq!(f.d.ms_until_maintenance(false, f.now()), None);
+    }
+
+    #[test]
+    fn too_long_queued_packet_is_freed_without_driver_call() {
+        let mut f = zc(0);
+        let p = f.packet_of(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_TRANSPORT_FLOOD);
+        {
+            let pk = f.d.packet_mut(&p);
+            pk.path_len = 63;
+            pk.payload_len = 184;
+        }
+        f.send(p, 0, 0);
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1); // 1 + 4 + 1 + 63 + 184 = 253 fits
+        f.complete();
+        // Corrupted after queueing (bypassing send_packet's check): the send path frees it.
+        let p = f.packet();
+        f.d.packet_mut(&p).payload_len = 200;
+        f.d.pool.queue_outbound(p, 0, f.now());
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn pool_exhaustion_drops_frame_and_leaves_rest_in_ring() {
+        let mut f = zc(0);
+        let held: StdVec<_> = (0..32).map(|_| f.packet()).collect();
+        f.radio().push(&[9, 0, 0xAA]);
+        f.radio().push(&[9, 0, 0xBB]);
+        f.poll();
+        assert!(f.h.received.is_empty());
+        assert_eq!(f.radio().incoming.len(), 1);
+        for h in held {
+            f.d.release_packet(h);
+        }
+        f.poll();
+        assert_eq!(f.h.received.len(), 1);
+        assert_eq!(f.h.received[0].payload[0], 0xBB);
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn wake_reports_earliest_queued_packet_and_now_when_due() {
+        let mut f = zc(0);
+        assert_eq!(f.poll(), Wake::Idle);
+        let a = f.packet();
+        f.send(a, 0, 500);
+        let b = f.packet();
+        f.send(b, 0, 50);
+        assert_eq!(f.poll(), Wake::At(150));
+        f.set(150);
+        f.poll();
+        assert_eq!(f.last_wake, Wake::At(150 + 300 + 1)); // TX timeout backstop
+        f.radio().completion = true;
+        f.set(160);
+        assert_eq!(f.poll(), Wake::At(600));
+        // a due packet that nothing gates -> Now
+        let c = f.packet();
+        f.send(c, 0, 0);
+        assert_eq!(f.d.wake(&f.h, 160), Wake::Now);
+        while let Some((h, _)) = f.d.pool.next_outbound(1000) {
+            f.d.release_packet(h);
+        }
+    }
+}
