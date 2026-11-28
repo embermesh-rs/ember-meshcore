@@ -1,5 +1,7 @@
 //! Downgrade guard: ZephCore's real companion loader must skip EmberMesh's `zc.msg_lt` key
 //! and keep every other setting.
+#![cfg(feature = "oracle")]
+
 use meshcore_conformance::ffi_p3::{PrefsRole, zc_prefs_json};
 
 #[test]
