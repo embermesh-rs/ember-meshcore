@@ -28,4 +28,4 @@ and points through the public API (scalar mul, `from_bytes_mod_order`, `from_byt
 basepoint mul, point mul, Ed25519-style verify equation, X25519 ECDH) give identical bytes, on both
 the 32-bit and the 64-bit backend.
 
-Upstream report: `upstream-reports/07-curve25519-dalek-scalar29-mul-reduce-dedup.md`.
+Reported upstream.
