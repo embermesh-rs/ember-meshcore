@@ -12,7 +12,7 @@ CARGO_TARGET_DIR=target/w2 cargo run -p meshcore-conformance --features oracle -
 
 Check without writing (exit 1 on any difference): append `-- --check`. Output is deterministic (fixed seeds,
 sorted keys, one case per line): regenerating from the same oracle sources gives byte-identical files.
-Needs `g++`/`gcc` and the read-only trees `../meshcore` and `../zephcore` next to this repository
+`sources_sha256` hashes the source files with CRLF folded to LF, so a Windows checkout (`core.autocrlf=true`) and a Linux one give the same files. Needs `g++`/`gcc` and the read-only trees `../meshcore` and `../zephcore` next to this repository
 (override with `MESHCORE_UPSTREAM=` / `ZEPHCORE_UPSTREAM=`). `cargo test --workspace` without
 `--features oracle` needs no C++ toolchain; `meshcore-conformance/tests/vectors.rs` checks the committed files'
 structure.
@@ -26,7 +26,7 @@ Ed25519 keys/signatures (scalars < 2^255), advert messages, packet wire bytes an
 
 | Tag | What | Pinned at |
 |---|---|---|
-| `upstream` | MeshCore `src/Packet.cpp`, `Identity.cpp`, `Utils.cpp`, `lib/ed25519` (orlp: keygen, sign, ECDH), verify = rweather `Ed25519::verify` | git `75b04ef06def54b348400cb1b138afb6749ffd4f` (library.json 1.10.0). The working tree has CRLF line endings; content equals that commit modulo CRs. |
+| `upstream` | MeshCore `src/Packet.cpp`, `Identity.cpp`, `Utils.cpp`, `lib/ed25519` (orlp: keygen, sign, ECDH), verify = rweather `Ed25519::verify` | git `81dbae592ffad40b4212bc0b37e82b38da08f4bc` (tag `companion-v1.18.0`), the commit CI checks out. The oracle files of that commit are byte-for-byte those of the earlier pin `75b04ef0` (the commits between them touch no oracle source), so no case changed when the pin moved. |
 | `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `da3513aa6d088b7b9fbe5e42e35cffdb289d0d50` |
 | (library) | real rweather Crypto 0.4.0 (SHA256, SHA512, AES128, Ed25519) | vendored, commit `61e84b22...`; see `meshcore-conformance/oracle/third_party/README.md` |
 

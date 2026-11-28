@@ -1,5 +1,7 @@
 name: CI
 
+# Format, lint, host tests and the no_std build. The C++ oracle checks are Conformance
+# (conformance.yml); the advisory check is Advisories (advisories.yml).
 on:
   push:
   pull_request:
@@ -16,11 +18,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # C++ oracle inputs (see meshcore-conformance/build.rs and vectors/README.md).
-  UPSTREAM_URL: https://github.com/meshcore-dev/MeshCore
-  UPSTREAM_SHA: 75b04ef06def54b348400cb1b138afb6749ffd4f
-  ZEPHCORE_URL: https://github.com/liquidraver/zephcore
-  ZEPHCORE_SHA: da3513aa6d088b7b9fbe5e42e35cffdb289d0d50
 
 jobs:
   lint:
@@ -45,7 +42,6 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
   test:
     name: Host tests
     needs: lint
@@ -67,7 +63,6 @@ jobs:
         run: rustup toolchain install
       - name: cargo test
         run: cargo test --locked --workspace
-
   thumb:
     name: no_std build (thumbv7em-none-eabihf)
     needs: lint
@@ -85,105 +80,7 @@ jobs:
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
-      - name: Install toolchain (with thumb targets) from rust-toolchain.toml
+      - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: cargo build ember-meshcore for thumb
         run: cargo build --locked -p ember-meshcore --target thumbv7em-none-eabihf
-
-  vectors:
-    name: Golden vectors up to date (C++ oracle)
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      # vectors record sources_sha256 over the upstream files as bytes on disk, and the
-      # pinned MeshCore tree they were generated from has CRLF line endings (a Windows
-      # checkout). Check upstream out with core.autocrlf=true to reproduce those bytes
-      # on Linux. ZephCore's own .gitattributes forces LF, which matches.
-      - name: Fetch pinned C++ sources (upstream with CRLF, ZephCore with LF)
-        run: |
-          set -euo pipefail
-          fetch() { # dir url sha autocrlf
-            git init -q "$1"
-            git -C "$1" remote add origin "$2"
-            git -C "$1" fetch -q --depth 1 origin "$3"
-            git -C "$1" -c core.autocrlf="$4" checkout -q FETCH_HEAD
-            test "$(git -C "$1" rev-parse HEAD)" = "$3"
-          }
-          fetch "$RUNNER_TEMP/meshcore" "$UPSTREAM_URL" "$UPSTREAM_SHA" true
-          fetch "$RUNNER_TEMP/zephcore" "$ZEPHCORE_URL" "$ZEPHCORE_SHA" input
-          echo "MESHCORE_UPSTREAM=$RUNNER_TEMP/meshcore" >> "$GITHUB_ENV"
-          echo "ZEPHCORE_UPSTREAM=$RUNNER_TEMP/zephcore" >> "$GITHUB_ENV"
-      - name: gen-vectors --check
-        run: cargo run --locked -p meshcore-conformance --features oracle --bin gen-vectors -- --check
-
-  oracle-tests:
-    name: Oracle-gated conformance tests (slow)
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Fetch pinned C++ sources (upstream with CRLF, ZephCore with LF)
-        run: |
-          set -euo pipefail
-          fetch() { # dir url sha autocrlf
-            git init -q "$1"
-            git -C "$1" remote add origin "$2"
-            git -C "$1" fetch -q --depth 1 origin "$3"
-            git -C "$1" -c core.autocrlf="$4" checkout -q FETCH_HEAD
-            test "$(git -C "$1" rev-parse HEAD)" = "$3"
-          }
-          fetch "$RUNNER_TEMP/meshcore" "$UPSTREAM_URL" "$UPSTREAM_SHA" true
-          fetch "$RUNNER_TEMP/zephcore" "$ZEPHCORE_URL" "$ZEPHCORE_SHA" input
-          echo "MESHCORE_UPSTREAM=$RUNNER_TEMP/meshcore" >> "$GITHUB_ENV"
-          echo "ZEPHCORE_UPSTREAM=$RUNNER_TEMP/zephcore" >> "$GITHUB_ENV"
-      - name: cargo test with the oracle
-        run: cargo test --locked -p meshcore-conformance --features oracle
-
-  audit:
-    name: cargo audit
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      CARGO_AUDIT_VERSION: "0.23.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Install cargo-audit
-        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
-      # Accepted advisories, if any, belong in .cargo/audit.toml with a reason.
-      - name: Audit Cargo.lock
-        run: cargo audit --file Cargo.lock

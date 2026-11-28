@@ -148,11 +148,26 @@ fn git_head(dir: &Path) -> String {
         )
 }
 
+/// `bytes` with every CRLF replaced by LF (a lone CR is kept).
+fn normalize_eol(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
 fn digest_files(root: &Path, rels: &[&str]) -> String {
     let mut buf = Vec::new();
     for r in rels {
-        let bytes = std::fs::read(root.join(r))
+        let raw = std::fs::read(root.join(r))
             .unwrap_or_else(|e| panic!("{}: {e}", root.join(r).display()));
+        // Line endings must not change the digest: a Windows checkout (core.autocrlf=true) has
+        // CRLF where a Linux one has LF, for the same commit. Fold CRLF to LF before hashing.
+        let bytes = normalize_eol(&raw);
         buf.extend_from_slice(format!("{r}\0{}\0", bytes.len()).as_bytes());
         buf.extend_from_slice(&bytes);
     }
@@ -214,7 +229,7 @@ impl Meta {
                     "version": "0.4.0",
                     "git_commit": "61e84b220fc8dfe83c2e04716d0fa88cfaddadf6",
                     "ed25519_sha256": hex(&crate::ffi::up_sha256(
-                        &std::fs::read(rw.join("Crypto/Ed25519.cpp")).expect("vendored Ed25519.cpp"), 32)),
+                        &normalize_eol(&std::fs::read(rw.join("Crypto/Ed25519.cpp")).expect("vendored Ed25519.cpp")), 32)),
                 },
             }),
         );

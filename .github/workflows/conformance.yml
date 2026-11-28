@@ -1,0 +1,72 @@
+name: Conformance
+
+# The C++ oracle (upstream MeshCore and ZephCore): the committed golden vectors are what it
+# generates, and the Rust code agrees with it. Slow: it compiles the C++ oracle.
+on:
+  push:
+  pull_request:
+
+# Read-only token; nothing here needs more and no secrets are used.
+permissions:
+  contents: read
+
+# Cancel superseded runs of the same ref.
+concurrency:
+  group: conformance-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # C++ oracle inputs (see meshcore-conformance/build.rs and vectors/README.md). Both repositories
+  # are public. MeshCore is pinned to the commit of its tag companion-v1.18.0.
+  UPSTREAM_URL: https://github.com/meshcore-dev/MeshCore
+  UPSTREAM_SHA: 81dbae592ffad40b4212bc0b37e82b38da08f4bc # companion-v1.18.0
+  ZEPHCORE_URL: https://github.com/liquidraver/zephcore
+  ZEPHCORE_SHA: da3513aa6d088b7b9fbe5e42e35cffdb289d0d50
+
+jobs:
+  vectors:
+    name: Golden vectors up to date (C++ oracle)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Fetch the pinned C++ sources
+        run: .github/scripts/fetch-oracle.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: gen-vectors --check
+        run: cargo run --locked -p meshcore-conformance --features oracle --bin gen-vectors -- --check
+  oracle-tests:
+    name: Oracle-gated conformance tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Fetch the pinned C++ sources
+        run: .github/scripts/fetch-oracle.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: cargo test with the oracle
+        run: cargo test --locked -p meshcore-conformance --features oracle
