@@ -15,7 +15,7 @@ sorted keys, one case per line): regenerating from the same oracle sources gives
 `sources_sha256` hashes the source files with CRLF folded to LF, so a Windows checkout (`core.autocrlf=true`) and a Linux one give the same files. Needs `g++`/`gcc` and the read-only trees `../meshcore` and `../zephcore` next to this repository
 (override with `MESHCORE_UPSTREAM=` / `ZEPHCORE_UPSTREAM=`). `cargo test --workspace` without
 `--features oracle` needs no C++ toolchain; `meshcore-conformance/tests/vectors.rs` checks the committed files'
-structure.
+structure. The observer suite lives in `vectors/observer/` (see its section below).
 
 Independent cross-check (Python, hashlib, openssl CLI, RFC 8032 reference arithmetic; no C++/Rust):
 `python3 -I meshcore-conformance/tools/crosscheck.py`. It re-derives sha256, HMAC, AES-128-ECB, encryptThenMAC,
@@ -427,3 +427,154 @@ Cases: R1 login (admin, guest password, wrong, replay, blank, read-only, limiter
 engine (3 timeouts stop the pushes, activity resumes), R3 requests and KEEP_ALIVE, R4 remote CLI, R5 local CLI
 goldens, R6 equal / stale timestamps. The Rust replay feeds the oracle's own RNG bytes, so every random byte (login
 blob, push attempt) is the same on both sides. Replayed by `em-conformance/tests/p5_room.rs` (`embermesh` repository).
+
+
+## Observer suite (`vectors/observer/`, ZephCore only)
+
+Seven files for EmberMesh's Observer role (WiFi + MQTT uplink), generated from ZephCore's real C++ by
+`oracle/src/observer_harness.cpp` (library `mcx_zc_obs`; generator `src/vectorgen/observer.rs`). All are `oracle:
+"zephcore"`; the header's `upstream` block is provenance only. `sources_sha256` covers `helpers/MeshcoreJson.h`,
+`adapters/mqtt/uplink_creds.h`, `app/ObserverMesh.{cpp,h}`, `app/observer_creds.{cpp,h}`, `app/main_observer.cpp`,
+`helpers/MeshTimeSync.{cpp,h}`, `helpers/NodePrefs.h` (plus the common list). Regenerate with the same command as the
+other suites; the files live in a sub-directory, `--check` covers them.
+
+**What is real C++ and what is stubbed.** Compiled unmodified: `MeshcoreJson.h` (both builders), `uplink_creds.h`
+(`struct ObserverCreds`, `observer_creds_init`), `observer_creds.cpp` (load, save) over a model of the five Zephyr fs
+calls it uses (`oracle/oshim/zephyr/fs/fs.h`, in-memory), `ObserverMesh.cpp` (`begin`, `handleCLI`, the receive hooks
+and `onRecvPacket`/`enqueuePacket`, `publishStatus`, `publishSelfAdvert`, `timeSyncTick`) on ZephCore's real
+`Dispatcher`/`Packet`/`Identity`/`Utils` (shared with `mcx_zc`), `MeshTimeSync.cpp`. **Extracted from
+`app/main_observer.cpp` at build time** (function text, `build.rs` fails if it disappears): `cli_print`,
+`cli_println`, `print_banner`, `cli_system_command`, `process_cli_rx` and the three buffer macros. Stubbed
+(harness, not ZephCore code): the WiFi station (`zc_wifi_station_*`), the MQTT publisher (`mqtt_publisher_stage`
+returns a 1024-byte buffer, `commit` records the message with the clamp of `ZephyrMQTTPublisher.c:504`, `reconnect`
+counts), `mesh::LoRaRadio` (only `reconfigure()`, which counts; `getNoiseFloor()` and `getPacketsRecvErrors()` are the
+scripted radio's), an in-memory `RepeaterDataStore` (identity kept, prefs saves counted), the UART, ring buffer and
+`k_work_schedule`. **Transcribed (one line):** the name given to an unnamed node by `main()`
+(`snprintf(.., "Observer-%.8s", hex)`, `main_observer.cpp:416`) is not a function, so `initial.default_name` in
+`cli.json` comes from a copy of that line in the harness. Nothing else is transcribed; there are no hand-written golden
+strings in this suite.
+Build parameters recorded, not ZephCore facts: board name `XIAO ESP32S3`, `FIRMWARE_VERSION` `1.18.2-zephcore`,
+`FIRMWARE_BUILD_DATE` `2026 Nov 24`, `FIRMWARE_BUILD_EPOCH` 1795478400, `CONFIG_ZEPHCORE_RADIO_LR2021` off
+(bandwidth range 7-500), packet logging off, host libc (`gmtime_r` with a **64-bit `time_t`**: with a 32-bit `time_t` an
+epoch above 2^31 would print as 1901, which the vectors do not cover), `char` signed, x86-64.
+Text values: valid UTF-8 JSON strings, control bytes escaped by JSON. Byte values: lower-case hex. Text that ZephCore
+prints with `Utils::toHex` (public key, hash, raw, topics) is **upper-case hex inside text** (`tests/vectors.rs`'s
+lower-case-hex rule is for byte fields and is not applied here).
+Independent cross-check: `tools/crosscheck.py` re-derives, in Python and without C++/Rust, every packet and status JSON
+(all 100 + 33 cases, including truncation by `cap`, dates from `datetime`, `%d`/`%u` formatting), the creds layout and
+byte images (`struct.pack`), load and save, the packet hash / length / route / SNR / RSSI of every `rx` frame
+(`hashlib`), the self-advert bytes and its Ed25519 signature (RFC 8032 arithmetic) and the lat/lon replies and stored
+values. Not independently re-derived: the CLI text of the other commands, the banner, the console echo, time sync.
+
+### `packet_json.json` (100 cases, kind `packet_json`)
+`meshcore_build_packet_json`. Input `{origin, origin_id, epoch, raw_len, packet_type, route, payload_len, raw (bytes),
+snr, rssi, score_x1000, hash (8 bytes or null), cap}`; the builder is given `raw_hex` = upper-case hex of `raw` and
+`hash_hex` = upper-case hex of `hash`, or `"0000000000000000"` when `hash` is null (`publishSelfAdvert`'s value).
+`cap` is the buffer size passed to `snprintf`. Expect `{ret, json, json_hex}` = `snprintf`'s return value (the full
+length) and the bytes written (cut at `cap - 1`). Tables: 34 epochs (0, leap days 1972/2000/2004/2020/2024, 2100-02-28 to
+03-01, 2038-01-19 03:14:07/08, u32 max = 2106-02-07 06:28:15), 20 names, SNR/RSSI/score signs and `i32` extremes, raw
+lengths 0, 1, 2, 3, 63, 64, 128, 184, 254, 255 (and `len` independent of `raw`), route D/F x packet types 0..15/16/`u32::MAX`,
+hash present/absent, `cap` 0, 1, 2, 64, full-1, full, full+1.
+**ZephCore does not escape anything**: the name goes into the JSON as it is, so `a"b` gives `"origin":"a"b"` and a name
+with `\`, a quote or a control byte gives invalid JSON (`MeshcoreJson.h:52-54`; the name comes from `set name`, which
+accepts any bytes, `ObserverMesh.cpp:401-405`). The vectors record exactly what ZephCore emits.
+
+### `status_json.json` (40 cases: 33 `status_json`, 7 `status_publish`)
+`meshcore_build_status_json` over the same kind of table (status, epochs, names with quotes/backslash/tab/UTF-8, radio
+strings, uptime/noise-floor/receive-error extremes incl. `i32` min/max and `u32` max, `repeat` on/off, stats non-zero,
+`cap` 0, 1, 50, full-1, full, full+1). Expect as above. `status_publish` runs `ObserverMesh::publishStatus` end to end
+(real `begin()`, prefs, scripted radio): input `{pubkey, name, freq, bw, sf, cr, t_start_ms, now_ms, rtc_base,
+noise_floor, recv_errors, mqtt_connected, status, board, version}`, expect `{published:[{topic, json}], status_topic,
+packets_topic}`; `topic` 0 = status, 1 = packets; nothing is published while the MQTT session is down
+(`ObserverMesh.cpp:136`). Shows `radio` = `"%.3f,%.1f,%u,%u"` of the float prefs (`"41.7"`/`"31.25"` BW round as `%.1f`),
+uptime = (now - start) / 1000 as a uint32, the fixed zeros and `"repeat":"off"`.
+
+### `creds.json` (21 cases)
+`creds_layout` (sizeof 404, alignof 4, offsets ssid 0, psk 64, host 128, port 256, tls 258, user 259, password 323,
+iata 387, reserved 395, lat_e6 396, lon_e6 400: no padding); `creds_default` (zero + `observer_creds_init`: port 8883,
+tls 1); `creds_image` x6 (zero-filled struct, `strncpy(dst, src, sizeof - 1)` per string field: overlong values,
+values exactly at the limit, negative and extreme positions, tls 255, port 0/65535); `creds_load` x10
+(`observer_creds_load`: absent, empty, exact, one byte short, 1 and 9 bytes long (**the first 404 bytes are used**), half,
+all-zero, all-0xFF; a short or absent file gives the defaults and `false`; the struct is read whole or not at all);
+`creds_save` x3 (the file is the image; atomic `.tmp` + rename leaves one file).
+
+### `rx.json` (61 cases, 64 frames, kind `rx`)
+Frames fed to the real `Dispatcher::checkRecv` -> `ObserverMesh::logRxRaw/logRx/onRecvPacket` -> published JSON. Input
+`{pubkey, name, iata, rtc_base, t_start_ms, first_rx_ms, frames:[{frame, snr, rssi, score}]}` (f32 values); expect
+`{published:[[{topic, json}] per frame], packets_topic, status_topic}`. The `hash` is the real
+`Packet::calculatePacketHash`. Flood/direct, transport codes, 2-byte path hashes, every payload type, zero payload, the
+longest accepted frame (**254 bytes**: transport codes + 64 path bytes + 184 payload; a 255-byte frame is *refused*
+because the payload would be 253 > 184, so `len` 255 is never published), refusals (1 byte, path mode 3, payload
+version 2, path longer than the frame, short transport frame, payload 185) which publish nothing, the same frame twice
+(published twice: no dedup), a refused frame between accepted ones. SNR is `(int)((int8_t)(snr * 4) / 4.0f)` (quarter-dB
+quantised, truncated toward zero), RSSI `(int)rssi`, score `(int)(score * 1000.0f)` in `f32`. Name `q"uote\` and IATA cases give the topic and
+the invalid JSON. The topic is `meshcore/<IATA or XXX>/<PUBKEY upper-case hex>/packets`.
+
+### `advert.json` (15 cases, kind `self_advert`)
+`ObserverMesh::publishSelfAdvert`. Input `{self_prv_pub, pubkey, name, lat_e6, lon_e6, rtc_base, now_ms, t_start_ms}`;
+expect `{node_name, published, raw, signed_message}` (`raw` and `signed_message` are cut from the JSON's `raw` field;
+the signature verifies under the other oracle's (orlp) `verify`, asserted by the generator). Frame: `0x12` (DIRECT |
+ADVERT << 2), `0x00`, pubkey, timestamp LE, signature, flags `0x91`, lat LE, lon LE, name, NUL; the JSON has `route` D,
+`payload_len` = raw length - 2, `SNR`/`RSSI`/`score` 0, `hash` 16 zeros. Nothing is published when lat and lon are both
+0 or when the name starts with `Observer-`. Quirks: lat alone or lon alone is enough; an **empty name** and the bare name
+`Observer` (no dash) *are* advertised (`ObserverMesh.cpp:582-591`).
+
+### `cli.json` (14 sessions, 362 steps, kind `cli_session`)
+`ObserverMesh::handleCLI` on a fresh node per session. Input `{self_prv_pub, pubkey, rtc_base, t_start_ms,
+noise_floor, recv_errors, wifi_connected, mqtt_connected, creds (404 bytes or null), prefs (or null), board, version,
+build_date, steps}`; a step is one of `{cli}`, `{now_ms}`, `{wifi}`, `{mqtt}`, `{publish_status}`,
+`{publish_self_advert}`, `{time_sync_tick}`, `{rx, snr, rssi, score}`. Expect `{initial, results[i]}`: `initial` =
+`{pubkey_hex, default_name, name, prefs, packets_topic, status_topic, creds}` after `begin()`; `results[i]` =
+`{reply, banner (true only for help / empty line), counters{prefs_saves, creds_saves, wifi_reconnects, mqtt_reconnects,
+radio_reconfigures}, prefs (text of freq/bw/sf/cr/tx/meshtimesync, %.9g), name, packets_topic and status_topic when
+they changed, creds (the 404-byte image after every step that saved it), published}`. Sessions: every get and the
+error/unknown paths on a fresh node; connection state; gets over configured creds (psk and password are never echoed,
+`get wifi.psk` -> `ERR unknown key: wifi.psk`); set name (31-byte truncation, spaces, empty, quotes); set freq (MHz or
+Hz, 300..1000, `%.3f`, atof forms `1e3`, `0x1p9`, `nan`, `inf`); sf, cr (atoi forms); bw (index 0-5 or kHz 7-500; **atoi
+first**: `set bw 2.9` is index 2 = 500 kHz, `set bw 1e2` is index 1, `set bw 7.8` is kHz); meshtimesync and its status
+text; wifi.ssid/psk, mqtt.host/user/password/iata (63/127-byte truncation, clearing, topic rebuild, reconnect counts);
+mqtt.port / mqtt.tls (`set mqtt.tls 2` stores and reports 1: the design's TLS mode 2 is a deliberate difference; `set
+mqtt.ca ...` is `ERR unknown key`); lat/lon (ranges, `%.6f`, `(int32_t)(x * 1e6)` truncation toward zero, 0 shows as
+`(not set)`); reply truncation at 255 bytes; the status gate, uptime and radio text after sets, the self-advert after
+set name/lat/lon; **time sync** (6 signed senders heard twice an hour apart with a clock +1200 s: `get meshtimesync`
+shows the multi-line `\r\n` table, a bad signature is not harvested, the first tick only arms the pacer, the second
+steps the RTC by +1202 s and the next status timestamp moves).
+Deliberately left out as C undefined behaviour (platform-defined, not ZephCore's contract): `atoi` overflow
+(`set sf 4294967303`, `set mqtt.port 4294967297`, `set mqtt.tls 4294967296`) and `set lat nan` / `set lon nan`
+(see below).
+
+### `console.json` (36 cases: 6 `banner`, 30 `console`)
+`banner`: `print_banner()` bytes (`main_observer.cpp:131-216`; first byte is the `\r\n` of the title line, title
+`=== ZephCore Observer ===`, lines end in `\r\n`, the key line is the first 32 hex digits + `...`, `%-14s` status
+fields) for six states (fresh, WiFi/MQTT up or down, long SSID/host, named node, TX -9 dBm). Input
+`{self_prv_pub, pubkey, wifi_connected, mqtt_connected, creds, name, freq, bw, sf, cr, tx_power_dbm}`, expect
+`{bytes, text}`. `console`: chunks of bytes through `process_cli_rx` in order (state, incl. a half-typed line, carries
+over between chunks). Input `{.., chunks}`, expect `{output: [UART bytes per chunk], counters{.., reboot_scheduled,
+fs_format}}`. Framing: typed bytes are echoed as they arrive; CR or LF ends a line (CRLF = one command + one empty
+line); a non-empty line is dispatched to `cli_system_command` (`reboot` -> `OK - rebooting`, `erase` -> `File system
+erase: OK - rebooting`, exact match only) or `handleCLI`; output `"\r\n  -> " + reply + "\r\n"` (nothing when the reply is
+empty, e.g. `get name` of an empty name) and, after every CR/LF, `"\r\n"`; `help` prints the banner instead of a reply;
+0x7F/0x08 echo `\b \b` (silent on an empty line); the line buffer holds 255 bytes, further bytes are dropped without
+echo; a NUL ends the line for the dispatcher but is echoed.
+
+### Behaviours of ZephCore that look like bugs (recorded, not fixed; for the Rust difference list)
+1. No JSON escaping: names, `origin_id`, `radio`, `model`, status text go in verbatim (`MeshcoreJson.h:52-54`, `112-118`),
+   so a node named `a"b` publishes invalid JSON (`set name` accepts any byte, `ObserverMesh.cpp:401-405`, and cuts a
+   multi-byte UTF-8 name at 31 bytes, possibly mid-character).
+2. `set lat nan` / `set lon nan` pass the range check (NaN compares false) and store `(int32_t)NaN`, undefined
+   behaviour (INT32_MIN on x86-64: `get lat` -> `-2147.483648`), `ObserverMesh.cpp:549-553, 559-563`. `set lat abc`,
+   `set lat ` (empty) and `set lon ` store 0 and reply `lat=0.000000`: an unparsable value silently clears the position
+   (`atof` has no error report).
+3. `atoi` of an out-of-range number is undefined (`set sf`, `mqtt.port`, `mqtt.tls`, `bw` index, `cr`), glibc wraps modulo 2^32.
+4. `set bw` takes the integer prefix as an index first: `2.9` -> index 2 (500 kHz) instead of 2.9 kHz, `0.5` -> index 0
+   (125 kHz), `1e2` -> 250 kHz (`ObserverMesh.cpp:440-446`).
+5. The self-advert is published for an empty name and for the bare name `Observer` (only the prefix `Observer-` is
+   skipped, `ObserverMesh.cpp:588`); `set name ` (empty) is accepted.
+6. `set mqtt.tls N` silently maps every non-zero N to 1 (`ObserverMesh.cpp:521`); `set mqtt.port` and `set sf`
+   accept trailing garbage (`8883x`, `12abc`).
+7. The console echoes every typed byte, so `set wifi.psk <secret>` and `set mqtt.password <secret>` appear in clear on
+   the serial line even though the reply is masked (`main_observer.cpp:289`).
+8. `gmtime_r((time_t)epoch)` (`MeshcoreJson.h:38-39`, `102-103`) is only right with a 64-bit `time_t`; the oracle host
+   has one, the Zephyr libc must be checked for the ESP32-S3 build.
+9. A raw length of 255 cannot reach `enqueuePacket` (payload limit 184 -> frames of at most 254 bytes); the builder
+   itself handles 255 (`packet_json.json`).

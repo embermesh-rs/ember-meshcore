@@ -29,6 +29,9 @@ upstream trees is modified.
   `printf`, and the number printers TRANSCRIBED from the Arduino core's `printNumber`/`printFloat`).
   `shim/Arduino.h` (scripted `millis()`, `ltoa`), `shim/mcx_fs.h` (in-memory FILESYSTEM/File, force-included),
   `shim/CayenneLPP.h` (stand-in for the external library; KissModem only constructs it).
+* `src/observer_harness.cpp` + `oshim/`: the ZephCore observer (ObserverMesh.cpp, observer_creds.cpp, MeshcoreJson.h, console functions of
+  main_observer.cpp extracted by `build.rs`), library `mcx_zc_obs`; `oshim` has the `LoRaRadio.h` stand-in and a model of the Zephyr fs calls.
+  Stubs and the one transcribed line are listed in `vectors/README.md` (Observer suite).
 * `zshim/`: host stand-ins for ZephCore: `psa/crypto.h`, `ZephyrFS.h` (in-memory), `zephyr/sys/{printk,reboot}.h`;
   ZephCore's own `tests/support` provides the logging/kernel stubs.
 * `src/rweather_rng_stub.cpp`: aborting stand-in for rweather's global `RNG`.

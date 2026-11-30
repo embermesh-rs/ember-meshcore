@@ -509,6 +509,95 @@ void mcx_zc_room_cli(void *h, const char *cmd);
 size_t mcx_zc_room_events(void *h, char *out, size_t cap);
 size_t mcx_zc_room_file(void *h, const char *path, uint8_t *out, size_t cap);
 
+/* ---- observer (zc: helpers/MeshcoreJson.h, adapters/mqtt/uplink_creds.h, app/observer_creds.cpp,
+ * app/ObserverMesh.cpp, the console and banner functions of app/main_observer.cpp; scripted target) ---- */
+typedef struct mcx_obs_packet {  /* struct MeshcorePacketJson */
+  const char *origin, *origin_id;
+  uint32_t epoch;
+  int raw_len;
+  unsigned packet_type;
+  const char *route;
+  unsigned payload_len;
+  const char *raw_hex;
+  int snr, rssi, score_x1000;
+  const char *hash_hex;
+} mcx_obs_packet;
+typedef struct mcx_obs_status {  /* struct MeshcoreStatusJson */
+  const char *status;
+  uint32_t epoch;
+  const char *origin, *origin_id, *radio, *model, *firmware_version;
+  unsigned battery_mv, uptime_secs, debug_flags, queue_len;
+  int noise_floor;
+  unsigned tx_air_secs, rx_air_secs, recv_errors;
+  int repeat;
+} mcx_obs_status;
+/* snprintf's return value; `out` is written as snprintf writes it (NUL-terminated when cap > 0). */
+int mcx_zc_obs_packet_json(const mcx_obs_packet *p, char *out, size_t cap);
+int mcx_zc_obs_status_json(const mcx_obs_status *s, char *out, size_t cap);
+/* sizeof, alignof, then offsetof of the 11 fields of struct ObserverCreds, in declaration order (13 values). */
+void mcx_zc_obs_creds_layout(uint32_t *out);
+/* memset 0 + observer_creds_init (404 bytes). */
+void mcx_zc_obs_creds_default(uint8_t *out);
+/* memset 0, strncpy(dst, src, sizeof - 1) per string field, plain assignment for the numbers (404 bytes). */
+void mcx_zc_obs_creds_build(const char *ssid, const char *psk, const char *host, uint16_t port, uint8_t tls,
+                            const char *user, const char *password, const char *iata, int32_t lat_e6,
+                            int32_t lon_e6, uint8_t *out);
+/* observer_creds_load over an in-memory file (present = 0: no file). `out` (404 bytes) starts as default
+ * creds (main_observer.cpp:388-390) and is what the call leaves. Returns the function's bool. */
+int mcx_zc_obs_creds_load(int present, const uint8_t *file, size_t n, uint8_t *out);
+/* observer_creds_save of a 404-byte image; copies the file bytes written to `file` (cap), returns the length
+ * or -1 on failure. */
+long mcx_zc_obs_creds_save(const uint8_t *creds, uint8_t *file, size_t cap);
+
+typedef struct mcx_obs_config {
+  uint8_t self_prv_pub[96];
+  uint32_t rtc_base;        /* RTC = rtc_base + now_ms / 1000 */
+  uint32_t t_start;         /* scripted millisecond clock at begin() */
+  int32_t noise_floor;      /* Radio::getNoiseFloor() */
+  uint32_t recv_errors;     /* Radio::getPacketsRecvErrors() */
+  int wifi_up, mqtt_up;
+  int creds_present;        /* 1: observer_creds_load reads `creds` as /lfs/repeater/obs_creds */
+  uint8_t creds[404];
+  int prefs_present;        /* 1: loadPrefs hands back a prefs record with the fields below */
+  char prefs_name[32];
+  float prefs_freq, prefs_bw;
+  uint8_t prefs_sf, prefs_cr;
+  int8_t prefs_tx_power_dbm;
+  uint8_t prefs_meshtimesync;
+} mcx_obs_config;
+#define MCX_OBS_NOW 1        /* scripted clock, ms (k_uptime_get and the RTC follow) */
+#define MCX_OBS_WIFI 2
+#define MCX_OBS_MQTT 3
+#define MCX_OBS_NOISE 4
+#define MCX_OBS_RECV_ERRORS 5
+void *mcx_zc_obs_new(const mcx_obs_config *cfg);
+void mcx_zc_obs_free(void *h);
+void mcx_zc_obs_set(void *h, int what, int64_t value);
+/* ObserverMesh::handleCLI. Returns its bool (banner wanted); `reply` is the 256-byte reply buffer. */
+int mcx_zc_obs_cli(void *h, const char *line, char *reply, size_t cap);
+/* main_observer.cpp's process_cli_rx fed `n` console bytes; `out` is every byte it writes to the UART (a
+ * 'reboot' / 'erase' line goes through cli_system_command). Returns the length. */
+size_t mcx_zc_obs_console(void *h, const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+/* The banner: print_banner() output as the console receives it. */
+size_t mcx_zc_obs_banner(void *h, uint8_t *out, size_t cap);
+/* A received frame, then ObserverMesh::loop() (Dispatcher::checkRecv -> onRecvPacket). */
+void mcx_zc_obs_rx(void *h, const uint8_t *b, size_t n, float snr, float rssi, float score);
+void mcx_zc_obs_publish_status(void *h, const char *status);
+void mcx_zc_obs_publish_self_advert(void *h);
+void mcx_zc_obs_time_sync_tick(void *h);
+/* Drains the messages passed to mqtt_publisher_commit as [topic u8][len u16 LE][payload]. */
+size_t mcx_zc_obs_published(void *h, uint8_t *out, size_t cap);
+#define MCX_OBS_GET_CREDS 1       /* 404 bytes */
+#define MCX_OBS_GET_PACKETS_TOPIC 2
+#define MCX_OBS_GET_STATUS_TOPIC 3
+#define MCX_OBS_GET_PUBKEY_HEX 4
+#define MCX_OBS_GET_NODE_NAME 5
+#define MCX_OBS_GET_PREFS 6       /* text of the live prefs: "freq=%.9g bw=%.9g sf=%u cr=%u tx=%d mts=%u" */
+#define MCX_OBS_GET_COUNTERS 7    /* 8 x uint32 LE: prefs_saves, creds_saves, wifi_reconnects, mqtt_reconnects,
+                                     radio_reconfigures, reboot_scheduled, fs_format, load_prefs_calls */
+#define MCX_OBS_GET_DEFAULT_NAME 8 /* "Observer-%.8s" of main_observer.cpp:416 over the pubkey hex (transcribed) */
+size_t mcx_zc_obs_get(void *h, int what, uint8_t *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

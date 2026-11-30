@@ -12,6 +12,8 @@
 #[cfg(feature = "oracle")]
 pub mod ffi;
 #[cfg(feature = "oracle")]
+pub mod ffi_obs;
+#[cfg(feature = "oracle")]
 pub mod ffi_p2;
 #[cfg(feature = "oracle")]
 pub mod ffi_p3;

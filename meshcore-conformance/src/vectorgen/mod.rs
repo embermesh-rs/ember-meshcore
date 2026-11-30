@@ -16,6 +16,7 @@ pub mod framing;
 pub mod helpers;
 pub mod identity;
 pub mod kiss;
+pub mod observer;
 pub mod packet;
 pub mod prefs;
 pub mod room;
@@ -280,7 +281,7 @@ pub struct Sources {
 
 /// All suites: `(file name, contents)`.
 pub fn generate_all(meta: &Meta) -> Vec<(&'static str, String)> {
-    vec![
+    let mut v = vec![
         (
             "packet.json",
             meta.render("packet", packet::DESCRIPTION, &packet::cases()),
@@ -385,5 +386,7 @@ pub fn generate_all(meta: &Meta) -> Vec<(&'static str, String)> {
                 &companion::SOURCES,
             ),
         ),
-    ]
+    ];
+    v.extend(observer::suites(meta));
+    v
 }

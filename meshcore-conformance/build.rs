@@ -626,6 +626,95 @@ mod oracle {
         }
         b.compile("mcx_zc_room");
 
+        // ---- ZephCore observer: app/ObserverMesh.cpp, app/observer_creds.cpp, helpers/MeshTimeSync.cpp
+        // (real) with helpers/MeshcoreJson.h and adapters/mqtt/uplink_creds.h (real headers), plus the
+        // console functions of app/main_observer.cpp (function text extracted), over oracle/oshim (LoRaRadio
+        // stand-in, Zephyr fs model) + cshim + zshim. A fourth copy of the role-level classes under `zco_`
+        // names so that it links beside the other role oracles. ----
+        let obs_main = fs::read_to_string(zcp.join("app/main_observer.cpp")).unwrap();
+        let mut macros = String::new();
+        for d in [
+            "#define CLI_REPLY_SIZE",
+            "#define USB_RING_BUF_SIZE",
+            "#define CLI_LINE_BUF_SIZE",
+        ] {
+            let line = obs_main
+                .lines()
+                .find(|l| l.starts_with(d))
+                .unwrap_or_else(|| panic!("ZephCore source no longer contains `{d}`"));
+            macros.push_str(line);
+            macros.push('\n');
+        }
+        fs::write(out.join("zc_obs_main_macros.inc"), macros).unwrap();
+        let obs_fns = [
+            "static void cli_print(const char *s)\n{",
+            "static void cli_println(const char *s)\n{",
+            "static void print_banner(void)\n{",
+            "static bool cli_system_command(const char *line, char *reply, size_t reply_size)\n{",
+            "static void process_cli_rx(void)\n{",
+        ]
+        .iter()
+        .map(|m| extract(&obs_main, m))
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(out.join("zc_obs_main_fns.inc"), obs_fns).unwrap();
+        println!(
+            "cargo:rerun-if-changed={}",
+            zcp.join("adapters/mqtt").display()
+        );
+        let mut b = cc::Build::new();
+        common(&mut b);
+        b.flag("-include")
+            .flag(oracle.join("cshim/prelude.h").to_str().unwrap());
+        b.include(&out)
+            .include(oracle.join("oshim"))
+            .include(oracle.join("cshim"))
+            .include(oracle.join("zshim"))
+            .include(zcp.join("include"))
+            .include(&zcp)
+            .include(zcp.join("helpers"))
+            .include(zcp.join("helpers/compat"))
+            .include(zcp.join("app"))
+            .include(zcp.join("adapters/mqtt"))
+            .include(zcp.join("adapters/radio"))
+            .include(zc.join("tests/support"));
+        rename(&mut b, "zc");
+        for g in [
+            "MeshTimeSync",
+            "StaticPoolPacketManager",
+            "RepeaterDataStore",
+            "k_uptime_get",
+            "k_uptime_get_32",
+            "k_msleep",
+            "mcx_k_work_record",
+        ] {
+            b.define(g, format!("zco_{g}").as_str());
+        }
+        b.define("mcx_script", "mcx_script_zco")
+            .define("SHA256", "zc_SHA256")
+            .define("MCX_ZC", "1")
+            .define("CONFIG_ZEPHCORE_BOARD_NAME", "\"XIAO ESP32S3\"")
+            .define("FIRMWARE_VERSION", "\"1.18.2-zephcore\"")
+            .define("FIRMWARE_BUILD_DATE", "\"2026 Nov 24\"")
+            .define("FIRMWARE_BUILD_EPOCH", "1795478400u")
+            .define(
+                "MCX_ZC_POOL_CPP",
+                format!(
+                    "\"{}\"",
+                    zcp.join("src/StaticPoolPacketManager.cpp").display()
+                )
+                .as_str(),
+            );
+        b.file(oracle.join("src/observer_harness.cpp"));
+        for f in [
+            "app/ObserverMesh.cpp",
+            "app/observer_creds.cpp",
+            "helpers/MeshTimeSync.cpp",
+        ] {
+            b.file(zcp.join(f));
+        }
+        b.compile("mcx_zc_obs");
+
         let mut b = cc::Build::new();
         b.opt_level(2)
             .warnings(false)

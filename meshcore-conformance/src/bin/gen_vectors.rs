@@ -38,7 +38,7 @@ fn main() {
                 bad = true;
             }
         } else {
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &content).unwrap();
             println!("wrote {} ({} bytes)", path.display(), content.len());
         }

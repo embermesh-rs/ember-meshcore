@@ -155,6 +155,127 @@ for c in load("packet")["cases"]:
         wire = bytes([hdr]) + (b"".join(int(x).to_bytes(2, "little") for x in tc) if tc is not None else b"") + bytes([i["path_len"]]) + H(i["path"]) + H(i["payload"])
         check("packet_wire", e["wire"] == wire.hex() and e["raw_len"] == len(wire), c["id"])
 
+# ---- observer (ZephCore MeshcoreJson.h, uplink_creds.h, ObserverMesh.cpp): re-derived from the inputs ----
+import datetime, struct
+
+OBS = "observer"
+obs_dir = os.path.join(d, OBS)
+if os.path.isdir(obs_dir):
+    loadobs = lambda n: json.load(open(os.path.join(obs_dir, n + ".json")))
+
+    def utc(epoch):
+        t = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=epoch)
+        return t, "%04d-%02d-%02dT%02d:%02d:%02d.000000" % (t.year, t.month, t.day, t.hour, t.minute, t.second)
+
+    def snprintf_cut(full, cap):
+        return len(full.encode()), (full.encode()[: max(cap - 1, 0)]).decode()
+
+    def packet_json(i):
+        t, ts = utc(i["epoch"])
+        raw = H(i["raw"]).hex().upper()
+        h = i["hash"].upper() if i["hash"] else "0000000000000000"
+        return ('{"type":"PACKET","origin":"%s","origin_id":"%s","timestamp":"%s","direction":"rx","time":"%02d:%02d:%02d",'
+                '"date":"%d/%d/%04d","len":"%d","packet_type":"%d","route":"%s","payload_len":"%d","raw":"%s","SNR":"%d",'
+                '"RSSI":"%d","score":"%d","hash":"%s"}') % (
+            i["origin"], i["origin_id"], ts, t.hour, t.minute, t.second, t.day, t.month, t.year, i["raw_len"],
+            i["packet_type"], i["route"], i["payload_len"], raw, i["snr"], i["rssi"], i["score_x1000"], h)
+
+    def status_json(i):
+        t, ts = utc(i["epoch"])
+        return ('{"status":"%s","timestamp":"%s","origin":"%s","origin_id":"%s","radio":"%s","model":"%s","firmware_version":"%s",'
+                '"client_version":"zephcoretomqtt/1.1","repeat":"%s","stats":{"battery_mv":%d,"uptime_secs":%d,"debug_flags":%d,'
+                '"queue_len":%d,"noise_floor":%d,"tx_air_secs":%d,"rx_air_secs":%d,"recv_errors":%d}}') % (
+            i["status"], ts, i["origin"], i["origin_id"], i["radio"], i["model"], i["firmware_version"],
+            "on" if i["repeat"] else "off", i["battery_mv"], i["uptime_secs"], i["debug_flags"], i["queue_len"],
+            i["noise_floor"], i["tx_air_secs"], i["rx_air_secs"], i["recv_errors"])
+
+    for c in loadobs("packet_json")["cases"]:
+        i, e = c["input"], c["expect"]
+        n, cut = snprintf_cut(packet_json(i), i["cap"])
+        check("obs_packet_json", e["ret"] == n and e["json"] == cut, c["id"])
+    for c in loadobs("status_json")["cases"]:
+        if c["kind"] != "status_json":
+            continue
+        i, e = c["input"], c["expect"]
+        n, cut = snprintf_cut(status_json(i), i["cap"])
+        check("obs_status_json", e["ret"] == n and e["json"] == cut, c["id"])
+
+    def strfield(s, size):
+        b = s.encode()[: size - 1]
+        return b + b"\0" * (size - len(b))
+
+    CREDS = "<64s64s128sHB64s64s8sBii"
+    assert struct.calcsize(CREDS) == 404
+
+    def creds_image(i):
+        return struct.pack(CREDS, strfield(i["wifi_ssid"], 64), strfield(i["wifi_psk"], 64), strfield(i["mqtt_host"], 128),
+                           i["mqtt_port"], i["mqtt_tls"], strfield(i["mqtt_user"], 64), strfield(i["mqtt_password"], 64),
+                           strfield(i["mqtt_iata"], 8), 0, i["lat_e6"], i["lon_e6"])
+
+    for c in loadobs("creds")["cases"]:
+        k, i, e = c["kind"], c["input"], c["expect"]
+        if k == "creds_layout":
+            offs = [0, 64, 128, 256, 258, 259, 323, 387, 395, 396, 400]
+            names = ["wifi_ssid", "wifi_psk", "mqtt_host", "mqtt_port", "mqtt_tls", "mqtt_user", "mqtt_password", "mqtt_iata", "reserved", "lat_e6", "lon_e6"]
+            check(k, e["sizeof"] == 404 and e["alignof"] == 4 and [e["offsets"][n] for n in names] == offs, c["id"])
+        elif k == "creds_default":
+            check(k, e["image"] == (b"\0" * 256 + struct.pack("<HB", 8883, 1) + b"\0" * 145).hex(), c["id"])
+        elif k == "creds_image":
+            check(k, e["image"] == creds_image(i).hex(), c["id"])
+        elif k == "creds_load":
+            f = H(i["file"]) if i["file"] is not None else None
+            default = b"\0" * 256 + struct.pack("<HB", 8883, 1) + b"\0" * 145
+            if f is not None and len(f) >= 404:
+                check(k, e["ok"] and e["image"] == f[:404].hex(), c["id"])
+            else:
+                check(k, (not e["ok"]) and e["image"] == default.hex(), c["id"])
+        elif k == "creds_save":
+            check(k, e["file"] == i["image"], c["id"])
+
+    for c in loadobs("rx")["cases"]:
+        i, e = c["input"], c["expect"]
+        for fr, pub in zip(i["frames"], e["published"]):
+            raw = H(fr["frame"])
+            if not pub:
+                continue
+            hdr = raw[0]
+            at = 1 + (4 if hdr & 3 in (0, 3) else 0)
+            plen = raw[at]
+            ptype = (hdr >> 2) & 15
+            pay = raw[at + 1 + (plen & 63) * ((plen >> 6) + 1):]
+            pre = bytes([ptype, plen]) if ptype == 9 else bytes([ptype])
+            want = hashlib.sha256(pre + pay).digest()[:8].hex().upper()
+            js = pub[0]["json"]
+            check("obs_rx_hash", '"hash":"%s"' % want in js and '"len":"%d"' % len(raw) in js and '"payload_len":"%d"' % len(pay) in js
+                  and '"route":"%s"' % ("D" if hdr & 3 in (2, 3) else "F") in js
+                  and '"raw":"%s"' % raw.hex().upper() in js, c["id"])
+            snr4 = int(fr["snr"] * 4)  # float -> int8 (quarter dB), truncation toward zero; then (int)(snr4 / 4.0f)
+            check("obs_rx_snr", '"SNR":"%d"' % int(snr4 / 4) in js, c["id"] + " snr")
+            check("obs_rx_rssi", '"RSSI":"%d"' % int(fr["rssi"]) in js, c["id"] + " rssi")
+
+    for c in loadobs("advert")["cases"]:
+        i, e = c["input"], c["expect"]
+        if "raw" not in e:
+            check("obs_advert_skipped", i["name"].startswith("Observer-") or (i["lat_e6"] == 0 and i["lon_e6"] == 0), c["id"])
+            continue
+        prv, pub = H(i["self_prv_pub"])[:64], H(i["self_prv_pub"])[64:]
+        ts = (i["rtc_base"] + i["now_ms"] // 1000) & 0xFFFFFFFF  # RTC = rtc_base + now_ms / 1000
+        app = bytes([0x91]) + struct.pack("<ii", i["lat_e6"], i["lon_e6"]) + i["name"].encode()[:31] + b"\0"
+        msg = pub + struct.pack("<I", ts) + app
+        raw = bytes([0x12, 0]) + pub + struct.pack("<I", ts) + sign_expanded(prv, pub, msg) + app
+        check("obs_advert", e["raw"] == raw.hex() and e["signed_message"] == msg.hex(), c["id"])
+
+    for c in loadobs("cli")["cases"]:
+        import re
+        for st, r in zip(c["input"]["steps"], c["expect"]["results"]):
+            m = re.fullmatch(r"set (lat|lon) (-?\d+(\.\d+)?)", st.get("cli", ""))
+            if m and r["reply"].startswith(m.group(1) + "="):
+                v = float(m.group(2))
+                check("obs_cli_latlon", r["reply"] == "%s=%.6f" % (m.group(1), v), c["id"] + " " + st["cli"])
+                img = H(r["creds"])
+                got = struct.unpack("<ii", img[396:404])[0 if m.group(1) == "lat" else 1]
+                check("obs_cli_latlon", got == int(v * 1e6), c["id"] + " stored " + st["cli"])
+
 print("checked:", checked)
 print("FAILED" if fails else "OK", fails)
 sys.exit(1 if fails else 0)
