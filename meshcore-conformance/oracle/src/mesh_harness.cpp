@@ -52,10 +52,11 @@ struct Node : mesh::Mesh {
   uint8_t getDutyCyclePercent() const override { return pol.zc_duty_pct; }
   uint32_t getDutyCycleWindowMs() const override { return pol.duty_window_ms; }
   uint32_t getRetransmitDelay(const mesh::Packet *p) override {
-    return pol.zc_adaptive_delays ? computeAdaptiveFloodDelay(p) : mesh::Mesh::getRetransmitDelay(p);
+    // ZephCore 1.18.3: flood and direct forwards draw one LBT slot from the reception end.
+    return pol.zc_adaptive_delays ? computeForwardDelay() : mesh::Mesh::getRetransmitDelay(p);
   }
   uint32_t getDirectRetransmitDelay(const mesh::Packet *p) override {
-    return pol.zc_adaptive_delays ? computeAdaptiveDirectDelay(p) : mesh::Mesh::getDirectRetransmitDelay(p);
+    return pol.zc_adaptive_delays ? computeForwardDelay() : mesh::Mesh::getDirectRetransmitDelay(p);
   }
 #else
   float getAirtimeBudgetFactor() const override { return pol.up_airtime_budget_factor; }
@@ -211,8 +212,7 @@ extern "C" void *MCX_FN(mesh_new)(const mcx_mesh_config *cfg) {
   // ZephCore's packet pool is one static per process: allow one live node and start it empty.
   if (live_harnesses != 0) return nullptr;
   live_harnesses++;
-  unused._num = 0;
-  send_queue._num = 0;
+  unused._num = 0;  // (each manager has its own send queue since ZephCore 1.18.3)
   initialized = false;
 #endif
   Harness *h = new Harness(*cfg);

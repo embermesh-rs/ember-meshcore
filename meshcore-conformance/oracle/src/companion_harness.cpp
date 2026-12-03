@@ -70,6 +70,11 @@ extern "C" void gps_format_diagnostics(char *out, size_t n) { snprintf(out, n, "
 extern "C" void gps_set_standby_max_sec(uint32_t) {}
 extern "C" void gps_set_poll_interval_sec(uint32_t) {}
 extern "C" uint32_t gps_get_poll_interval_sec(void) { return CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC; }
+// ZephCore 1.18.3 `gps` commands: no receiver on this board model.
+extern "C" int gps_start_once(void) { return GPS_ONCE_UNAVAILABLE; }
+extern "C" void gps_get_fix_stats(struct gps_fix_stats *s) { memset(s, 0, sizeof *s); }
+extern "C" void gps_set_first_fix_timeout_sec(uint32_t) {}
+extern "C" uint32_t gps_get_first_fix_timeout_sec(void) { return 0; }
 extern "C" void gps_get_state_info(struct gps_state_info *i) { memset(i, 0, sizeof *i); }
 extern "C" bool gps_get_last_known_position(struct gps_position *p) {
   memset(p, 0, sizeof *p);
@@ -414,8 +419,7 @@ static_assert(COMPANION_CLI_REPLY_SIZE == CLI_REPLY_SIZE, "companion CLI reply b
 extern "C" size_t mcx_zc_companion_session(const mcx_comp_config *cfg, const mcx_comp_step *steps,
                                            int n_steps, char *out, size_t cap) {
   // ZephCore's packet pool is one static per process (this harness's copy): start it empty.
-  unused._num = 0;
-  send_queue._num = 0;
+  unused._num = 0;  // (each manager has its own send queue since ZephCore 1.18.3)
   initialized = false;
   g_fs = MemFs();
   g_effects.clear();
@@ -568,7 +572,6 @@ struct HeapMgr : mesh::PacketManager {
   mesh::Packet *getOutboundByIdx(int) override { return nullptr; }
   mesh::Packet *removeOutboundByIdx(int) override { return nullptr; }
   uint32_t getOutboundSchedule(int) const override { return 0; }
-  bool rescheduleOutbound(int, uint32_t) override { return false; }
   uint8_t peekNextOutboundPriority(uint32_t) const override { return 0xFF; }
 };
 struct FixedRtc : mesh::RTCClock {

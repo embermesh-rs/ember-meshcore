@@ -426,7 +426,10 @@ mod oracle {
             .define("k_uptime_get_32", "mcx_cli_k_uptime_get_32")
             .define("k_msleep", "mcx_cli_k_msleep");
         b.file(oracle.join("src/cli_harness.cpp"))
-            .file(zcp.join("helpers/CommonCLI.cpp"));
+            .file(zcp.join("helpers/CommonCLI.cpp"))
+            .file(zcp.join("helpers/FwdFilter.cpp"))
+            // The `gps` reply texts (plain C++, no Zephyr), shared by every CommonCLI build.
+            .file(zcp.join("helpers/gps_cli_text.cpp"));
         b.compile("mcx_zc_cli");
 
         // ---- ZephCore companion: app/CompanionMesh.cpp, app/VContact.cpp,
@@ -449,6 +452,7 @@ mod oracle {
             .include(zcp.join("adapters/datastore"))
             .include(zcp.join("adapters/gps"))
             .include(zcp.join("adapters/ble"))
+            .include(zcp.join("adapters/transport"))
             .include(zcp.join("adapters/sensors"));
         rename(&mut b, "zc");
         for g in [
@@ -474,6 +478,10 @@ mod oracle {
             "gps_get_poll_interval_sec",
             "gps_get_state_info",
             "gps_get_last_known_position",
+            "gps_start_once",
+            "gps_get_fix_stats",
+            "gps_set_first_fix_timeout_sec",
+            "gps_get_first_fix_timeout_sec",
             "zephcore_leds_set_disabled",
             "zephcore_leds_set_radio_mode",
             "zephcore_leds_set_hb_mode",
@@ -545,6 +553,7 @@ mod oracle {
             .include(zcp.join("adapters/datastore"))
             .include(zcp.join("adapters/gps"))
             .include(zcp.join("adapters/ble"))
+            .include(zcp.join("adapters/transport"))
             .include(zcp.join("adapters/sensors"))
             .include(zc.join("tests/support"));
         rename(&mut b, "zc");
@@ -578,6 +587,10 @@ mod oracle {
             "gps_get_poll_interval_sec",
             "gps_get_state_info",
             "gps_get_last_known_position",
+            "gps_start_once",
+            "gps_get_fix_stats",
+            "gps_set_first_fix_timeout_sec",
+            "gps_get_first_fix_timeout_sec",
             "zephcore_leds_set_disabled",
             "zephcore_leds_set_radio_mode",
             "zephcore_leds_set_hb_mode",

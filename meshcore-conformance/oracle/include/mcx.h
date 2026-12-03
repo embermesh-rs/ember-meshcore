@@ -529,6 +529,7 @@ typedef struct mcx_obs_status {  /* struct MeshcoreStatusJson */
   unsigned battery_mv, uptime_secs, debug_flags, queue_len;
   int noise_floor;
   unsigned tx_air_secs, rx_air_secs, recv_errors;
+  unsigned packets_recv, packets_sent; /* ZephCore 1.18.3 */
   int repeat;
 } mcx_obs_status;
 /* snprintf's return value; `out` is written as snprintf writes it (NUL-terminated when cap > 0). */

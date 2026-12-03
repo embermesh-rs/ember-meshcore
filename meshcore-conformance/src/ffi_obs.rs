@@ -65,6 +65,10 @@ pub struct CStatusJson {
     pub rx_air_secs: u32,
     /// stats.recv_errors.
     pub recv_errors: u32,
+    /// stats.packets_recv (ZephCore 1.18.3).
+    pub packets_recv: u32,
+    /// stats.packets_sent (ZephCore 1.18.3).
+    pub packets_sent: u32,
     /// repeat.
     pub repeat: c_int,
 }
@@ -248,6 +252,10 @@ pub struct StatusJsonIn<'a> {
     pub rx_air_secs: u32,
     /// recv_errors.
     pub recv_errors: u32,
+    /// packets_recv (ZephCore 1.18.3).
+    pub packets_recv: u32,
+    /// packets_sent (ZephCore 1.18.3).
+    pub packets_sent: u32,
     /// repeat.
     pub repeat: bool,
 }
@@ -278,6 +286,8 @@ pub fn status_json(s: &StatusJsonIn<'_>, cap: usize) -> (i32, Vec<u8>) {
         tx_air_secs: s.tx_air_secs,
         rx_air_secs: s.rx_air_secs,
         recv_errors: s.recv_errors,
+        packets_recv: s.packets_recv,
+        packets_sent: s.packets_sent,
         repeat: c_int::from(s.repeat),
     };
     let mut buf = vec![0u8; cap.max(1)];

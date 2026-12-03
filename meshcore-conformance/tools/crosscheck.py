@@ -184,10 +184,12 @@ if os.path.isdir(obs_dir):
         t, ts = utc(i["epoch"])
         return ('{"status":"%s","timestamp":"%s","origin":"%s","origin_id":"%s","radio":"%s","model":"%s","firmware_version":"%s",'
                 '"client_version":"zephcoretomqtt/1.1","repeat":"%s","stats":{"battery_mv":%d,"uptime_secs":%d,"debug_flags":%d,'
-                '"queue_len":%d,"noise_floor":%d,"tx_air_secs":%d,"rx_air_secs":%d,"recv_errors":%d}}') % (
+                '"queue_len":%d,"noise_floor":%d,"tx_air_secs":%d,"rx_air_secs":%d,"recv_errors":%d,'
+                '"packets_recv":%d,"packets_sent":%d}}') % (
             i["status"], ts, i["origin"], i["origin_id"], i["radio"], i["model"], i["firmware_version"],
             "on" if i["repeat"] else "off", i["battery_mv"], i["uptime_secs"], i["debug_flags"], i["queue_len"],
-            i["noise_floor"], i["tx_air_secs"], i["rx_air_secs"], i["recv_errors"])
+            i["noise_floor"], i["tx_air_secs"], i["rx_air_secs"], i["recv_errors"],
+            i["packets_recv"], i["packets_sent"])
 
     for c in loadobs("packet_json")["cases"]:
         i, e = c["input"], c["expect"]
