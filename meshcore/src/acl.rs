@@ -56,9 +56,14 @@ pub const ACL_TS_FILE_MAX: usize = 4 + MAX_CLIENTS * ACL_TS_RECORD_SIZE + 4;
 /// Magic of the timestamp sidecar.
 const ACL_TS_MAGIC: [u8; 4] = *b"EMT1";
 
-/// Size of one record of the marks file: public key, then the request and blank re-login
-/// marks and the last reply hash (little-endian `u32` each).
-pub const ACL_MARKS_RECORD_SIZE: usize = PUB_KEY_SIZE + 12;
+/// CLI replies remembered per client ([`ClientInfo::replies`]).
+pub const REPLY_MARKS: usize = 6;
+/// Size of one record of the marks file: public key, the request and blank re-login marks,
+/// then [`REPLY_MARKS`] reply marks as timestamp and hash (little-endian `u32` each).
+pub const ACL_MARKS_RECORD_SIZE: usize = PUB_KEY_SIZE + 8 + REPLY_MARKS * 8;
+/// Size of one record of the first marks format (`EMM1`): public key, request and blank
+/// re-login marks, one reply hash. Still read.
+const ACL_MARKS_V1_RECORD_SIZE: usize = PUB_KEY_SIZE + 12;
 /// Largest role trailer the marks file carries (see [`ClientAcl::save_marks`]).
 pub const ACL_MARKS_TRAILER_MAX: usize = 128;
 /// Size of the largest marks file (magic, trailer length and trailer, `MAX_CLIENTS` records,
@@ -66,7 +71,9 @@ pub const ACL_MARKS_TRAILER_MAX: usize = 128;
 pub const ACL_MARKS_FILE_MAX: usize =
     4 + 2 + ACL_MARKS_TRAILER_MAX + MAX_CLIENTS * ACL_MARKS_RECORD_SIZE + 4;
 /// Magic of the marks file.
-const ACL_MARKS_MAGIC: [u8; 4] = *b"EMM1";
+const ACL_MARKS_MAGIC: [u8; 4] = *b"EMM2";
+/// Magic of the first marks format, still read (see [`ClientAcl::load_marks`]).
+const ACL_MARKS_V1_MAGIC: [u8; 4] = *b"EMM1";
 
 /// How far behind the trusted clock an admin timestamp may be.
 pub const REPLAY_WINDOW_SECS: u32 = 3600;
@@ -124,6 +131,18 @@ pub struct SensorExtra {
     pub prev_telem: [u8; 14],
 }
 
+/// A CLI reply the node sent a client: its timestamp (the node's clock) and a hash of its
+/// plaintext (the role chooses the hash). A hash of 0 marks an empty slot; a timestamp of 0 means
+/// the time is unknown (a mark read from the first marks format), and such a mark matches on the
+/// hash alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMark {
+    /// The reply's timestamp, 0 for unknown.
+    pub ts: u32,
+    /// The hash of the reply's plaintext, 0 for an empty slot.
+    pub hash: u32,
+}
+
 /// Union-member state of a client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientExtra {
@@ -158,10 +177,12 @@ pub struct ClientInfo {
     /// Last blank (password-less) re-login timestamp accepted, by the client's clock
     /// (transient). A recorded blank re-login cannot be replayed past it.
     pub last_blank_timestamp: u32,
-    /// A hash of the newest CLI reply this node sent the client (its plaintext; the role
-    /// chooses the hash, 0 for none; transient). A CLI text with this hash is that reply sent
-    /// back, even once the role's own memory of replies has moved on.
-    pub last_reply_hash: u32,
+    /// The newest CLI replies this node sent the client that the client's
+    /// [`last_timestamp`](Self::last_timestamp) has not yet passed (transient; see
+    /// [`note_reply`](Self::note_reply)). A CLI text or request with the timestamp and hash of
+    /// one of them is that reply sent back, even once the role's own memory of replies has moved
+    /// on.
+    pub replies: [ReplyMark; REPLY_MARKS],
     /// Role-specific state.
     pub extra: ClientExtra,
 }
@@ -193,7 +214,7 @@ impl Default for ClientInfo {
             last_activity: 0,
             last_req_timestamp: 0,
             last_blank_timestamp: 0,
-            last_reply_hash: 0,
+            replies: [ReplyMark::default(); REPLY_MARKS],
             extra: ClientExtra::default(),
         }
     }
@@ -220,6 +241,58 @@ impl ClientInfo {
     /// Whether the role is admin.
     pub const fn is_admin(&self) -> bool {
         self.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_ADMIN
+    }
+
+    /// Raises [`last_timestamp`](Self::last_timestamp) to `ts` (never lowers it) and forgets the
+    /// replies older than it: a reply sent back with such a timestamp is already refused as
+    /// older than the client's last message.
+    pub fn advance_timestamp(&mut self, ts: u32) {
+        self.last_timestamp = self.last_timestamp.max(ts);
+        let last = self.last_timestamp;
+        for m in &mut self.replies {
+            if m.ts != 0 && m.ts < last {
+                *m = ReplyMark::default();
+            }
+        }
+    }
+
+    /// Remembers a CLI reply sent at `ts` with plaintext hash `hash` (0 is ignored). With every
+    /// slot taken the oldest mark is dropped, and `last_timestamp` is raised to its timestamp:
+    /// that reply sent back is then refused (or taken as a retry, which runs nothing) as no
+    /// newer than the client's last message. A client whose clock runs more than that behind
+    /// this node's waits until its clock passes it. Returns the dropped mark.
+    pub fn note_reply(&mut self, ts: u32, hash: u32) -> Option<ReplyMark> {
+        if hash == 0 {
+            return None;
+        }
+        let mark = ReplyMark { ts, hash };
+        if let Some(m) = self.replies.iter_mut().find(|m| m.hash == 0) {
+            *m = mark;
+            return None;
+        }
+        // Every slot is taken: drop the oldest (an unknown time counts as oldest).
+        let (i, old) = self
+            .replies
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by_key(|(_, m)| m.ts)?;
+        self.replies[i] = ReplyMark::default();
+        self.advance_timestamp(old.ts);
+        if let Some(m) = self.replies.iter_mut().find(|m| m.hash == 0) {
+            *m = mark;
+        }
+        Some(old)
+    }
+
+    /// Whether a message with timestamp `ts` and plaintext hash `hash` is one of the remembered
+    /// replies (a mark of unknown time matches on the hash alone).
+    pub fn is_reply(&self, ts: u32, hash: u32) -> bool {
+        hash != 0
+            && self
+                .replies
+                .iter()
+                .any(|m| m.hash == hash && (m.ts == ts || m.ts == 0))
     }
 
     /// Serialises the persisted fields into `r` in place (no intermediate copy of the secret).
@@ -380,7 +453,7 @@ impl<const N: usize> ClientAcl<N> {
             let (key, ts) = rec.split_at(PUB_KEY_SIZE);
             let ts = u32::from_le_bytes([ts[0], ts[1], ts[2], ts[3]]);
             if let Some(c) = self.clients.iter_mut().find(|c| c.id.pub_key == key) {
-                c.last_timestamp = c.last_timestamp.max(ts);
+                c.advance_timestamp(ts);
                 c.last_req_timestamp = c.last_req_timestamp.max(ts);
                 applied += 1;
             }
@@ -388,11 +461,15 @@ impl<const N: usize> ClientAcl<N> {
         applied
     }
 
-    /// Writes the marks file into `out` and returns its length: the magic `EMM1`, the
+    /// Writes the marks file into `out` and returns its length: the magic `EMM2`, the
     /// little-endian `u16` length of `trailer` and `trailer` (the role's own state, at most
     /// [`ACL_MARKS_TRAILER_MAX`] bytes), then a record (32-byte public key, request and blank
-    /// re-login marks, last reply hash) for each entry with non-zero permissions that `filter` accepts
-    /// and a non-zero mark, then the FNV-1a checksum of everything before it.
+    /// re-login marks, then the [`REPLY_MARKS`] reply marks as timestamp and hash) for each entry
+    /// with non-zero permissions that `filter` accepts and any non-zero mark, then the FNV-1a
+    /// checksum of everything before it.
+    ///
+    /// An image that knows only `EMM1` ignores this file whole (its magic differs): it keeps the
+    /// marks of the timestamp sidecar, which is unchanged.
     ///
     /// # Errors
     ///
@@ -414,12 +491,13 @@ impl<const N: usize> ClientAcl<N> {
         dst[6..].copy_from_slice(trailer);
         let mut pos = head;
         for c in &self.clients {
-            let marks = [
-                c.last_req_timestamp,
-                c.last_blank_timestamp,
-                c.last_reply_hash,
-            ];
-            if c.permissions == 0 || marks == [0; 3] || !filter(c) {
+            let mut marks = [0u32; 2 + 2 * REPLY_MARKS];
+            marks[0] = c.last_req_timestamp;
+            marks[1] = c.last_blank_timestamp;
+            for (d, m) in marks[2..].as_chunks_mut::<2>().0.iter_mut().zip(&c.replies) {
+                *d = [m.ts, m.hash];
+            }
+            if c.permissions == 0 || marks.iter().all(|&m| m == 0) || !filter(c) {
                 continue;
             }
             let dst = out
@@ -444,31 +522,57 @@ impl<const N: usize> ClientAcl<N> {
     }
 
     /// Applies a marks file: each entry whose key is in the table gets the larger of each mark
-    /// and the stored one, and the stored reply hash if it has none. Returns the role trailer, or `None` (nothing applied) for a file that
-    /// is damaged (wrong magic, length or checksum).
+    /// and the stored one, and the stored reply marks if it has none (then those its
+    /// `last_timestamp` has passed are dropped). Returns the role trailer, or `None` (nothing
+    /// applied) for a file that is damaged (wrong magic, length or checksum).
+    ///
+    /// The first format (`EMM1`, one reply hash per record) is read too: its hash becomes a
+    /// reply mark of unknown time, which matches on the hash alone until it is pushed out.
     pub fn load_marks<'d>(&mut self, data: &'d [u8]) -> Option<&'d [u8]> {
         let body_len = data.len().checked_sub(4)?;
         let (body, sum) = data.split_at(body_len);
-        if !body.starts_with(&ACL_MARKS_MAGIC) || sum != fnv1a(body).to_le_bytes() {
+        let v1 = body.starts_with(&ACL_MARKS_V1_MAGIC);
+        if !(v1 || body.starts_with(&ACL_MARKS_MAGIC)) || sum != fnv1a(body).to_le_bytes() {
             return None;
         }
         let tlen = usize::from(u16::from_le_bytes([*body.get(4)?, *body.get(5)?]));
         let trailer = body.get(6..6 + tlen)?;
         let records = &body[6 + tlen..];
-        if tlen > ACL_MARKS_TRAILER_MAX || !records.len().is_multiple_of(ACL_MARKS_RECORD_SIZE) {
+        let size = if v1 {
+            ACL_MARKS_V1_RECORD_SIZE
+        } else {
+            ACL_MARKS_RECORD_SIZE
+        };
+        if tlen > ACL_MARKS_TRAILER_MAX || !records.len().is_multiple_of(size) {
             return None;
         }
         let le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        for rec in records.as_chunks::<ACL_MARKS_RECORD_SIZE>().0 {
+        for rec in records.chunks_exact(size) {
             let (key, m) = rec.split_at(PUB_KEY_SIZE);
-            if let Some(c) = self.clients.iter_mut().find(|c| c.id.pub_key == key) {
-                c.last_req_timestamp = c.last_req_timestamp.max(le(&m[0..4]));
-                c.last_blank_timestamp = c.last_blank_timestamp.max(le(&m[4..8]));
-                // A hash, not a time: the stored one is taken unless RAM already has one.
-                if c.last_reply_hash == 0 {
-                    c.last_reply_hash = le(&m[8..12]);
+            let Some(c) = self.clients.iter_mut().find(|c| c.id.pub_key == key) else {
+                continue;
+            };
+            c.last_req_timestamp = c.last_req_timestamp.max(le(&m[0..4]));
+            c.last_blank_timestamp = c.last_blank_timestamp.max(le(&m[4..8]));
+            // Replies, not times: the stored ones are taken unless RAM already has some.
+            if c.replies.iter().any(|r| r.hash != 0) {
+                continue;
+            }
+            if v1 {
+                c.replies[0] = ReplyMark {
+                    ts: 0,
+                    hash: le(&m[8..12]),
+                };
+            } else {
+                for (r, s) in c.replies.iter_mut().zip(m[8..].as_chunks::<8>().0) {
+                    *r = ReplyMark {
+                        ts: le(&s[0..4]),
+                        hash: le(&s[4..8]),
+                    };
                 }
             }
+            let last = c.last_timestamp;
+            c.advance_timestamp(last);
         }
         Some(trailer)
     }
@@ -964,39 +1068,38 @@ mod tests {
             let c = acl.get_by_idx_mut(0).expect("c");
             c.last_req_timestamp = 600;
             c.last_blank_timestamp = 700;
-            c.last_reply_hash = 800;
+            c.note_reply(800, 0xA1);
+            c.note_reply(801, 0xA2);
         }
-        acl.get_by_idx_mut(2).expect("c").last_reply_hash = 9;
+        acl.get_by_idx_mut(2).expect("c").note_reply(90, 9);
         let mut buf = [0u8; ACL_MARKS_FILE_MAX];
         let n = acl.save_marks(&mut buf, b"role", |_| true).expect("save");
-        assert_eq!(&buf[..4], b"EMM1");
+        assert_eq!(&buf[..4], b"EMM2");
         assert_eq!(n, 6 + 4 + 2 * ACL_MARKS_RECORD_SIZE + 4); // idx 1 has no mark
         let mut acl2 = ClientAcl::<4>::new();
         for n in [1u8, 3] {
             assert!(acl2.apply_permissions(&me, &peer(n).pub_key, PERM_ACL_ADMIN));
         }
         acl2.get_by_idx_mut(0).expect("c").last_blank_timestamp = 5_000; // newer: kept
+        // The timestamp sidecar was applied first: replies it has passed are dropped.
+        acl2.get_by_idx_mut(1).expect("c").last_timestamp = 91;
         assert_eq!(acl2.load_marks(&buf[..n]), Some(&b"role"[..]));
         let c = acl2.get_client(&peer(1).pub_key).expect("c");
-        assert_eq!(
-            (
-                c.last_req_timestamp,
-                c.last_blank_timestamp,
-                c.last_reply_hash
-            ),
-            (600, 5_000, 800)
-        );
-        assert_eq!(
-            acl2.get_client(&peer(3).pub_key)
-                .expect("c")
-                .last_reply_hash,
-            9
-        );
+        assert_eq!((c.last_req_timestamp, c.last_blank_timestamp), (600, 5_000));
+        assert!(c.is_reply(800, 0xA1) && c.is_reply(801, 0xA2));
+        assert!(!c.is_reply(801, 0xA1), "the timestamp must match too");
+        let c3 = acl2.get_client(&peer(3).pub_key).expect("c");
+        assert_eq!(c3.replies, [ReplyMark::default(); REPLY_MARKS]);
         // Damage, a short file, a trailer over the limit and a small buffer.
         let mut bad = buf[..n].to_vec();
         bad[12] ^= 1;
         assert_eq!(acl2.load_marks(&bad), None);
         assert_eq!(acl2.load_marks(&buf[..3]), None);
+        let mut magic = buf[..n].to_vec();
+        magic[3] = b'9';
+        let sum = fnv1a(&magic[..n - 4]).to_le_bytes();
+        magic[n - 4..].copy_from_slice(&sum);
+        assert_eq!(acl2.load_marks(&magic), None, "unknown version");
         assert_eq!(
             acl.save_marks(&mut buf, &[0; ACL_MARKS_TRAILER_MAX + 1], |_| true),
             Err(AclError::BufferTooSmall)
@@ -1013,6 +1116,123 @@ mod tests {
             ClientAcl::<1>::new().load_marks(&buf[..m]),
             Some(&b"xy"[..])
         );
+    }
+
+    /// The first marks format, written by an earlier image: request and blank re-login marks
+    /// and one reply hash per record.
+    #[test]
+    fn marks_file_v1_is_still_read() {
+        let me = me();
+        let mut file = std::vec::Vec::new();
+        file.extend_from_slice(b"EMM1");
+        file.extend_from_slice(&2u16.to_le_bytes());
+        file.extend_from_slice(b"tr");
+        file.extend_from_slice(&peer(1).pub_key);
+        for m in [600u32, 700, 0xBEEF] {
+            file.extend_from_slice(&m.to_le_bytes());
+        }
+        let sum = fnv1a(&file).to_le_bytes();
+        file.extend_from_slice(&sum);
+        let mut acl = ClientAcl::<2>::new();
+        assert!(acl.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
+        acl.get_by_idx_mut(0).expect("c").last_timestamp = 5_000;
+        assert_eq!(acl.load_marks(&file), Some(&b"tr"[..]));
+        let c = acl.get_by_idx_mut(0).expect("c");
+        assert_eq!((c.last_req_timestamp, c.last_blank_timestamp), (600, 700));
+        // Its time is unknown: it matches on the hash alone, and outlives timestamp advances.
+        assert!(c.is_reply(1, 0xBEEF) && c.is_reply(9_999, 0xBEEF));
+        c.advance_timestamp(6_000);
+        assert!(c.is_reply(1, 0xBEEF));
+        // It is the first to be pushed out, and raises no timestamp then.
+        for t in 0..REPLY_MARKS as u32 - 1 {
+            assert_eq!(c.note_reply(7_000 + t, 1 + t), None);
+        }
+        assert_eq!(
+            c.note_reply(8_000, 0x55),
+            Some(ReplyMark {
+                ts: 0,
+                hash: 0xBEEF
+            })
+        );
+        assert_eq!(c.last_timestamp, 6_000);
+        assert!(!c.is_reply(1, 0xBEEF));
+        // A v1 record length that does not divide is damage.
+        let mut bad = file[..file.len() - 4].to_vec();
+        bad.push(0);
+        let sum = fnv1a(&bad).to_le_bytes();
+        bad.extend_from_slice(&sum);
+        assert_eq!(acl.load_marks(&bad), None);
+    }
+
+    #[test]
+    fn reply_ring_follows_the_client_timestamp() {
+        let mut c = ClientInfo::default();
+        assert!(!c.is_reply(0, 0), "an empty slot matches nothing");
+        assert_eq!(c.note_reply(10, 0), None, "hash 0 is ignored");
+        assert!(c.replies.iter().all(|m| m.hash == 0));
+        for t in 0..REPLY_MARKS as u32 {
+            assert_eq!(c.note_reply(100 + t, 0x10 + t), None);
+        }
+        assert!(c.is_reply(100, 0x10) && c.is_reply(105, 0x15));
+        assert!(!c.is_reply(100, 0x11) && !c.is_reply(101, 0x10));
+        // The client's clock passes some of them: those are dropped, the rest kept.
+        c.advance_timestamp(103);
+        assert_eq!(c.last_timestamp, 103);
+        assert!(!c.is_reply(102, 0x12) && c.is_reply(103, 0x13) && c.is_reply(105, 0x15));
+        // Never lowered.
+        c.advance_timestamp(50);
+        assert_eq!(c.last_timestamp, 103);
+        // Room again: no eviction.
+        for t in 0..3 {
+            assert_eq!(c.note_reply(200 + t, 0x20 + t), None);
+        }
+        // Full: the oldest (103) is pushed out and becomes the client's last timestamp.
+        assert_eq!(
+            c.note_reply(300, 0x30),
+            Some(ReplyMark {
+                ts: 103,
+                hash: 0x13
+            })
+        );
+        assert_eq!(c.last_timestamp, 103);
+        assert_eq!(
+            c.note_reply(301, 0x31),
+            Some(ReplyMark {
+                ts: 104,
+                hash: 0x14
+            })
+        );
+        assert_eq!(c.last_timestamp, 104);
+        assert!(c.is_reply(301, 0x31) && c.is_reply(105, 0x15) && !c.is_reply(104, 0x14));
+        // Timestamps near the top of the range.
+        let mut d = ClientInfo::default();
+        d.note_reply(u32::MAX, 1);
+        d.advance_timestamp(u32::MAX);
+        assert!(
+            d.is_reply(u32::MAX, 1),
+            "a reply at the mark itself is kept"
+        );
+    }
+
+    #[test]
+    fn timestamp_sidecar_drops_passed_replies() {
+        let me = me();
+        let mut acl = ClientAcl::<2>::new();
+        assert!(acl.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
+        let c = acl.get_by_idx_mut(0).expect("c");
+        c.last_timestamp = 400;
+        c.note_reply(450, 7);
+        c.note_reply(550, 8);
+        let mut buf = [0u8; ACL_TS_FILE_MAX];
+        let n = acl.save_timestamps(&mut buf, |_| true).expect("save");
+        let mut acl2 = ClientAcl::<2>::new();
+        assert!(acl2.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
+        let c2 = acl2.get_by_idx_mut(0).expect("c");
+        c2.note_reply(350, 6);
+        c2.note_reply(450, 7);
+        assert_eq!(acl2.load_timestamps(&buf[..n]), 1);
+        let c2 = acl2.get_by_idx(0).expect("c");
+        assert!(!c2.is_reply(350, 6) && c2.is_reply(450, 7));
     }
 
     #[test]
