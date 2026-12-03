@@ -583,6 +583,13 @@ pub struct Dispatcher<R: Radio, const POOL: usize = 32> {
     total_air_time: u32,
     rx_air_time: u32,
     next_tx_time: u32,
+    /// `next_tx_time` is a live hold (ZephCore `tx_hold`): set with every write of the stamp,
+    /// cleared once the time is passed. Both gates hold only while it is set, so a stamp left
+    /// over from a deferral cannot hold again half a clock wrap (24.8 days) later.
+    tx_hold: bool,
+    /// When the hold was set: the hold is measured from here, so it ends even when no pass ran
+    /// between its time and a clock half a wrap later.
+    tx_hold_since: u32,
     cad_busy_start: Option<u32>,
     radio_nonrx_start: u32,
     prev_isrecv_mode: bool,
@@ -632,6 +639,8 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             total_air_time: 0,
             rx_air_time: 0,
             next_tx_time: 0,
+            tx_hold: false,
+            tx_hold_since: 0,
             cad_busy_start: None,
             radio_nonrx_start: 0,
             prev_isrecv_mode: false,
@@ -652,7 +661,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     /// Starts a blank dispatcher at `now` (`begin()`): fills the pool and reads the radio mode.
     pub fn start(&mut self, now: u32) {
         self.pool.init();
-        self.next_tx_time = now;
+        self.hold_tx_until(now, now);
         self.radio_nonrx_start = now;
         self.last_budget_update = now;
         self.prev_isrecv_mode = self.radio.is_in_recv_mode();
@@ -955,13 +964,14 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 let budget = self.budget().saturating_sub(t);
                 self.tx_budget_ms = Some(budget);
                 if let DutyCycle::AirtimeBudgetFactor(f) = h.duty_cycle() {
-                    self.next_tx_time = if budget < MIN_TX_BUDGET_RESERVE_MS {
+                    let until = if budget < MIN_TX_BUDGET_RESERVE_MS {
                         let duty = 1.0f32 / (1.0 + f);
                         let needed = MIN_TX_BUDGET_RESERVE_MS - budget;
                         now.wrapping_add((needed as f32 / duty) as u32)
                     } else {
                         now
                     };
+                    self.hold_tx_until(now, until);
                 }
                 self.radio.on_send_finished();
                 let p = self.pool.get(&of.h);
@@ -1138,6 +1148,11 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     fn check_send<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
         let now = env.ms.millis();
         self.send_retry_at = None;
+        // A hold ends when its time is reached, on any pass, so the stamp never ages into the
+        // wrong half of the 32-bit clock.
+        if !self.tx_held(now) {
+            self.tx_hold = false;
+        }
         let requeue = h.lbt_refusal() == LbtRefusal::Requeue;
         if self.pool.outbound_count(now) == 0 {
             if requeue {
@@ -1158,7 +1173,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 if budget < threshold {
                     let duty = 1.0f32 / (1.0 + f);
                     let needed = threshold - budget;
-                    self.next_tx_time = now.wrapping_add((needed as f32 / duty) as u32);
+                    self.hold_tx_until(now, now.wrapping_add((needed as f32 / duty) as u32));
                     self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
                     return;
                 }
@@ -1178,7 +1193,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 return;
             }
         } else {
-            if !has_passed(now, self.next_tx_time) {
+            if self.tx_held(now) {
                 self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
                 return;
             }
@@ -1261,6 +1276,22 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         }
     }
 
+    /// Holds every transmit until `until` (strictly after it), from `now`. The only writer of
+    /// `next_tx_time` after [`start`](Self::start).
+    fn hold_tx_until(&mut self, now: u32, until: u32) {
+        self.next_tx_time = until;
+        self.tx_hold = true;
+        self.tx_hold_since = now;
+    }
+
+    /// Whether the hold is live at `now`: set, and `next_tx_time` not yet strictly passed,
+    /// counted from when it was set (so a stale stamp never holds again).
+    fn tx_held(&self, now: u32) -> bool {
+        self.tx_hold
+            && now.wrapping_sub(self.tx_hold_since)
+                <= self.next_tx_time.wrapping_sub(self.tx_hold_since)
+    }
+
     /// The channel is busy. Returns true to force the TX after the CAD limit, false to retry.
     fn channel_busy<H: DispatchHandler>(
         &mut self,
@@ -1269,7 +1300,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         now: u32,
         zephcore: bool,
     ) -> bool {
-        if zephcore && !has_passed(now, self.next_tx_time) {
+        if zephcore && self.tx_held(now) {
             self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
             return false;
         }
@@ -1282,7 +1313,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             true
         } else {
             let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
-            self.next_tx_time = now.wrapping_add(retry);
+            self.hold_tx_until(now, now.wrapping_add(retry));
             self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
             false
         }
@@ -1869,6 +1900,75 @@ mod tests {
         assert_eq!(f.radio().recoveries, 1);
         assert_eq!(f.radio().attempts, 1);
         assert_ne!(f.d.err_flags() & ERR_EVENT_CAD_TIMEOUT, 0);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// UNIT-DISPATCH-024: a transmit hold ends at its time and does not come back half a clock
+    /// wrap later.
+    #[test]
+    fn unit_dispatch_024_hold_does_not_return_after_24_8_days() {
+        // Never deferred: 24.9 days of uptime sends at once.
+        let mut f = zc(0);
+        f.set(100u32.wrapping_add(0x8000_0001));
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+
+        // A busy deferral holds until its time, then ends.
+        let mut g = zc(0);
+        g.radio().receiving = true;
+        let p = g.packet();
+        g.send(p, 0, 0);
+        g.poll(); // hold until 200
+        assert_eq!(g.radio().attempts, 0);
+        g.radio().receiving = false;
+        g.set(201);
+        g.poll();
+        assert_eq!(g.radio().attempts, 1);
+        g.complete();
+        // 24.9 days after that hold, the channel is busy once more: the TX is held for a CAD
+        // retry (a fresh hold), not by the stale stamp until the next radio event.
+        g.set(200u32.wrapping_add(0x8000_0001));
+        g.radio().receiving = true;
+        let p = g.packet();
+        g.send(p, 0, 0);
+        g.poll();
+        let t = g.now();
+        assert_eq!(g.last_wake, Wake::At(t + 100 + 1));
+        // And the busy-channel timeout still recovers the radio.
+        let start = t;
+        let mut now = t;
+        while now.wrapping_sub(start) <= 4_100 {
+            now = now.wrapping_add(100);
+            g.set(now);
+            g.poll();
+        }
+        assert_eq!(g.radio().recoveries, 1);
+        assert_eq!(g.radio().attempts, 2);
+        g.complete();
+        assert_eq!(g.free(), 32);
+    }
+
+    /// The upstream gate (`next_tx_time` before the busy check): after a send stamps the time,
+    /// a plain send on a clear channel half a clock wrap later is not held by the old stamp.
+    #[test]
+    fn upstream_gate_does_not_hold_on_a_stale_stamp() {
+        let mut f = Fx::new(UpHandler::default());
+        f.set(101);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete(); // the send stamps next_tx_time at 101
+        let later = 101u32.wrapping_add(0x8000_0001);
+        f.set(later);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2, "held by a 24.9-day-old stamp");
         f.complete();
         assert_eq!(f.free(), 32);
     }

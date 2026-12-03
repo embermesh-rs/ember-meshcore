@@ -62,6 +62,47 @@ pub fn is_blank(s: &[u8]) -> bool {
         .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
+/// The padding hint byte that ZephCore builds may add after a plain text's NUL.
+pub const TXT_PADDING_HINT: u8 = 0x5A;
+
+/// Whether a received text is its characters, then zero padding up to the end of the decrypted
+/// block (ZephCore `StrHelper::isTextThenPadding`).
+///
+/// Every byte before the first NUL must be printable (`0x20` and up, but not `0xFF`) or a tab,
+/// LF or CR, and every byte from that NUL to the end must be zero. With `plain_tail` (a
+/// [`TXT_TYPE_PLAIN`] text) the NUL may be followed by the extended attempt number (4 to 254),
+/// or by that number or zero and then [`TXT_PADDING_HINT`]; zeros after it.
+///
+/// A MAC forgery decrypts to random bytes, which this refuses before they can move a replay
+/// mark.
+pub fn is_text_then_padding(text: &[u8], plain_tail: bool) -> bool {
+    let len = text.len();
+    let mut i = 0;
+    while i < len && text[i] != 0 {
+        let c = text[i];
+        if c == 0xFF || (c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r')) {
+            return false;
+        }
+        i += 1;
+    }
+    if plain_tail && i + 1 < len {
+        let attempt = text[i + 1] >= 4 && text[i + 1] != 0xFF;
+        let hint = i + 2 < len && text[i + 2] == TXT_PADDING_HINT && (attempt || text[i + 1] == 0);
+        if hint {
+            i += 3; // the NUL, the attempt number or zero, the hint
+        } else if attempt {
+            i += 2; // the NUL and the attempt number
+        }
+    }
+    text.get(i..).is_none_or(is_zero_padding)
+}
+
+/// Whether every byte is zero: what follows a fixed-size field in a decrypted block is the
+/// cipher's padding (ZephCore `StrHelper::isZeroPadding`).
+pub fn is_zero_padding(p: &[u8]) -> bool {
+    p.iter().all(|&b| b == 0)
+}
+
 /// Trims a fixed-precision decimal in place: `"250.000"` becomes `"250"`, `"62.500"` `"62.5"`.
 ///
 /// No-op on text without a `.`. The NUL terminator is moved to the new end.
@@ -187,6 +228,46 @@ pub fn ftoa3(f: f32) -> String<FTOA_CAP> {
 mod tests {
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn text_then_padding_accepts_text_and_zeros_only() {
+        assert!(is_text_then_padding(b"", false));
+        assert!(is_text_then_padding(b"hello", false));
+        assert!(is_text_then_padding(b"hi\tthere\r\n\0\0\0", false));
+        assert!(is_text_then_padding(b"\0\0\0\0", false));
+        // A control character, 0xFF, or a non-zero byte after the NUL.
+        assert!(!is_text_then_padding(b"a\x01b", false));
+        assert!(!is_text_then_padding(b"a\xFF", false));
+        assert!(!is_text_then_padding(b"ab\0\0x\0", false));
+        // UTF-8 bytes (0x80..0xFE) are text.
+        assert!(is_text_then_padding("héllo\0\0".as_bytes(), false));
+    }
+
+    #[test]
+    fn text_then_padding_plain_tail_allows_attempt_and_hint() {
+        // The attempt number (4..=254) after the NUL, only for a plain text.
+        assert!(is_text_then_padding(b"hi\0\x05\0\0", true));
+        assert!(!is_text_then_padding(b"hi\0\x05\0\0", false));
+        // 1..=3 and 0xFF are no attempt number.
+        assert!(!is_text_then_padding(b"hi\0\x03\0", true));
+        assert!(!is_text_then_padding(b"hi\0\xFF\0", true));
+        // The hint after an attempt number or a zero.
+        assert!(is_text_then_padding(b"hi\0\x07\x5A\0\0", true));
+        assert!(is_text_then_padding(b"hi\0\0\x5A\0", true));
+        assert!(!is_text_then_padding(b"hi\0\x02\x5A\0", true));
+        // Anything after the hint must be zero.
+        assert!(!is_text_then_padding(b"hi\0\x07\x5A\x01", true));
+        // The tail at the very end of the block.
+        assert!(is_text_then_padding(b"hi\0\x09", true));
+        assert!(is_text_then_padding(b"hi\0\0\x5A", true));
+    }
+
+    #[test]
+    fn zero_padding() {
+        assert!(is_zero_padding(&[]));
+        assert!(is_zero_padding(&[0; 7]));
+        assert!(!is_zero_padding(&[0, 0, 1]));
+    }
 
     /// UNIT-STRING-001 (ZephCore catalog): zero, exact and short capacities.
     #[test]

@@ -56,6 +56,18 @@ pub const ACL_TS_FILE_MAX: usize = 4 + MAX_CLIENTS * ACL_TS_RECORD_SIZE + 4;
 /// Magic of the timestamp sidecar.
 const ACL_TS_MAGIC: [u8; 4] = *b"EMT1";
 
+/// Size of one record of the marks file: public key, then the request and blank re-login
+/// marks and the last reply hash (little-endian `u32` each).
+pub const ACL_MARKS_RECORD_SIZE: usize = PUB_KEY_SIZE + 12;
+/// Largest role trailer the marks file carries (see [`ClientAcl::save_marks`]).
+pub const ACL_MARKS_TRAILER_MAX: usize = 128;
+/// Size of the largest marks file (magic, trailer length and trailer, `MAX_CLIENTS` records,
+/// checksum).
+pub const ACL_MARKS_FILE_MAX: usize =
+    4 + 2 + ACL_MARKS_TRAILER_MAX + MAX_CLIENTS * ACL_MARKS_RECORD_SIZE + 4;
+/// Magic of the marks file.
+const ACL_MARKS_MAGIC: [u8; 4] = *b"EMM1";
+
 /// How far behind the trusted clock an admin timestamp may be.
 pub const REPLAY_WINDOW_SECS: u32 = 3600;
 
@@ -138,6 +150,18 @@ pub struct ClientInfo {
     pub last_timestamp: u32,
     /// Last activity, by our clock (transient).
     pub last_activity: u32,
+    /// Last request (REQ) timestamp seen, by the client's clock (transient). Requests keep their
+    /// own replay mark (ZephCore `last_req_timestamp`), so a forged request cannot move
+    /// [`last_timestamp`](Self::last_timestamp), the mark of login and CLI. A password login
+    /// resets it.
+    pub last_req_timestamp: u32,
+    /// Last blank (password-less) re-login timestamp accepted, by the client's clock
+    /// (transient). A recorded blank re-login cannot be replayed past it.
+    pub last_blank_timestamp: u32,
+    /// A hash of the newest CLI reply this node sent the client (its plaintext; the role
+    /// chooses the hash, 0 for none; transient). A CLI text with this hash is that reply sent
+    /// back, even once the role's own memory of replies has moved on.
+    pub last_reply_hash: u32,
     /// Role-specific state.
     pub extra: ClientExtra,
 }
@@ -167,6 +191,9 @@ impl Default for ClientInfo {
             shared_secret: [0; PUB_KEY_SIZE],
             last_timestamp: 0,
             last_activity: 0,
+            last_req_timestamp: 0,
+            last_blank_timestamp: 0,
+            last_reply_hash: 0,
             extra: ClientExtra::default(),
         }
     }
@@ -299,7 +326,8 @@ impl<const N: usize> ClientAcl<N> {
     /// record (32-byte public key, little-endian `u32` last timestamp) for each entry with
     /// non-zero permissions that `filter` accepts and whose timestamp is non-zero, then the
     /// FNV-1a checksum of everything before it. The ACL file itself is unchanged, so a
-    /// downgrade ignores the sidecar.
+    /// downgrade ignores the sidecar. The other marks are in the marks file
+    /// ([`save_marks`](Self::save_marks)), so an older image still reads this one.
     ///
     /// # Errors
     ///
@@ -332,8 +360,10 @@ impl<const N: usize> ClientAcl<N> {
     }
 
     /// Applies a timestamp sidecar: each entry whose key is in the table gets the larger of its
-    /// timestamp and the stored one. Entries for unknown keys are ignored; a file that is
-    /// damaged (wrong magic, length or checksum) is ignored whole. Returns the number applied.
+    /// timestamp and the stored one. The request mark is raised to it too, so a node without a
+    /// marks file still refuses a request older than the last login or command. Entries for
+    /// unknown keys are ignored; a file that is damaged (wrong magic, length or checksum) is
+    /// ignored whole. Returns the number applied.
     pub fn load_timestamps(&mut self, data: &[u8]) -> usize {
         let Some(body_len) = data.len().checked_sub(4) else {
             return 0;
@@ -351,10 +381,96 @@ impl<const N: usize> ClientAcl<N> {
             let ts = u32::from_le_bytes([ts[0], ts[1], ts[2], ts[3]]);
             if let Some(c) = self.clients.iter_mut().find(|c| c.id.pub_key == key) {
                 c.last_timestamp = c.last_timestamp.max(ts);
+                c.last_req_timestamp = c.last_req_timestamp.max(ts);
                 applied += 1;
             }
         }
         applied
+    }
+
+    /// Writes the marks file into `out` and returns its length: the magic `EMM1`, the
+    /// little-endian `u16` length of `trailer` and `trailer` (the role's own state, at most
+    /// [`ACL_MARKS_TRAILER_MAX`] bytes), then a record (32-byte public key, request and blank
+    /// re-login marks, last reply hash) for each entry with non-zero permissions that `filter` accepts
+    /// and a non-zero mark, then the FNV-1a checksum of everything before it.
+    ///
+    /// # Errors
+    ///
+    /// [`AclError::BufferTooSmall`] if `out` cannot hold the file or `trailer` is too long.
+    pub fn save_marks(
+        &self,
+        out: &mut [u8],
+        trailer: &[u8],
+        mut filter: impl FnMut(&ClientInfo) -> bool,
+    ) -> Result<usize, AclError> {
+        if trailer.len() > ACL_MARKS_TRAILER_MAX {
+            return Err(AclError::BufferTooSmall);
+        }
+        let head = 6 + trailer.len();
+        let dst = out.get_mut(..head).ok_or(AclError::BufferTooSmall)?;
+        dst[..4].copy_from_slice(&ACL_MARKS_MAGIC);
+        // Cannot truncate: at most ACL_MARKS_TRAILER_MAX.
+        dst[4..6].copy_from_slice(&(trailer.len() as u16).to_le_bytes());
+        dst[6..].copy_from_slice(trailer);
+        let mut pos = head;
+        for c in &self.clients {
+            let marks = [
+                c.last_req_timestamp,
+                c.last_blank_timestamp,
+                c.last_reply_hash,
+            ];
+            if c.permissions == 0 || marks == [0; 3] || !filter(c) {
+                continue;
+            }
+            let dst = out
+                .get_mut(pos..pos + ACL_MARKS_RECORD_SIZE)
+                .ok_or(AclError::BufferTooSmall)?;
+            dst[..PUB_KEY_SIZE].copy_from_slice(&c.id.pub_key);
+            for (d, m) in dst[PUB_KEY_SIZE..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(marks)
+            {
+                d.copy_from_slice(&m.to_le_bytes());
+            }
+            pos += ACL_MARKS_RECORD_SIZE;
+        }
+        let sum = fnv1a(&out[..pos]).to_le_bytes();
+        out.get_mut(pos..pos + 4)
+            .ok_or(AclError::BufferTooSmall)?
+            .copy_from_slice(&sum);
+        Ok(pos + 4)
+    }
+
+    /// Applies a marks file: each entry whose key is in the table gets the larger of each mark
+    /// and the stored one, and the stored reply hash if it has none. Returns the role trailer, or `None` (nothing applied) for a file that
+    /// is damaged (wrong magic, length or checksum).
+    pub fn load_marks<'d>(&mut self, data: &'d [u8]) -> Option<&'d [u8]> {
+        let body_len = data.len().checked_sub(4)?;
+        let (body, sum) = data.split_at(body_len);
+        if !body.starts_with(&ACL_MARKS_MAGIC) || sum != fnv1a(body).to_le_bytes() {
+            return None;
+        }
+        let tlen = usize::from(u16::from_le_bytes([*body.get(4)?, *body.get(5)?]));
+        let trailer = body.get(6..6 + tlen)?;
+        let records = &body[6 + tlen..];
+        if tlen > ACL_MARKS_TRAILER_MAX || !records.len().is_multiple_of(ACL_MARKS_RECORD_SIZE) {
+            return None;
+        }
+        let le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        for rec in records.as_chunks::<ACL_MARKS_RECORD_SIZE>().0 {
+            let (key, m) = rec.split_at(PUB_KEY_SIZE);
+            if let Some(c) = self.clients.iter_mut().find(|c| c.id.pub_key == key) {
+                c.last_req_timestamp = c.last_req_timestamp.max(le(&m[0..4]));
+                c.last_blank_timestamp = c.last_blank_timestamp.max(le(&m[4..8]));
+                // A hash, not a time: the stored one is taken unless RAM already has one.
+                if c.last_reply_hash == 0 {
+                    c.last_reply_hash = le(&m[8..12]);
+                }
+            }
+        }
+        Some(trailer)
     }
 
     /// Removes all clients.
@@ -744,6 +860,7 @@ mod tests {
         acl.get_by_idx_mut(2).expect("c").last_timestamp = 900;
         let mut buf = [0u8; ACL_TS_FILE_MAX];
         let n = acl.save_timestamps(&mut buf, |_| true).expect("save");
+        assert_eq!(&buf[..4], b"EMT1", "unchanged, so an older image reads it");
         assert_eq!(n, 4 + 2 * ACL_TS_RECORD_SIZE + 4); // idx 1 has ts 0: skipped
         // A reloaded table (timestamps 0), with a stale entry gone and a newer RAM value kept.
         let mut acl2 = ClientAcl::<4>::new();
@@ -761,6 +878,13 @@ mod tests {
         assert_eq!(
             acl2.get_client(&peer(3).pub_key).expect("c").last_timestamp,
             2_000
+        );
+        // The request mark starts at the stored mark too (raised, never lowered).
+        assert_eq!(
+            acl2.get_client(&peer(1).pub_key)
+                .expect("c")
+                .last_req_timestamp,
+            500
         );
         assert_eq!(
             acl2.get_client(&peer(4).pub_key).expect("c").last_timestamp,
@@ -813,6 +937,82 @@ mod tests {
         let mut empty = ACL_TS_MAGIC.to_vec();
         empty.extend_from_slice(&fnv1a(&ACL_TS_MAGIC).to_le_bytes());
         assert_eq!(load(&empty), (0, 0));
+    }
+
+    /// `setperm` with a small-order key is refused (ZephCore 1.18.3 `applyPermissions`): its
+    /// ECDH secret would be all zero.
+    #[test]
+    fn small_order_keys_get_no_permissions() {
+        let me = me();
+        let mut acl = ClientAcl::<2>::new();
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        for k in [[0u8; 32], one] {
+            assert!(!acl.apply_permissions(&me, &k, PERM_ACL_ADMIN));
+        }
+        assert!(acl.is_empty());
+    }
+
+    #[test]
+    fn marks_file_round_trips_with_its_trailer() {
+        let me = me();
+        let mut acl = ClientAcl::<4>::new();
+        for n in 1..=3 {
+            assert!(acl.apply_permissions(&me, &peer(n).pub_key, PERM_ACL_ADMIN));
+        }
+        {
+            let c = acl.get_by_idx_mut(0).expect("c");
+            c.last_req_timestamp = 600;
+            c.last_blank_timestamp = 700;
+            c.last_reply_hash = 800;
+        }
+        acl.get_by_idx_mut(2).expect("c").last_reply_hash = 9;
+        let mut buf = [0u8; ACL_MARKS_FILE_MAX];
+        let n = acl.save_marks(&mut buf, b"role", |_| true).expect("save");
+        assert_eq!(&buf[..4], b"EMM1");
+        assert_eq!(n, 6 + 4 + 2 * ACL_MARKS_RECORD_SIZE + 4); // idx 1 has no mark
+        let mut acl2 = ClientAcl::<4>::new();
+        for n in [1u8, 3] {
+            assert!(acl2.apply_permissions(&me, &peer(n).pub_key, PERM_ACL_ADMIN));
+        }
+        acl2.get_by_idx_mut(0).expect("c").last_blank_timestamp = 5_000; // newer: kept
+        assert_eq!(acl2.load_marks(&buf[..n]), Some(&b"role"[..]));
+        let c = acl2.get_client(&peer(1).pub_key).expect("c");
+        assert_eq!(
+            (
+                c.last_req_timestamp,
+                c.last_blank_timestamp,
+                c.last_reply_hash
+            ),
+            (600, 5_000, 800)
+        );
+        assert_eq!(
+            acl2.get_client(&peer(3).pub_key)
+                .expect("c")
+                .last_reply_hash,
+            9
+        );
+        // Damage, a short file, a trailer over the limit and a small buffer.
+        let mut bad = buf[..n].to_vec();
+        bad[12] ^= 1;
+        assert_eq!(acl2.load_marks(&bad), None);
+        assert_eq!(acl2.load_marks(&buf[..3]), None);
+        assert_eq!(
+            acl.save_marks(&mut buf, &[0; ACL_MARKS_TRAILER_MAX + 1], |_| true),
+            Err(AclError::BufferTooSmall)
+        );
+        assert_eq!(
+            acl.save_marks(&mut buf[..n - 1], b"role", |_| true),
+            Err(AclError::BufferTooSmall)
+        );
+        // An empty table still carries the trailer.
+        let m = ClientAcl::<1>::new()
+            .save_marks(&mut buf, b"xy", |_| true)
+            .expect("save");
+        assert_eq!(
+            ClientAcl::<1>::new().load_marks(&buf[..m]),
+            Some(&b"xy"[..])
+        );
     }
 
     #[test]

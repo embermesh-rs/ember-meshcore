@@ -65,6 +65,16 @@ impl Identity {
         key.verify_strict(msg, &Signature::from_bytes(sig)).is_ok()
     }
 
+    /// Whether the key decodes to a point of order 1, 2, 4 or 8 (the all-zero key among them),
+    /// in any encoding (ZephCore `Identity::isSmallOrder`). Such a key cannot sign under
+    /// [`verify`](Self::verify) and gives an all-zero ECDH secret, so ZephCore refuses it as a
+    /// peer at the command level. A key that is not a curve point is not small-order.
+    pub fn is_small_order(&self) -> bool {
+        CompressedEdwardsY(self.pub_key)
+            .decompress()
+            .is_some_and(|p| p.is_small_order())
+    }
+
     /// Returns whether `hash` equals the first `hash.len()` bytes of the public key.
     ///
     /// An empty `hash` matches (as upstream's zero-length `memcmp`); one longer than the key
@@ -742,6 +752,26 @@ mod tests {
             hex("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
         sig[..32].copy_from_slice(&non_canonical_one);
         assert!(!id.verify(&sig, b"anything"));
+    }
+
+    #[test]
+    fn small_order_keys_are_recognised() {
+        let mut one = [0u8; 32];
+        one[0] = 1; // the identity point
+        let non_canonical_one: [u8; 32] =
+            hex("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+        let mut minus_one = [0xFFu8; 32];
+        minus_one[0] = 0xEC;
+        minus_one[31] = 0x7F; // y = p - 1: order 2
+        for k in [[0u8; 32], one, non_canonical_one, minus_one] {
+            assert!(Identity::new(k).is_small_order(), "{k:02x?}");
+        }
+        // An honest key, and a key that is not a curve point, are not small-order.
+        let honest = LocalIdentity::from_seed(&hex(RFC8032[0].0));
+        assert!(!honest.identity().is_small_order());
+        let mut off = [0u8; 32];
+        off[0] = 2;
+        assert!(!Identity::new(off).is_small_order());
     }
 
     /// A small-order R under an honest key is refused before the equation is checked.
