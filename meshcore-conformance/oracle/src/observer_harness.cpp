@@ -244,7 +244,8 @@ int mcx_zc_obs_status_json(const mcx_obs_status *s, char *out, size_t cap) {
   struct MeshcoreStatusJson sj = {s->status,       s->epoch,       s->origin,      s->origin_id,
                                   s->radio,        s->model,       s->firmware_version, s->battery_mv,
                                   s->uptime_secs,  s->debug_flags, s->queue_len,   s->noise_floor,
-                                  s->tx_air_secs,  s->rx_air_secs, s->recv_errors, s->repeat != 0};
+                                  s->tx_air_secs,  s->rx_air_secs, s->recv_errors, s->packets_recv,
+                                  s->packets_sent, s->repeat != 0};
   return meshcore_build_status_json(out, cap, &sj);
 }
 

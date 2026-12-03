@@ -27,7 +27,7 @@ Ed25519 keys/signatures (scalars < 2^255), advert messages, packet wire bytes an
 | Tag | What | Pinned at |
 |---|---|---|
 | `upstream` | MeshCore `src/Packet.cpp`, `Identity.cpp`, `Utils.cpp`, `lib/ed25519` (orlp: keygen, sign, ECDH), verify = rweather `Ed25519::verify` | git `81dbae592ffad40b4212bc0b37e82b38da08f4bc` (tag `companion-v1.18.0`), the commit CI checks out. The oracle files of that commit are byte-for-byte those of the earlier pin `75b04ef0` (the commits between them touch no oracle source), so no case changed when the pin moved. |
-| `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `da3513aa6d088b7b9fbe5e42e35cffdb289d0d50` |
+| `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `c6e4958c49d5961e6d135f6e846e88f93587c18d` (1.18.3-zephcore) |
 | (library) | real rweather Crypto 0.4.0 (SHA256, SHA512, AES128, Ed25519) | vendored, commit `61e84b22...`; see `meshcore-conformance/oracle/third_party/README.md` |
 
 Each file's header records the git heads and a `sources_sha256` over the compiled source files. The

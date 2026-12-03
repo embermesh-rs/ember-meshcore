@@ -371,6 +371,8 @@ struct Sj {
     tx_air: u32,
     rx_air: u32,
     errs: u32,
+    pkts_recv: u32,
+    pkts_sent: u32,
     repeat: bool,
     cap: usize,
 }
@@ -393,6 +395,8 @@ impl Sj {
             tx_air: 0,
             rx_air: 0,
             errs: 0,
+            pkts_recv: 0,
+            pkts_sent: 0,
             repeat: false,
             cap: 1024,
         }
@@ -415,6 +419,8 @@ impl Sj {
                 tx_air_secs: self.tx_air,
                 rx_air_secs: self.rx_air,
                 recv_errors: self.errs,
+                packets_recv: self.pkts_recv,
+                packets_sent: self.pkts_sent,
                 repeat: self.repeat,
             },
             self.cap,
@@ -431,7 +437,8 @@ impl Sj {
                 "uptime_secs": self.uptime, "debug_flags": self.debug_flags,
                 "queue_len": self.queue_len, "noise_floor": self.noise,
                 "tx_air_secs": self.tx_air, "rx_air_secs": self.rx_air,
-                "recv_errors": self.errs, "repeat": self.repeat, "cap": self.cap,
+                "recv_errors": self.errs, "packets_recv": self.pkts_recv,
+                "packets_sent": self.pkts_sent, "repeat": self.repeat, "cap": self.cap,
             }),
             json!({"ret": ret, "json": txt(&bytes), "json_hex": hex(&bytes)}),
             note,
@@ -525,11 +532,13 @@ pub fn status_json_cases() -> Vec<Value> {
         s.queue_len = 2;
         s.tx_air = 61;
         s.rx_air = 254;
+        s.pkts_recv = 310;
+        s.pkts_sent = 42;
         s.add(
             &mut out,
             &mut n,
             Some(
-                "non-zero stats (the observer sends zeros; the repeater uplink reuses the builder)",
+                "non-zero stats (the observer sends zeros for most; the repeater uplink reuses the builder)",
             ),
         );
     }
@@ -554,6 +563,8 @@ pub fn status_json_cases() -> Vec<Value> {
                 tx_air_secs: 0,
                 rx_air_secs: 0,
                 recv_errors: 0,
+                packets_recv: 0,
+                packets_sent: 0,
                 repeat: false,
             },
             4096,

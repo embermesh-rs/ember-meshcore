@@ -50,6 +50,11 @@ extern "C" void gps_format_diagnostics(char *out, size_t n) { snprintf(out, n, "
 extern "C" void gps_set_standby_max_sec(uint32_t) {}
 extern "C" void gps_set_poll_interval_sec(uint32_t) {}
 extern "C" uint32_t gps_get_poll_interval_sec(void) { return CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC; }
+// ZephCore 1.18.3 `gps` commands: no receiver on this board model.
+extern "C" int gps_start_once(void) { return GPS_ONCE_UNAVAILABLE; }
+extern "C" void gps_get_fix_stats(struct gps_fix_stats *s) { memset(s, 0, sizeof *s); }
+extern "C" void gps_set_first_fix_timeout_sec(uint32_t) {}
+extern "C" uint32_t gps_get_first_fix_timeout_sec(void) { return 0; }
 extern "C" void gps_get_state_info(struct gps_state_info *i) { memset(i, 0, sizeof *i); }
 extern "C" bool gps_get_last_known_position(struct gps_position *p) {
   memset(p, 0, sizeof *p);

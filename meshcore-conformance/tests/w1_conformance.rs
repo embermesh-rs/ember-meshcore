@@ -243,207 +243,64 @@ const ALLOW: &[Allow] = &[
     Allow {
         name: "VERIFY_STRICT_SMALL_ORDER",
         reason: "Intentional: verify_strict rejects small-order (torsion) A or R. All \
-                 entries have a small-order A (checked independently: [8]A = identity). Monocypher \
-                 (cofactored) accepts many; rweather accepts some (incl. non-canonical encodings). \
-                 Includes oracle signatures under A = identity (imported scalar 0 or L).",
+                 entries have a small-order A (checked independently: [8]A = identity). rweather \
+                 (upstream) accepts some (incl. non-canonical encodings); ZephCore refuses them since \
+                 1.18.3 (`Identity::isSmallOrder`). Includes oracle signatures under A = identity \
+                 (imported scalar 0 or L).",
         entries: &[
-            ("identity/verify/020-A-identity-Ridentity-S0", "valid"),
-            (
-                "identity/verify/021-A-identity-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            ("identity/verify/022-A-identity-RequalsA-S0", "valid"),
-            (
-                "identity/verify/023-A-identity-Rnoncanon-identity-S0",
-                "valid",
-            ),
-            (
-                "identity/verify/024-A-identity-Ridentity-xsign-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/025-A-identity-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/026-A-identity-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/027-A-identity-xsign-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            ("identity/verify/028-A-order2-Ridentity-S0", "valid"),
-            ("identity/verify/029-A-order2-Rorder2-S0", "valid"),
-            ("identity/verify/030-A-order2-RequalsA-S0", "valid"),
-            (
-                "identity/verify/031-A-order2-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/032-A-order2-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/033-A-order2-xsign-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/034-A-order4-y0-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/035-A-order4-y0-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/036-A-order4-y0-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/037-A-order4-y0-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/038-A-order4-y0-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/039-A-order4-y0-xsign-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/040-A-order8-a-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/041-A-order8-a-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/042-A-order8-a-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/043-A-order8-a-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/044-A-order8-a-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/045-A-order8-a-xsign-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/046-A-order8-b-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/047-A-order8-b-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/048-A-order8-b-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/049-A-order8-b-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/050-A-order8-b-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            ("identity/verify/051-A-order8-b-xsign-RequalsA-S0", "valid"),
-            (
-                "identity/verify/052-A-noncanon-y-p-is-0-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/053-A-noncanon-y-p-is-0-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/054-A-noncanon-y-p-is-0-RequalsA-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/055-A-noncanon-y-p1-is-1-Ridentity-S0",
-                "valid",
-            ),
-            (
-                "identity/verify/056-A-noncanon-y-p1-is-1-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/057-A-noncanon-y-p1-is-1-RequalsA-S0",
-                "valid",
-            ),
-            (
-                "identity/verify/058-A-noncanon-y-p1-is-1-Rnoncanon-identity-S0",
-                "valid",
-            ),
-            (
-                "identity/verify/059-A-noncanon-y-p1-is-1-Ridentity-xsign-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/060-A-noncanon-y-p-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/061-A-noncanon-y-p-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/062-A-noncanon-y-p-xsign-RequalsA-S0",
-                "valid",
-            ),
-            (
-                "identity/verify/063-A-noncanon-y-p1-xsign-Ridentity-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/064-A-noncanon-y-p1-xsign-Rorder2-S0@zephcore",
-                "valid",
-            ),
-            (
-                "identity/verify/065-A-noncanon-y-p1-xsign-RequalsA-S0@zephcore",
-                "valid",
-            ),
             (
                 "identity/sign/026-imported-scalar-L-m1",
                 "sig_verifies_upstream",
-            ),
-            (
-                "identity/sign/026-imported-scalar-L-m1",
-                "sig_verifies_zephcore",
             ),
             (
                 "identity/sign/027-imported-scalar-L-m2",
                 "sig_verifies_upstream",
             ),
             (
-                "identity/sign/027-imported-scalar-L-m2",
-                "sig_verifies_zephcore",
-            ),
-            (
                 "identity/sign/034-imported-scalar-0-m1",
                 "sig_verifies_upstream",
-            ),
-            (
-                "identity/sign/034-imported-scalar-0-m1",
-                "sig_verifies_zephcore",
             ),
             (
                 "identity/sign/035-imported-scalar-0-m2",
                 "sig_verifies_upstream",
             ),
             (
-                "identity/sign/035-imported-scalar-0-m2",
-                "sig_verifies_zephcore",
+                "identity/verify/020-A-identity-Ridentity-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/022-A-identity-RequalsA-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/023-A-identity-Rnoncanon-identity-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/028-A-order2-Ridentity-S0@upstream",
+                "valid",
+            ),
+            ("identity/verify/029-A-order2-Rorder2-S0@upstream", "valid"),
+            ("identity/verify/030-A-order2-RequalsA-S0@upstream", "valid"),
+            (
+                "identity/verify/051-A-order8-b-xsign-RequalsA-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/055-A-noncanon-y-p1-is-1-Ridentity-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/057-A-noncanon-y-p1-is-1-RequalsA-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/058-A-noncanon-y-p1-is-1-Rnoncanon-identity-S0@upstream",
+                "valid",
+            ),
+            (
+                "identity/verify/062-A-noncanon-y-p-xsign-RequalsA-S0@upstream",
+                "valid",
             ),
         ],
     },

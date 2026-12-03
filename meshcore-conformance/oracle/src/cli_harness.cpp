@@ -27,6 +27,7 @@
 #include <adapters/gps/ZephyrGPSManager.h>
 #include <helpers/ui/ui_task.h>
 #include <helpers/MeshTimeSync.h>
+#include <helpers/FwdFilter.h>
 #include <adapters/board/ZephyrBoard.h>
 #include "mcx.h"
 
@@ -76,6 +77,11 @@ extern "C" void gps_set_poll_interval_sec(uint32_t s) {
   effect("gps_poll");
 }
 extern "C" uint32_t gps_get_poll_interval_sec(void) { return g_gps_poll; }
+// ZephCore 1.18.3 `gps` commands: no receiver on this board model.
+extern "C" int gps_start_once(void) { return GPS_ONCE_UNAVAILABLE; }
+extern "C" void gps_get_fix_stats(struct gps_fix_stats *s) { memset(s, 0, sizeof *s); }
+extern "C" void gps_set_first_fix_timeout_sec(uint32_t) {}
+extern "C" uint32_t gps_get_first_fix_timeout_sec(void) { return 0; }
 extern "C" void gps_get_state_info(struct gps_state_info *i) { memset(i, 0, sizeof *i); }
 extern "C" bool gps_get_last_known_position(struct gps_position *p) {
   memset(p, 0, sizeof *p);
@@ -182,7 +188,6 @@ struct McxMgr : public mesh::PacketManager {
   mesh::Packet *getOutboundByIdx(int) override { return nullptr; }
   mesh::Packet *removeOutboundByIdx(int) override { return nullptr; }
   uint32_t getOutboundSchedule(int) const override { return 0; }
-  bool rescheduleOutbound(int, uint32_t) override { return false; }
   uint8_t peekNextOutboundPriority(uint32_t) const override { return 0xFF; }
 };
 }  // namespace
@@ -214,6 +219,12 @@ class RepeaterMesh : public CommonCLICallbacks {
   uint32_t total_air_ms = 61500, rx_air_ms = 254300;
   uint32_t n_sent_flood = 11, n_sent_direct = 22, n_recv_flood = 333, n_recv_direct = 44;
   uint16_t _err_flags = 0;
+  // ZephCore 1.18.3 members the extracted code reads: the flood filter (real, helpers/FwdFilter),
+  // the forwarder side tag and the boot replay floor.
+  FwdFilter _filter;
+  bool _tag_neighbour_side = false;
+  uint32_t _replay_floor = 0;
+  void saveFilter() { effect("save_filter"); }
 
   RepeaterMesh()
       : _cli(board, rtc, sensors, &region_map, &acl, &_prefs, this) {
@@ -294,8 +305,6 @@ class RepeaterMesh : public CommonCLICallbacks {
     return snprintf(buf, cap, "%s", g_cad_text.c_str());  // the radio's own snprintf contract
   }
   float getContentionEstimate() const override { return 0.0f; }
-  float getFloodDelayFactor() const override { return 0.5f; }
-  void setBackoffMultiplier(float) override { effect("backoff"); }
   uint32_t getDefaultGpsIntervalSec() const override { return CONFIG_ZEPHCORE_REPEATER_GPS_INTERVAL_SEC; }
 
   void handleCommand(uint32_t sender_timestamp, char *command, char *reply);
