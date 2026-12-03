@@ -499,7 +499,9 @@ fn run(seed: u64, iters: usize, hostile_meta: bool) {
     let sent = mesh.radio().sent.len();
     eprintln!("seed {seed}: handler events {} frames sent {}", h.got, sent);
     if !hostile_meta {
-        assert!(h.got > iters / 20, "fuzzer not reaching handlers");
+        // A PATH whose extra type is not RESPONSE, ACK or the filler is refused before the
+        // handler (ZephCore), so random PATH bodies reach it less often than they used to.
+        assert!(h.got > iters / 25, "fuzzer not reaching handlers");
         assert!(sent > iters / 10);
     }
 }

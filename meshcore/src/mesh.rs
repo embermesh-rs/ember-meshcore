@@ -34,6 +34,17 @@
 //! - **A consumed direct ACK is released.** When [`MeshHandler::on_ack_recv`] returns true for
 //!   a direct ACK still carrying a path, upstream marks it do-not-retransmit but continues, and
 //!   would retransmit the resulting `0xFF`-header packet if this node is the next hop.
+//! - **Failed peer datagrams are budgeted per source hash** (ZephCore `MacFailThrottle`), for a
+//!   handler that asks for it ([`MeshHandler::mac_fail_throttle`]; the firmware's server roles).
+//!   A datagram addressed to this node that no peer with its source hash can decrypt counts
+//!   against that hash; after [`MacFailThrottle::BUDGET`] failures in
+//!   [`MacFailThrottle::WINDOW_MS`], that hash is not decrypted until the window ends, so a
+//!   16-bit MAC cannot be searched quickly. A datagram whose MAC is good but whose content is
+//!   refused (a bad PATH) is no MAC failure and does not count (ZephCore counts it). Upstream has
+//!   no such budget.
+//! - **A PATH return's extra type must be RESPONSE, ACK or the `0xFF` filler** (ZephCore
+//!   `Mesh.cpp`). The header is not covered by the MAC, so a text or request relabelled as a
+//!   PATH would otherwise inject a route. Upstream accepts any extra type.
 //! - **Flood sends are queued when the hook or closure returns**, so that
 //!   [`MeshHandler::initial_flood_jitter_ms`] can be added. Seen-marking and the priority are
 //!   still decided at the call. With jitter, RNG draws made after a `send_flood` in the same
@@ -70,6 +81,68 @@ pub const MAX_SEARCH_RESULTS: usize = 24;
 /// Signed-advert header: public key, timestamp, signature.
 const ADVERT_HEADER_LEN: usize = PUB_KEY_SIZE + 4 + SIGNATURE_SIZE;
 
+/// Budget of failed peer datagrams per source hash (ZephCore `MacFailThrottle`).
+///
+/// A datagram addressed to this node that no peer with its source hash accepts counts against
+/// that hash. A hash that has spent its budget in the current window is not decrypted until the
+/// window ends. 256 bytes of counters and the window start; all zero is a fresh state.
+#[derive(Clone, Debug)]
+pub struct MacFailThrottle {
+    fails: [u8; 256],
+    window_start: u32,
+    throttled: u32,
+}
+
+impl Default for MacFailThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacFailThrottle {
+    /// Failures a source hash may have per window.
+    pub const BUDGET: u8 = 4;
+    /// The window, in milliseconds (5 minutes).
+    pub const WINDOW_MS: u32 = 5 * 60 * 1000;
+
+    /// No failures counted.
+    pub const fn new() -> Self {
+        Self {
+            fails: [0; 256],
+            window_start: 0,
+            throttled: 0,
+        }
+    }
+
+    /// Datagrams not decrypted because their source hash was over its budget, since start.
+    pub fn throttled(&self) -> u32 {
+        self.throttled
+    }
+
+    /// Whether `src_hash` has spent its budget in the window that holds `now_ms`.
+    pub fn blocked(&mut self, src_hash: u8, now_ms: u32) -> bool {
+        self.roll(now_ms);
+        self.fails[usize::from(src_hash)] >= Self::BUDGET
+    }
+
+    /// Counts one failure for `src_hash` at `now_ms`.
+    pub fn fail(&mut self, src_hash: u8, now_ms: u32) {
+        self.roll(now_ms);
+        let f = &mut self.fails[usize::from(src_hash)];
+        if *f < Self::BUDGET {
+            *f += 1;
+        }
+    }
+
+    /// Starts a new window once the current one has run out.
+    fn roll(&mut self, now_ms: u32) {
+        if now_ms.wrapping_sub(self.window_start) >= Self::WINDOW_MS {
+            self.fails = [0; 256];
+            self.window_start = now_ms;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingFlood {
     h: PacketHandle,
@@ -89,6 +162,7 @@ pub struct MeshCtx<'a> {
     tables: &'a mut SeenTable,
     self_id: &'a LocalIdentity,
     pending: &'a mut VecView<PendingFlood>,
+    mac_fails: &'a mut MacFailThrottle,
 }
 
 impl<'a> MeshCtx<'a> {
@@ -97,6 +171,7 @@ impl<'a> MeshCtx<'a> {
         tables: &'a mut SeenTable,
         self_id: &'a LocalIdentity,
         pending: &'a mut VecView<PendingFlood>,
+        mac_fails: &'a mut MacFailThrottle,
     ) -> Self {
         Self {
             pool: &mut *io.pool,
@@ -108,6 +183,7 @@ impl<'a> MeshCtx<'a> {
             tables,
             self_id,
             pending,
+            mac_fails,
         }
     }
 
@@ -606,6 +682,13 @@ pub trait MeshHandler {
     fn extra_ack_transmit_count(&self) -> u8 {
         0
     }
+
+    /// Whether failed peer datagrams are budgeted per source hash ([`MacFailThrottle`]).
+    /// Default false (upstream). A one-byte source hash is easy to collide with or to spend on
+    /// purpose, so a role that must hear every peer (a companion) leaves it off.
+    fn mac_fail_throttle(&self) -> bool {
+        false
+    }
     /// Every received flood packet that passed [`filter_recv_flood`](Self::filter_recv_flood),
     /// before payload dispatch. This is ZephCore's contention insertion point (`Mesh.cpp:169-178`:
     /// record the dupe if tracked, else track it passively).
@@ -759,6 +842,7 @@ pub struct Mesh<R: Radio, const POOL: usize = 32> {
     tables: SeenTable,
     self_id: LocalIdentity,
     pending: Vec<PendingFlood, POOL>,
+    mac_fails: MacFailThrottle,
 }
 
 impl<R: Radio, const POOL: usize> core::fmt::Debug for Mesh<R, POOL> {
@@ -786,6 +870,7 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
             tables: SeenTable::new(),
             self_id: LocalIdentity::BLANK,
             pending: Vec::new(),
+            mac_fails: MacFailThrottle::new(),
         }
     }
 
@@ -803,6 +888,7 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
             tables: &mut self.tables,
             self_id: &self.self_id,
             pending: self.pending.as_mut_view(),
+            mac_fails: &mut self.mac_fails,
         };
         self.dispatcher.poll(&mut a, env)
     }
@@ -816,6 +902,7 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
             tables: &mut self.tables,
             self_id: &self.self_id,
             pending: self.pending.as_mut_view(),
+            mac_fails: &mut self.mac_fails,
         };
         self.dispatcher.maintenance(&mut a, env);
         self.with_ctx(h, env, |h, ctx| h.on_maintenance(ctx));
@@ -847,6 +934,7 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
             &mut self.tables,
             &self.self_id,
             self.pending.as_mut_view(),
+            &mut self.mac_fails,
         );
         let out = f(h, &mut ctx);
         flush_floods(h, &mut ctx);
@@ -876,6 +964,12 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
     /// The seen-packet table.
     pub fn tables(&self) -> &SeenTable {
         &self.tables
+    }
+
+    /// Datagrams not decrypted because their source hash was over its failure budget
+    /// ([`MacFailThrottle`]), since start.
+    pub fn mac_throttled(&self) -> u32 {
+        self.mac_fails.throttled()
     }
 
     /// The seen-packet table, mutably (e.g. `reset_stats`).
@@ -909,6 +1003,7 @@ struct Adapter<'h, H> {
     tables: &'h mut SeenTable,
     self_id: &'h LocalIdentity,
     pending: &'h mut VecView<PendingFlood>,
+    mac_fails: &'h mut MacFailThrottle,
 }
 
 impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
@@ -946,7 +1041,7 @@ impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
         self.h.deadline_maintenance()
     }
     fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
-        let mut ctx = MeshCtx::new(io, self.tables, self.self_id, self.pending);
+        let mut ctx = MeshCtx::new(io, self.tables, self.self_id, self.pending, self.mac_fails);
         let action = on_recv_packet(self.h, &mut ctx, pkt);
         flush_floods(self.h, &mut ctx);
         action
@@ -1252,8 +1347,17 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
         return;
     }
     let mut peers = Vec::<u16, MAX_SEARCH_RESULTS>::new();
+    // A source hash over its failure budget is not decrypted (ZephCore `MacFailThrottle`).
+    let throttle = h.mac_fail_throttle();
+    let now = ctx.millis();
+    if throttle && ctx.mac_fails.blocked(src_hash, now) {
+        ctx.mac_fails.throttled = ctx.mac_fails.throttled.saturating_add(1);
+        return;
+    }
     h.search_peers_by_hash(ctx.self_id, src_hash, &mut peers);
     let mut found = false;
+    // A good MAC whose content is refused (a bad PATH): no MAC failure.
+    let mut mac_ok = false;
     for &idx in &peers {
         let mut secret = Zeroizing::new([0u8; 32]);
         h.peer_shared_secret(ctx.self_id, idx, &mut secret);
@@ -1261,6 +1365,7 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
         let Some(len) = mac_then_decrypt(&secret, &mut data[..], &pkt.payload[2..pl]) else {
             continue;
         };
+        mac_ok = true;
         if ty == PAYLOAD_TYPE_PATH {
             let path_len = data[0];
             if !Packet::is_valid_path_len(path_len) {
@@ -1272,6 +1377,14 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
                 break; // ZephCore Mesh.cpp:235: the inner path must fit
             }
             let path = &data[1..1 + bl];
+            // ZephCore: the extra is a RESPONSE, an ACK or the 0xFF filler. A text or request
+            // relabelled as a path return (the header is not MAC'd) has another byte here.
+            if !matches!(
+                data[1 + bl],
+                PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_ACK | 0xFF
+            ) {
+                break;
+            }
             let extra_type = data[1 + bl] & 0x0F;
             let extra = &data[2 + bl..len];
             let p: &Packet = pkt;
@@ -1294,6 +1407,8 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
     }
     if found {
         pkt.mark_do_not_retransmit(); // it was for this node
+    } else if throttle && !mac_ok && !peers.is_empty() {
+        ctx.mac_fails.fail(src_hash, now);
     }
 }
 
@@ -1407,6 +1522,7 @@ mod tests {
         filter: bool,
         accept_path: bool,
         extra_acks: u8,
+        throttle: bool,
         jitter: u32,
         maint_in: Option<u32>,
         peers: StdVec<(u8, u16, [u8; 32])>,
@@ -1442,6 +1558,9 @@ mod tests {
         }
         fn extra_ack_transmit_count(&self) -> u8 {
             self.extra_acks
+        }
+        fn mac_fail_throttle(&self) -> bool {
+            self.throttle
         }
         fn on_flood_heard(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) {
             self.events.push(Ev::FloodHeard);
@@ -2085,7 +2204,7 @@ mod tests {
         a.h.forward = true;
         b.ctx(|_, c| {
             let h = c
-                .create_path_return(&[a_hash], &s, &[0x33], 1, 5, b"xy")
+                .create_path_return(&[a_hash], &s, &[0x33], 1, PAYLOAD_TYPE_ACK, b"xy")
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2093,7 +2212,10 @@ mod tests {
         a.rx(&f);
         assert!(matches!(
             a.h.take_main()[..],
-            [Ev::Path { extra_type: 5, .. }]
+            [Ev::Path {
+                extra_type: PAYLOAD_TYPE_ACK,
+                ..
+            }]
         ));
         assert!(a.flush_tx(1000).is_empty());
         assert_eq!(a.free(), 32);
@@ -2120,6 +2242,123 @@ mod tests {
             assert_eq!(a.flush_tx(1000).len(), 1, "not ours after all: forwarded");
         }
         assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn path_extra_type_must_be_response_ack_or_filler() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&a, &b);
+        let a_hash = a.hash();
+        a.h.peers = vec![(b.hash(), 3, s)];
+        a.h.forward = true;
+        for (extra, ok) in [
+            (PAYLOAD_TYPE_RESPONSE, true),
+            (PAYLOAD_TYPE_ACK, true),
+            (PAYLOAD_TYPE_TXT_MSG, false),
+            (PAYLOAD_TYPE_REQ, false),
+            // The upper bits are not masked off: 0x13 is no RESPONSE.
+            (0x10 | PAYLOAD_TYPE_RESPONSE, false),
+        ] {
+            b.ctx(|_, c| {
+                let h = c
+                    .create_path_return(&[a_hash], &s, &[0x33], 1, extra, b"xy")
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            let f = b.flush_tx(1000).remove(0);
+            a.rx(&f);
+            let ev = a.h.take_main();
+            if ok {
+                assert!(matches!(ev[..], [Ev::Path { .. }]), "{extra:#x}: {ev:?}");
+                assert!(a.flush_tx(1000).is_empty(), "ours: not forwarded");
+            } else {
+                assert!(ev.is_empty(), "{extra:#x}: {ev:?}");
+                assert_eq!(a.flush_tx(1000).len(), 1, "not ours after all: forwarded");
+            }
+        }
+        // The filler path return (no extra) is accepted: see the reciprocal path test.
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn failed_datagrams_spend_the_source_hash_budget() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&a, &b);
+        let a_id = a.id();
+        let send = |b: &mut Node, text: &[u8]| {
+            b.ctx(|_, c| {
+                let h = c
+                    .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, text)
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            b.flush_tx(1000).remove(0)
+        };
+        // A peer with that hash but the wrong secret: every datagram fails its MAC.
+        a.h.peers = vec![(b.hash(), 7, [0x99; 32])];
+        // Off by default (upstream, the companion): failures never block.
+        for n in 0..2 * MacFailThrottle::BUDGET {
+            let f = send(&mut b, &[b'k' + n]);
+            a.rx(&f);
+        }
+        a.h.peers = vec![(b.hash(), 9, s)];
+        let f = send(&mut b, b"open");
+        a.rx(&f);
+        assert!(matches!(a.h.take_main()[..], [Ev::Peer { sender: 9, .. }]));
+        assert_eq!(a.mesh.mac_throttled(), 0);
+        a.h.throttle = true;
+        // A good MAC on a PATH refused for its content is no MAC failure.
+        let a_hash = a.hash();
+        for _ in 0..2 * MacFailThrottle::BUDGET {
+            b.ctx(|_, c| {
+                let h = c
+                    .create_path_return(&[a_hash], &s, &[0x33], 1, PAYLOAD_TYPE_TXT_MSG, b"x")
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            let f = b.flush_tx(1000).remove(0);
+            a.rx(&f);
+        }
+        let f = send(&mut b, b"still open");
+        a.rx(&f);
+        assert!(matches!(a.h.take_main()[..], [Ev::Peer { sender: 9, .. }]));
+        a.h.peers = vec![(b.hash(), 7, [0x99; 32])];
+        for n in 0..MacFailThrottle::BUDGET {
+            let f = send(&mut b, &[b'a' + n]);
+            a.rx(&f);
+            assert!(a.h.take_main().is_empty());
+        }
+        // Budget spent: even the right secret is not tried until the window ends.
+        a.h.peers = vec![(b.hash(), 9, s)];
+        let f = send(&mut b, b"blocked");
+        a.rx(&f);
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.mesh.mac_throttled(), 1);
+        let t = a.now() + MacFailThrottle::WINDOW_MS;
+        a.clock.set(t);
+        let f = send(&mut b, b"later");
+        a.rx(&f);
+        assert!(matches!(a.h.take_main()[..], [Ev::Peer { sender: 9, .. }]));
+    }
+
+    #[test]
+    fn mac_fail_throttle_counts_per_hash_and_window() {
+        let mut t = MacFailThrottle::new();
+        for _ in 0..10 {
+            t.fail(0x42, 1_000);
+        }
+        assert!(t.blocked(0x42, 1_000));
+        assert!(!t.blocked(0x43, 1_000));
+        t.fail(0x43, 2_000);
+        assert!(!t.blocked(0x43, 2_000));
+        // The window is counted from its start, across the millisecond wrap.
+        let mut w = MacFailThrottle::new();
+        w.blocked(0, u32::MAX - 10); // opens a window just before the wrap
+        for _ in 0..4 {
+            w.fail(7, u32::MAX - 5);
+        }
+        assert!(w.blocked(7, 1_000));
+        assert!(!w.blocked(7, MacFailThrottle::WINDOW_MS - 11));
     }
 
     #[test]

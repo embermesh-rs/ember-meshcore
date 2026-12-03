@@ -1882,16 +1882,29 @@ fn malformed_peer_payloads_are_ignored() {
     assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[0, 0, 0, 0, 5 << 2, b'x', 0]).is_empty());
     assert!(go(PAYLOAD_TYPE_TXT_MSG, 7, &[0, 0, 0, 0, 0, b'x', 0]).is_empty());
     assert!(go(PAYLOAD_TYPE_ACK, 0, &[0; 30]).is_empty());
-    // signed message with the prefix or text cut off by the buffer end: no panic
-    let ev = go(PAYLOAD_TYPE_TXT_MSG, 0, &[0, 0, 0, 0, 2 << 2, 1, 2]);
+    // signed message with the prefix cut off by the buffer end: dropped, as ZephCore
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[0, 0, 0, 0, 2 << 2, 1, 2]).is_empty());
+    // a signed message with a whole prefix and no text is kept
+    let ev = go(PAYLOAD_TYPE_TXT_MSG, 0, &[0, 0, 0, 0, 2 << 2, 1, 2, 3, 4]);
     assert_eq!(
         ev,
         vec![Ev::Signed {
             ts: 0,
-            prefix: [1, 2, 0, 0],
+            prefix: [1, 2, 3, 4],
             text: vec![]
         }]
     );
+    // text, then anything but zero padding: dropped (a MAC forgery decrypts to such bytes)
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, b'a', 0, 0, 1, 0]).is_empty());
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, b'a', 0x01, 0]).is_empty());
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 1 << 2, b'a', 0, 7]).is_empty());
+    // a plain text may carry its attempt number and the padding hint
+    let ev = go(
+        PAYLOAD_TYPE_TXT_MSG,
+        0,
+        &[9, 0, 0, 0, 0, b'a', 0, 5, 0x5A, 0],
+    );
+    assert!(matches!(&ev[..], [Ev::Msg { ts: 9, text, .. }] if text == b"a"));
     // a plain message whose text fills the buffer exactly (no NUL)
     let ev = go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, b'a', b'b']);
     assert!(matches!(&ev[..], [Ev::Msg { ts: 9, text, .. }] if text == b"ab"));
