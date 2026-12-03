@@ -131,16 +131,34 @@ pub struct SensorExtra {
     pub prev_telem: [u8; 14],
 }
 
+/// The top bit of [`ReplyMark::hash`]: the reply reads as a state-changing command. The low 31
+/// bits are the hash itself, so the flag is saved with the mark and the marks file keeps its
+/// layout.
+pub const REPLY_COMMAND_BIT: u32 = 1 << 31;
+
 /// A CLI reply the node sent a client: its timestamp (the node's clock) and a hash of its
-/// plaintext (the role chooses the hash). A hash of 0 marks an empty slot; a timestamp of 0 means
-/// the time is unknown (a mark read from the first marks format), and such a mark matches on the
-/// hash alone.
+/// plaintext (the role chooses the hash, 31 bits), with [`REPLY_COMMAND_BIT`] set when the reply
+/// would change state if it came back as a command. A hash of 0 marks an empty slot; a timestamp
+/// of 0 means the time is unknown (a mark read from the first marks format), and such a mark
+/// matches on the hash alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplyMark {
     /// The reply's timestamp, 0 for unknown.
     pub ts: u32,
-    /// The hash of the reply's plaintext, 0 for an empty slot.
+    /// The hash of the reply's plaintext and the command flag; 0 for an empty slot.
     pub hash: u32,
+}
+
+impl ReplyMark {
+    /// Whether the reply reads as a state-changing command ([`REPLY_COMMAND_BIT`]).
+    pub const fn is_command(&self) -> bool {
+        self.hash & REPLY_COMMAND_BIT != 0
+    }
+
+    /// The hash without the command flag.
+    pub const fn key(&self) -> u32 {
+        self.hash & !REPLY_COMMAND_BIT
+    }
 }
 
 /// Union-member state of a client.
@@ -256,29 +274,48 @@ impl ClientInfo {
         }
     }
 
-    /// Remembers a CLI reply sent at `ts` with plaintext hash `hash` (0 is ignored). With every
-    /// slot taken the oldest mark is dropped, and `last_timestamp` is raised to its timestamp:
-    /// that reply sent back is then refused (or taken as a retry, which runs nothing) as no
-    /// newer than the client's last message. A client whose clock runs more than that behind
-    /// this node's waits until its clock passes it. Returns the dropped mark.
-    pub fn note_reply(&mut self, ts: u32, hash: u32) -> Option<ReplyMark> {
-        if hash == 0 {
+    /// Remembers a CLI reply sent at `ts` with plaintext hash `hash` (its top bit is ignored; a
+    /// hash of 0 is not remembered). `command` says the reply reads as a state-changing command
+    /// ([`REPLY_COMMAND_BIT`]).
+    ///
+    /// With every slot taken one mark is dropped: the oldest that is not a command, which
+    /// raises nothing (sent back, it runs as a command that changes nothing). Only when all
+    /// [`REPLY_MARKS`] are commands is the oldest of them dropped, and `last_timestamp` is raised
+    /// to its timestamp: that reply sent back is then refused (or taken as a retry, which runs
+    /// nothing) as no newer than the client's last message. A client whose clock runs behind
+    /// this node's then waits until its clock passes it, which takes that many state-changing
+    /// commands (`password`) within the lag. An unknown time counts as oldest and raises
+    /// nothing. Returns the dropped mark.
+    pub fn note_reply(&mut self, ts: u32, hash: u32, command: bool) -> Option<ReplyMark> {
+        let key = hash & !REPLY_COMMAND_BIT;
+        if key == 0 {
             return None;
         }
-        let mark = ReplyMark { ts, hash };
+        let flag = if command { REPLY_COMMAND_BIT } else { 0 };
+        let mark = ReplyMark {
+            ts,
+            hash: key | flag,
+        };
         if let Some(m) = self.replies.iter_mut().find(|m| m.hash == 0) {
             *m = mark;
             return None;
         }
-        // Every slot is taken: drop the oldest (an unknown time counts as oldest).
-        let (i, old) = self
-            .replies
-            .iter()
-            .copied()
-            .enumerate()
-            .min_by_key(|(_, m)| m.ts)?;
+        let oldest = |only_plain: bool| {
+            self.replies
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, m)| !only_plain || !m.is_command())
+                .min_by_key(|(_, m)| m.ts)
+        };
+        let (i, old) = match oldest(true) {
+            Some(plain) => plain,
+            None => oldest(false)?,
+        };
         self.replies[i] = ReplyMark::default();
-        self.advance_timestamp(old.ts);
+        if old.is_command() {
+            self.advance_timestamp(old.ts);
+        }
         if let Some(m) = self.replies.iter_mut().find(|m| m.hash == 0) {
             *m = mark;
         }
@@ -287,12 +324,14 @@ impl ClientInfo {
 
     /// Whether a message with timestamp `ts` and plaintext hash `hash` is one of the remembered
     /// replies (a mark of unknown time matches on the hash alone).
+    /// The command flag is not compared.
     pub fn is_reply(&self, ts: u32, hash: u32) -> bool {
-        hash != 0
+        let key = hash & !REPLY_COMMAND_BIT;
+        key != 0
             && self
                 .replies
                 .iter()
-                .any(|m| m.hash == hash && (m.ts == ts || m.ts == 0))
+                .any(|m| m.hash != 0 && m.key() == key && (m.ts == ts || m.ts == 0))
     }
 
     /// Serialises the persisted fields into `r` in place (no intermediate copy of the secret).
@@ -464,7 +503,8 @@ impl<const N: usize> ClientAcl<N> {
     /// Writes the marks file into `out` and returns its length: the magic `EMM2`, the
     /// little-endian `u16` length of `trailer` and `trailer` (the role's own state, at most
     /// [`ACL_MARKS_TRAILER_MAX`] bytes), then a record (32-byte public key, request and blank
-    /// re-login marks, then the [`REPLY_MARKS`] reply marks as timestamp and hash) for each entry
+    /// re-login marks, then the [`REPLY_MARKS`] reply marks as timestamp and hash, the hash's top
+    /// bit the [`REPLY_COMMAND_BIT`]) for each entry
     /// with non-zero permissions that `filter` accepts and any non-zero mark, then the FNV-1a
     /// checksum of everything before it.
     ///
@@ -527,7 +567,8 @@ impl<const N: usize> ClientAcl<N> {
     /// applied) for a file that is damaged (wrong magic, length or checksum).
     ///
     /// The first format (`EMM1`, one reply hash per record) is read too: its hash becomes a
-    /// reply mark of unknown time, which matches on the hash alone until it is pushed out.
+    /// reply mark of unknown time, kept as a command (its text is unknown), which matches on the
+    /// hash alone until it is pushed out.
     pub fn load_marks<'d>(&mut self, data: &'d [u8]) -> Option<&'d [u8]> {
         let body_len = data.len().checked_sub(4)?;
         let (body, sum) = data.split_at(body_len);
@@ -559,10 +600,15 @@ impl<const N: usize> ClientAcl<N> {
                 continue;
             }
             if v1 {
-                c.replies[0] = ReplyMark {
-                    ts: 0,
-                    hash: le(&m[8..12]),
-                };
+                // Its text is unknown: kept as a command, so it is never the one pushed out
+                // while another mark could go (it raises nothing when it goes).
+                let key = le(&m[8..12]) & !REPLY_COMMAND_BIT;
+                if key != 0 {
+                    c.replies[0] = ReplyMark {
+                        ts: 0,
+                        hash: key | REPLY_COMMAND_BIT,
+                    };
+                }
             } else {
                 for (r, s) in c.replies.iter_mut().zip(m[8..].as_chunks::<8>().0) {
                     *r = ReplyMark {
@@ -1068,10 +1114,10 @@ mod tests {
             let c = acl.get_by_idx_mut(0).expect("c");
             c.last_req_timestamp = 600;
             c.last_blank_timestamp = 700;
-            c.note_reply(800, 0xA1);
-            c.note_reply(801, 0xA2);
+            c.note_reply(800, 0xA1, true);
+            c.note_reply(801, 0xA2, false);
         }
-        acl.get_by_idx_mut(2).expect("c").note_reply(90, 9);
+        acl.get_by_idx_mut(2).expect("c").note_reply(90, 9, false);
         let mut buf = [0u8; ACL_MARKS_FILE_MAX];
         let n = acl.save_marks(&mut buf, b"role", |_| true).expect("save");
         assert_eq!(&buf[..4], b"EMM2");
@@ -1088,6 +1134,9 @@ mod tests {
         assert_eq!((c.last_req_timestamp, c.last_blank_timestamp), (600, 5_000));
         assert!(c.is_reply(800, 0xA1) && c.is_reply(801, 0xA2));
         assert!(!c.is_reply(801, 0xA1), "the timestamp must match too");
+        // The command flag survives the file.
+        let flags: std::vec::Vec<bool> = c.replies[..2].iter().map(ReplyMark::is_command).collect();
+        assert_eq!(flags, [true, false]);
         let c3 = acl2.get_client(&peer(3).pub_key).expect("c");
         assert_eq!(c3.replies, [ReplyMark::default(); REPLY_MARKS]);
         // Damage, a short file, a trailer over the limit and a small buffer.
@@ -1143,19 +1192,42 @@ mod tests {
         assert!(c.is_reply(1, 0xBEEF) && c.is_reply(9_999, 0xBEEF));
         c.advance_timestamp(6_000);
         assert!(c.is_reply(1, 0xBEEF));
-        // It is the first to be pushed out, and raises no timestamp then.
+        // Its text is unknown, so it is kept as a command: ordinary replies go before it.
+        assert!(c.replies[0].is_command());
         for t in 0..REPLY_MARKS as u32 - 1 {
-            assert_eq!(c.note_reply(7_000 + t, 1 + t), None);
+            assert_eq!(c.note_reply(7_000 + t, 1 + t, false), None);
         }
         assert_eq!(
-            c.note_reply(8_000, 0x55),
+            c.note_reply(7_500, 0x55, true).map(|m| m.ts),
+            Some(7_000),
+            "the oldest ordinary reply goes first"
+        );
+        assert!(c.is_reply(1, 0xBEEF));
+        for t in 0..REPLY_MARKS as u32 {
+            c.note_reply(8_000 + t, 0x60 + t, true);
+        }
+        // Pushed out among the commands (after the 7500 one, which raised the mark).
+        assert_eq!(c.last_timestamp, 7_500);
+        assert!(!c.is_reply(1, 0xBEEF));
+        let mut d = ClientInfo {
+            last_timestamp: 6_000,
+            ..ClientInfo::default()
+        };
+        d.replies[0] = ReplyMark {
+            ts: 0,
+            hash: 0xBEEF | REPLY_COMMAND_BIT,
+        };
+        for t in 1..REPLY_MARKS as u32 {
+            d.note_reply(8_000 + t, 0x60 + t, true);
+        }
+        assert_eq!(
+            d.note_reply(9_000, 0x70, true),
             Some(ReplyMark {
                 ts: 0,
-                hash: 0xBEEF
+                hash: 0xBEEF | REPLY_COMMAND_BIT
             })
         );
-        assert_eq!(c.last_timestamp, 6_000);
-        assert!(!c.is_reply(1, 0xBEEF));
+        assert_eq!(d.last_timestamp, 6_000);
         // A v1 record length that does not divide is damage.
         let mut bad = file[..file.len() - 4].to_vec();
         bad.push(0);
@@ -1168,13 +1240,20 @@ mod tests {
     fn reply_ring_follows_the_client_timestamp() {
         let mut c = ClientInfo::default();
         assert!(!c.is_reply(0, 0), "an empty slot matches nothing");
-        assert_eq!(c.note_reply(10, 0), None, "hash 0 is ignored");
+        assert_eq!(c.note_reply(10, 0, true), None, "hash 0 is ignored");
+        assert_eq!(
+            c.note_reply(10, REPLY_COMMAND_BIT, true),
+            None,
+            "so is the flag alone"
+        );
         assert!(c.replies.iter().all(|m| m.hash == 0));
         for t in 0..REPLY_MARKS as u32 {
-            assert_eq!(c.note_reply(100 + t, 0x10 + t), None);
+            assert_eq!(c.note_reply(100 + t, 0x10 + t, true), None);
         }
         assert!(c.is_reply(100, 0x10) && c.is_reply(105, 0x15));
         assert!(!c.is_reply(100, 0x11) && !c.is_reply(101, 0x10));
+        // The flag is not part of the match.
+        assert!(c.is_reply(100, 0x10 | REPLY_COMMAND_BIT));
         // The client's clock passes some of them: those are dropped, the rest kept.
         c.advance_timestamp(103);
         assert_eq!(c.last_timestamp, 103);
@@ -1184,34 +1263,68 @@ mod tests {
         assert_eq!(c.last_timestamp, 103);
         // Room again: no eviction.
         for t in 0..3 {
-            assert_eq!(c.note_reply(200 + t, 0x20 + t), None);
+            assert_eq!(c.note_reply(200 + t, 0x20 + t, true), None);
         }
-        // Full: the oldest (103) is pushed out and becomes the client's last timestamp.
+        // Full of commands: the oldest (103) is pushed out and becomes the last timestamp.
         assert_eq!(
-            c.note_reply(300, 0x30),
+            c.note_reply(300, 0x30, true),
             Some(ReplyMark {
                 ts: 103,
-                hash: 0x13
+                hash: 0x13 | REPLY_COMMAND_BIT
             })
         );
         assert_eq!(c.last_timestamp, 103);
-        assert_eq!(
-            c.note_reply(301, 0x31),
-            Some(ReplyMark {
-                ts: 104,
-                hash: 0x14
-            })
-        );
+        assert_eq!(c.note_reply(301, 0x31, true).map(|m| m.ts), Some(104));
         assert_eq!(c.last_timestamp, 104);
         assert!(c.is_reply(301, 0x31) && c.is_reply(105, 0x15) && !c.is_reply(104, 0x14));
         // Timestamps near the top of the range.
         let mut d = ClientInfo::default();
-        d.note_reply(u32::MAX, 1);
+        d.note_reply(u32::MAX, 1, true);
         d.advance_timestamp(u32::MAX);
         assert!(
             d.is_reply(u32::MAX, 1),
             "a reply at the mark itself is kept"
         );
+    }
+
+    /// Ordinary replies are pushed out without raising anything, so a client whose clock lags
+    /// can send any number of them; only a ring full of commands raises the mark.
+    #[test]
+    fn ordinary_replies_are_pushed_out_first_and_raise_nothing() {
+        let mut c = ClientInfo {
+            last_timestamp: 50,
+            ..ClientInfo::default()
+        };
+        for t in 0..100u32 {
+            c.note_reply(1_000 + t, 1 + t, false);
+            assert_eq!(c.last_timestamp, 50, "reply {t}");
+        }
+        assert!(c.is_reply(1_099, 100) && !c.is_reply(1_093, 94));
+        // A command among them stays while ordinary ones go.
+        c.note_reply(2_000, 0x500, true);
+        for t in 0..10u32 {
+            assert!(
+                !c.note_reply(3_000 + t, 0x600 + t, false)
+                    .is_some_and(|m| m.is_command())
+            );
+        }
+        assert!(c.is_reply(2_000, 0x500));
+        assert_eq!(c.last_timestamp, 50);
+        // Commands fill the ring one by one, pushing the ordinary ones out; the seventh command
+        // finds no ordinary mark and raises the mark to the oldest command.
+        for t in 1..REPLY_MARKS as u32 {
+            c.note_reply(4_000 + t, 0x700 + t, true);
+            assert_eq!(c.last_timestamp, 50);
+        }
+        assert!(c.replies.iter().all(ReplyMark::is_command));
+        assert_eq!(c.note_reply(5_000, 0x800, true).map(|m| m.ts), Some(2_000));
+        assert_eq!(c.last_timestamp, 2_000);
+        // An ordinary reply into a ring of commands: the oldest command goes, and raises.
+        assert_eq!(c.note_reply(5_001, 0x801, false).map(|m| m.ts), Some(4_001));
+        assert_eq!(c.last_timestamp, 4_001);
+        // Now there is an ordinary mark: it goes next, raising nothing.
+        assert_eq!(c.note_reply(5_002, 0x802, true).map(|m| m.ts), Some(5_001));
+        assert_eq!(c.last_timestamp, 4_001);
     }
 
     #[test]
@@ -1221,15 +1334,15 @@ mod tests {
         assert!(acl.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
         let c = acl.get_by_idx_mut(0).expect("c");
         c.last_timestamp = 400;
-        c.note_reply(450, 7);
-        c.note_reply(550, 8);
+        c.note_reply(450, 7, false);
+        c.note_reply(550, 8, false);
         let mut buf = [0u8; ACL_TS_FILE_MAX];
         let n = acl.save_timestamps(&mut buf, |_| true).expect("save");
         let mut acl2 = ClientAcl::<2>::new();
         assert!(acl2.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
         let c2 = acl2.get_by_idx_mut(0).expect("c");
-        c2.note_reply(350, 6);
-        c2.note_reply(450, 7);
+        c2.note_reply(350, 6, false);
+        c2.note_reply(450, 7, false);
         assert_eq!(acl2.load_timestamps(&buf[..n]), 1);
         let c2 = acl2.get_by_idx(0).expect("c");
         assert!(!c2.is_reply(350, 6) && c2.is_reply(450, 7));
