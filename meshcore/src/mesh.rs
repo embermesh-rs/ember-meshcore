@@ -55,6 +55,7 @@ use zeroize::Zeroizing;
 
 use crate::consts::*;
 use crate::crypto::{encrypt_then_mac, mac_then_decrypt};
+pub use crate::dispatcher::InboundFull;
 use crate::dispatcher::{
     AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle, Env,
     LbtRefusal, PoolOps, RecvAction, Wake, obtain_into, send_packet_into, upstream_rx_delay_ms,
@@ -966,6 +967,14 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
     /// Replaces this node's identity.
     pub fn set_self_id(&mut self, id: LocalIdentity) {
         self.self_id = id;
+    }
+
+    /// Copies `pkt` into the pool (SNR 0) and queues it for processing at `at_ms`, as if it had
+    /// been received then: the mesh routes it like any packet. No `log_rx` call and no receive
+    /// counter, as upstream's `queueInbound`. [`InboundFull`] if the pool has no free packet.
+    /// Poll at `at_ms` to process it.
+    pub fn queue_inbound(&mut self, pkt: &Packet, at_ms: u32) -> Result<(), InboundFull> {
+        self.dispatcher.queue_inbound(pkt, at_ms)
     }
 
     /// The radio.
@@ -2539,6 +2548,82 @@ mod tests {
         a.rx(&f);
         assert_eq!(a.h.take_main().len(), 1);
         assert_eq!(a.flush_tx(1000).len(), 1);
+    }
+
+    fn raw_pkt(payload: &[u8]) -> Packet {
+        let mut p = Packet::new();
+        p.header = hdr(PAYLOAD_TYPE_RAW_CUSTOM, ROUTE_TYPE_DIRECT);
+        p.payload_len = payload.len() as u8;
+        p.payload[..payload.len()].copy_from_slice(payload);
+        p.snr_q4 = 33; // must not survive the copy
+        p
+    }
+
+    #[test]
+    fn queue_inbound_delivers_at_the_time_without_counting_a_receive() {
+        let (mut a, _, _) = nodes();
+        let at = a.now() + 500;
+        assert_eq!(a.mesh.queue_inbound(&raw_pkt(&[1, 2, 3]), at), Ok(()));
+        assert_eq!(a.free(), 31);
+        assert_eq!(a.mesh.dispatcher().inbound_len(), 1);
+        a.poll();
+        assert!(a.h.take_main().is_empty(), "not before its time");
+        a.clock.set(at - 1);
+        a.poll();
+        assert!(a.h.take_main().is_empty());
+        a.clock.set(at);
+        a.poll();
+        assert_eq!(a.h.take_main(), vec![Ev::Raw(vec![1, 2, 3])]);
+        assert_eq!(a.free(), 32);
+        assert_eq!(a.mesh.dispatcher().inbound_len(), 0);
+        // like upstream's queueInbound: no receive counters, no airtime
+        let st = a.mesh.stats();
+        assert_eq!((st.recv_flood, st.recv_direct, st.rx_air_ms), (0, 0, 0));
+    }
+
+    #[test]
+    fn queue_inbound_clock_wraps_and_zero_snr() {
+        let (mut a, _, _) = nodes();
+        a.clock.set(u32::MAX - 10);
+        let at = a.now().wrapping_add(500); // wraps to 489
+        a.mesh.queue_inbound(&raw_pkt(&[9]), at).unwrap();
+        a.poll();
+        assert!(a.h.take_main().is_empty());
+        a.clock.set(at);
+        a.poll();
+        assert_eq!(a.h.take_main(), vec![Ev::Raw(vec![9])]);
+    }
+
+    #[test]
+    fn queue_inbound_full_pool_is_refused_and_recovers() {
+        let (mut a, _, _) = nodes();
+        let at = a.now() + 10;
+        for i in 0..32u8 {
+            a.mesh.queue_inbound(&raw_pkt(&[i]), at).unwrap();
+        }
+        assert_eq!(a.free(), 0);
+        assert_eq!(a.mesh.queue_inbound(&raw_pkt(&[99]), at), Err(InboundFull));
+        assert_eq!(a.mesh.stats().err_flags, 0);
+        a.clock.set(at);
+        a.poll();
+        assert_eq!(a.h.take_main().len(), 32);
+        assert_eq!(a.free(), 32);
+        assert_eq!(a.mesh.queue_inbound(&raw_pkt(&[1]), at), Ok(()));
+    }
+
+    #[test]
+    fn queue_inbound_floods_are_forwarded_like_received_ones() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let mut p = Packet::new();
+        p.header = hdr(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_FLOOD);
+        p.payload_len = 6;
+        p.payload[..6].copy_from_slice(&[0xEE, 0xEE, 0xEE, 5, 6, 7]);
+        a.mesh.queue_inbound(&p, a.now()).unwrap();
+        a.poll();
+        // the bridge role queued it, so the mesh's seen table has not met it before: it forwards
+        assert_eq!(a.flush_tx(2000).len(), 1);
+        assert_eq!(a.free(), 32);
     }
 
     #[test]

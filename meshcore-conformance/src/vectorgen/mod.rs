@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub mod airtime;
+pub mod bridge;
 pub mod chat;
 pub mod cli;
 pub mod companion;
@@ -375,6 +376,15 @@ pub fn generate_all(meta: &Meta) -> Vec<(&'static str, String)> {
                 sensor::DESCRIPTION,
                 &sensor::cases(),
                 &sensor::SOURCES,
+            ),
+        ),
+        (
+            "bridge.json",
+            meta.render_with(
+                "bridge",
+                bridge::DESCRIPTION,
+                &bridge::cases(),
+                &bridge::SOURCES,
             ),
         ),
         (

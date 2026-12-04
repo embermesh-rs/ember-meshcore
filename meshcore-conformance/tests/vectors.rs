@@ -31,10 +31,16 @@ fn check_hex(v: &Value) {
 const P1_SUITES: [&str; 4] = ["packet", "identity", "crypto", "airtime"];
 const P2_SUITES: [&str; 5] = ["config", "framing", "helpers", "crypto_zc", "scenario"];
 const P3_SUITES: [&str; 4] = ["prefs", "cli", "chat", "companion"];
+const P11_SUITES: [&str; 1] = ["bridge"];
 
 #[test]
 fn vector_files_are_well_formed() {
-    for suite in P1_SUITES.into_iter().chain(P2_SUITES).chain(P3_SUITES) {
+    for suite in P1_SUITES
+        .into_iter()
+        .chain(P2_SUITES)
+        .chain(P3_SUITES)
+        .chain(P11_SUITES)
+    {
         let doc = load(&format!("{suite}.json"));
         assert_eq!(doc["format"], 1, "{suite}: format");
         assert_eq!(doc["suite"], suite);
