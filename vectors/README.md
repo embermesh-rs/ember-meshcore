@@ -474,6 +474,56 @@ goldens, R6 equal / stale timestamps. The Rust replay feeds the oracle's own RNG
 blob, push attempt) is the same on both sides. Replayed by `em-conformance/tests/p5_room.rs` (`embermesh` repository).
 
 
+## Bridge suite
+
+### `bridge.json` (912 cases, upstream only)
+The packet bridges of upstream MeshCore: `src/helpers/bridges/BridgeBase.cpp`, `RS232Bridge.cpp` and `ESPNowBridge.cpp`,
+**compiled unmodified** (they are `#include`d by `oracle/src/bridge_harness.cpp`, so that `WITH_RS232_BRIDGE`,
+`WITH_ESPNOW_BRIDGE` and, for `RS232Bridge.cpp` alone, `ESP32` can be set for them). ZephCore has no bridges.
+Shims (`oracle/bshim`, none transcribes upstream logic): `HardwareSerial.h` (the serial port; the bridge casts its `Stream` to
+it), `WiFi.h`, `esp_wifi.h` and `esp_now.h` (the ESP-IDF API the bridge calls; `esp_now_send` records the frame and
+the receive callback the bridge registers is called with a frame), and `RTClib.h` (forwards to the sensor oracle's
+`DateTime` stand-in; only used in a debug print that is compiled out). The harness's `PacketManager` hands out heap
+`Packet`s, counts `allocNew`, and `queueInbound` records the packet (re-serialised with `writeTo`) and its due time
+instead of queueing it. Every case builds a fresh bridge (an empty seen table). `NodePrefs` is the real class from
+`CommonCLI.h`; the harness sets `bridge_delay` and `bridge_secret`.
+
+Kinds (all byte fields hex; `secret` is hex too, 1 to 15 bytes, no NUL):
+
+* `fletcher` (61): input `{data}`, expect `{sum}` (2 bytes, big-endian). Empty, the three Wikipedia examples, runs of
+  `0xFF`/`0xFE` (0 mod 255), `0..=255`, random data of 1 to 1000 bytes.
+* `serial_tx` (252): input `{raw}` (a mesh packet as `Packet::writeTo` gives it), expect `{frame}`: the one `Stream::write`
+  of `RS232Bridge::sendPacket` (`C0 3E`, length BE, packet, `fletcher16` BE). One case per packet length 3 to 254: the
+  shortest `readFrom` accepts is 3 and the longest a packet can be is 254 (transport codes, 64 path bytes, 184 payload),
+  so the lengths 1, 2 and 255 cannot be sent by upstream. The harness calls `sendPacket` twice; the seen table makes the
+  second a no-op (asserted at generation time: exactly one write).
+* `serial_rx` (281): input `{stream, now, delay}`, expect `{allocs, delivered:[{at, raw}]}`. The bytes go to
+  `RS232Bridge::loop()` with `millis() = now` and `bridge_delay = delay`. `allocs` is the number of `allocNew` calls, i.e. of
+  frames whose checksum was good; `delivered` are the packets `queueInbound` got (`at = now + delay`, wrapping
+  `u32`; `raw` is `writeTo` of the parsed packet). `len-001` to `len-256`: one frame per payload length (256 is
+  `MAX_TRANS_UNIT + 1`, the longest the length check accepts); where no packet of that length exists (1, 2, 255, 256) the checksum is good
+  and `readFrom` refuses. Then named streams: empty, garbage, garbage with C0, `C0 C0 3E`, a run of C0, a bare magic that
+  swallows the next frame, lengths 257 / `ffff` / 512, a bad checksum (low byte, high byte, in the middle of good frames), a frame inside a
+  bad frame, two frames, a truncated frame followed by frames, a duplicate frame (dropped by the seen table:
+  `allocs` 2, one `delivered`), length 0, an invalid path length, a path past the end, a clock wrap, delay 0 and 65535.
+* `espnow_tx` (140): input `{secret, raw}`, expect `{frame, dest}`: the one `esp_now_send`, to `ffffffffffff`
+  (`C0 3E`, then the checksum and the packet XORed with the secret, the key index starting at the checksum). Four
+  secrets (`s0` the default `LVSITANOS`, `s1` one character, `s2` fifteen characters, `s3` seven bytes over 0x7F) times 35 packet lengths
+  from 3 to 246 (upstream overflows its 246-byte buffer for a longer packet, so there is no case above 246).
+* `espnow_rx` (178): input `{secret, frame, now, delay}`, expect as `serial_rx`. The first 140 decode the oracle's own TX
+  frames (the packet comes back, asserted at generation time); then another network's secret, frames of 0 to 3 bytes, an empty packet,
+  frames of 249 to 300 bytes (over 250 is ignored), a changed magic, a flipped bit, checksum-good frames that are not
+  packets, a clock wrap, delays 0 and 65535, and an unencrypted frame sent to a node with a secret. Frames the oracle's TX
+  cannot make are built by the generator (magic, XOR, `fletcher16` from the oracle); only the answer is an expected value.
+
+Not covered: an empty secret. Upstream's `xorCrypt` computes `i % strlen(secret)` and divides by zero, so there is no
+upstream answer; `meshcore::bridge` treats it as no XOR (recorded in the firmware repository's `docs/differences.md`).
+A packet over 246 bytes in `ESPNowBridge::sendPacket` overflows `sizingBuffer` upstream: no vector, the Rust refuses it.
+`BridgeBase::_seen_packets` is the only state; the Rust seen table belongs to the bridge role, and the replay in
+`tests/bridge_vectors.rs` models it with a set of packet hashes. Replayed there into `meshcore::bridge`; the
+role-level behaviour is checked in the `embermesh` repository.
+
+
 ## Observer suite (`vectors/observer/`, ZephCore only)
 
 Seven files for EmberMesh's Observer role (WiFi + MQTT uplink), generated from ZephCore's real C++ by

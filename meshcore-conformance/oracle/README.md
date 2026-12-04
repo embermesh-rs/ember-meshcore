@@ -19,7 +19,8 @@ upstream trees is modified.
   reset per scenario), `kiss_harness.cpp` (KissModem), `helpers_harness.cpp` (TransportKeyStore, RegionMap,
   ClientACL, AdvertDataHelpers, UTF8Helpers, StrHelper, LPPDataHelpers), `script_env.hpp` /
   `script_radio.hpp` (scripted clock, RNG, RTC, radio, JSON-lines log). Upstream only: `up_frame.cpp`
-  (ArduinoSerialInterface). ZephCore only: `zc_frame.cpp` (USB framing functions extracted from
+  (ArduinoSerialInterface), `bridge_harness.cpp` (helpers/bridges/*.cpp `#include`d unmodified over `bshim/`:
+  HardwareSerial, WiFi, esp_now, esp_wifi, RTClib). ZephCore only: `zc_frame.cpp` (USB framing functions extracted from
   `adapters/usb/ZephyrCompanionUSB.cpp` by `build.rs`), `zc_ext.cpp` (Utils crypto, CayenneLPP).
 * Global class names that both trees define (`KissModem`, `RegionMap`, `ConfigSerializer`, …) are renamed per
   oracle with `-D` (list in `build.rs`, `GLOBALS`), like `mesh`/`Stream`/`Print`.
