@@ -571,6 +571,18 @@ struct Inbound {
     at: u32,
 }
 
+/// [`Dispatcher::queue_inbound`] found no free packet in the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboundFull;
+
+impl core::fmt::Display for InboundFull {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("no free packet to queue an inbound packet")
+    }
+}
+
+impl core::error::Error for InboundFull {}
+
 /// Upstream `Dispatcher` plus the `StaticPoolPacketManager` it drives.
 ///
 /// Not `Clone`: it owns packet handles.
@@ -718,6 +730,23 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         self.n_recv_flood = 0;
         self.n_recv_direct = 0;
         self.err_flags = 0;
+    }
+
+    /// Copies `pkt` into the pool and queues it for processing at `at` (wrapping ms), as if it
+    /// had been received then (`PacketManager::queueInbound`). Its SNR is 0. Nothing is logged
+    /// and no receive counter moves, as upstream: the packet takes the path of a delayed
+    /// flood. Fails, leaving `err_flags` alone, if the pool has no free packet.
+    pub fn queue_inbound(&mut self, pkt: &Packet, at: u32) -> Result<(), InboundFull> {
+        let slot = self.pool.alloc().ok_or(InboundFull)?;
+        let p = self.pool.get_mut(&slot);
+        p.clone_from(pkt);
+        p.snr_q4 = 0;
+        if let Err(e) = self.inbound.push(Inbound { h: slot, at }) {
+            // Unreachable: one entry per pool slot.
+            self.pool.free(e.h);
+            return Err(InboundFull);
+        }
+        Ok(())
     }
 
     /// Allocates an empty packet; sets [`ERR_EVENT_FULL`] if none is free (`obtainNewPacket`).

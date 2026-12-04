@@ -398,6 +398,24 @@ size_t mcx_up_mesh_events(void *h, char *out, size_t cap);
 size_t mcx_zc_mesh_events(void *h, char *out, size_t cap);
 
 
+/* ---- upstream bridges (bridge_harness.cpp: helpers/bridges/{BridgeBase,RS232Bridge,ESPNowBridge}.cpp) ----
+ * Each call builds a fresh bridge. The JSON result is copied (NUL-terminated) only if its length < cap;
+ * the length is always returned.
+ *   rs232_tx / espnow_tx: `raw` is parsed with Packet::readFrom; {"parsed":false} if it is refused, else
+ *     {"parsed":true,"canonical":<writeTo gives raw back>,"writes":[hex..]} (rs232: every Stream::write)
+ *     or {...,"running":b,"dests":[hex..],"sends":[hex..]} (espnow: every esp_now_send). The packet is
+ *     sent twice, so the seen table shows (one write).
+ *   rs232_rx / espnow_rx: `in` bytes (a frame for espnow) go in with millis() = now and bridge_delay =
+ *     delay; {"allocs":n,"frees":n,"delivered":[{"at":millis+delay,"raw":hex}..]} (queueInbound calls).
+ *   secret: NUL-terminated, at most 15 characters, not empty (upstream divides by zero on an empty one). */
+uint16_t mcx_up_bridge_fletcher(const uint8_t *d, size_t n);
+size_t mcx_up_bridge_rs232_tx(const uint8_t *raw, size_t n, char *out, size_t cap);
+size_t mcx_up_bridge_rs232_rx(const uint8_t *in, size_t n, uint32_t now, uint16_t delay, char *out,
+                              size_t cap);
+size_t mcx_up_bridge_espnow_tx(const char *secret, const uint8_t *raw, size_t n, char *out, size_t cap);
+size_t mcx_up_bridge_espnow_rx(const char *secret, const uint8_t *frame, size_t n, uint32_t now,
+                               uint16_t delay, char *out, size_t cap);
+
 /* ---- ZephCore prefs.json (prefs_harness.cpp) ---- */
 #define MCX_PREFS_COMPANION 0
 #define MCX_PREFS_REPEATER 1

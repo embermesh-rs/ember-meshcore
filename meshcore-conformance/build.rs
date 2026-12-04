@@ -215,6 +215,26 @@ mod oracle {
         b.file(up.join("examples/kiss_modem/KissModem.cpp"));
         b.compile("mcx_up");
 
+        // ---- upstream bridges: helpers/bridges/{BridgeBase,RS232Bridge,ESPNowBridge}.cpp, unmodified,
+        // #included by bridge_harness.cpp over oracle/bshim (HardwareSerial, WiFi, esp_now, esp_wifi,
+        // RTClib) and a scripted serial port, ESP-NOW and PacketManager. Same `up_` renames as the
+        // upstream oracle: Packet and the rest come from `mcx_up`. ----
+        let mut b = cc::Build::new();
+        common(&mut b);
+        b.include(oracle.join("shim"))
+            .include(oracle.join("bshim"))
+            .include(&upsrc)
+            .include(up.join("lib/ed25519"))
+            .include(&rw);
+        rename(&mut b, "up");
+        b.define("FILESYSTEM", "up_McxFS")
+            .define("McxFS", "up_McxFS")
+            .flag("-include")
+            .flag(oracle.join("shim/mcx_fs.h").to_str().unwrap());
+        b.file(oracle.join("src/bridge_harness.cpp"));
+        b.compile("mcx_up_bridge");
+        println!("cargo:rerun-if-changed={}", uph.join("bridges").display());
+
         // ---- ZephCore oracle ----
         // ZephCore's real src/Utils.cpp and helpers/compat/SHA256.cpp run over a host model of PSA Crypto
         // (oracle/zshim/psa, implemented in psa_shim.cpp on rweather). zshim comes first so its ZephyrFS.h

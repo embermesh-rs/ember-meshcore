@@ -10,6 +10,7 @@ extern crate std;
 
 pub mod acl;
 pub mod advert;
+pub mod bridge;
 pub mod chat;
 pub mod companion;
 pub mod config;
