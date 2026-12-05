@@ -559,6 +559,12 @@ pub trait DispatchHandler {
     fn log_tx(&mut self, _p: &Packet, _len: usize) {}
     /// A TX failed, timed out or was refused (`logTxFail`).
     fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {}
+    /// An LBT refusal under [`LbtRefusal::Requeue`]: the TX did not start and the packet goes
+    /// back on the outbound queue, so it may still be sent. The default reports it as
+    /// [`log_tx_fail`](Self::log_tx_fail), as ZephCore's `onLbtRefused` does.
+    fn log_tx_requeued(&mut self, p: &Packet, len: usize) {
+        self.log_tx_fail(p, len);
+    }
 }
 
 #[derive(Debug)]
@@ -1057,7 +1063,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             }
         }
         let p = self.pool.get(&oh);
-        h.log_tx_fail(p, p.raw_len());
+        h.log_tx_requeued(p, p.raw_len());
         self.pool
             .queue_outbound(oh, priority, now.wrapping_add(retry));
     }
@@ -2255,6 +2261,51 @@ mod tests {
         f.radio().push(&[9, 0, 0xDD]);
         f.poll();
         assert_eq!(f.h.received.last().unwrap().1.payload[0], 0xDD);
+    }
+
+    /// Counts requeues apart from failures.
+    #[derive(Default)]
+    struct RequeueHandler {
+        failures: u32,
+        requeues: u32,
+    }
+
+    impl DispatchHandler for RequeueHandler {
+        fn lbt_refusal(&self) -> LbtRefusal {
+            LbtRefusal::Requeue
+        }
+        fn on_recv(&mut self, _io: &mut DispatchIo<'_>, _pkt: &mut Packet) -> RecvAction {
+            RecvAction::Release
+        }
+        fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {
+            self.failures += 1;
+        }
+        fn log_tx_requeued(&mut self, _p: &Packet, _len: usize) {
+            self.requeues += 1;
+        }
+    }
+
+    #[test]
+    fn lbt_requeue_is_reported_apart_from_a_failure_and_defaults_to_one() {
+        let mut f = Fx::new(RequeueHandler::default());
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.set(101);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        assert_eq!((f.h.requeues, f.h.failures), (1, 0));
+        assert_eq!(f.d.pool().outbound_total(), 1, "still queued");
+        // A handler that does not override it sees a failure, as before.
+        let mut z = zc(0);
+        z.radio().accept = false;
+        let p = z.packet();
+        z.send(p, 1, 0);
+        z.set(101);
+        z.poll();
+        assert_eq!(z.radio().attempts, 1);
+        assert_eq!(z.h.failures, 1);
+        assert_eq!(z.d.pool().outbound_total(), 1);
     }
 
     #[test]

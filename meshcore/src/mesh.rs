@@ -845,6 +845,11 @@ pub trait MeshHandler {
     fn log_tx(&mut self, _p: &Packet, _len: usize) {}
     /// See [`DispatchHandler::log_tx_fail`].
     fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {}
+    /// See [`DispatchHandler::log_tx_requeued`]. The default reports it as
+    /// [`log_tx_fail`](Self::log_tx_fail).
+    fn log_tx_requeued(&mut self, p: &Packet, len: usize) {
+        self.log_tx_fail(p, len);
+    }
 }
 
 /// The engine (upstream `Mesh` on `Dispatcher`, `StaticPoolPacketManager` and
@@ -1069,6 +1074,9 @@ impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
     }
     fn log_tx_fail(&mut self, p: &Packet, len: usize) {
         self.h.log_tx_fail(p, len);
+    }
+    fn log_tx_requeued(&mut self, p: &Packet, len: usize) {
+        self.h.log_tx_requeued(p, len);
     }
 }
 
