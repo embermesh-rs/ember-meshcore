@@ -436,11 +436,22 @@ mod oracle {
         // helpers/BaseChatMesh.cpp, helpers/MeshTimeSync.cpp, helpers/CommonCLI.cpp (companion build)
         // and src/StaticPoolPacketManager.cpp (#included by the harness), all real, over oracle/ccshim
         // + oracle/cshim. Names the CLI oracle also defines are renamed `zcc_` here. ----
+        // The `v.*` CLI (function text extracted from src/main_companion.cpp, not retyped).
+        let mc_cpp = fs::read_to_string(zcp.join("src/main_companion.cpp")).unwrap();
+        fs::write(
+            out.join("zc_companion_vcli.inc"),
+            extract(
+                &mc_cpp,
+                "static bool handle_vcontact_cli(const char *line, char *reply)",
+            ),
+        )
+        .unwrap();
         let mut b = cc::Build::new();
         common(&mut b);
         b.flag("-include")
             .flag(oracle.join("cshim/prelude.h").to_str().unwrap());
-        b.include(oracle.join("ccshim"))
+        b.include(&out)
+            .include(oracle.join("ccshim"))
             .include(oracle.join("cshim"))
             .include(oracle.join("zshim"))
             .include(zcp.join("include"))

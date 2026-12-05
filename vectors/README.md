@@ -342,7 +342,7 @@ from `addChannel`. Covers optional/extra padding, whitespace, interior `=`, NUL,
 non-ASCII, the URL-safe alphabet (`-`/`_` end the input), 15/16/17/24/32/33/48-byte keys. For decoded
 lengths over 32 upstream writes past its 32-byte secret; `decoded` records the full decoder output.
 
-### `companion.json` (15 sessions, 1485 steps)
+### `companion.json` (24 sessions, 1676 steps)
 ZephCore companion (the MeshCore app protocol): the real `app/CompanionMesh.cpp`, `app/VContact.cpp`,
 `helpers/BaseChatMesh.cpp`, `helpers/MeshTimeSync.cpp` and the companion build of `helpers/CommonCLI.cpp`
 (`ZEPHCORE_COMPANION`), over the ZephCore Mesh/Dispatcher/Packet/Identity of the `zephcore` oracle and
@@ -354,10 +354,10 @@ Harness (not ZephCore code): an in-memory `ZephyrDataStore` (contacts3 / adv_blo
 transcribed from `ZephyrDataStore.cpp`, 100 blob slots as with `/ext`, storage figures fixed at 12 / 1984
 KiB); the boot of `src/main_companion.cpp` (transcribed: `initNodePrefs`, GPS-interval override,
 `offgridNormalize`, contacts, channels, Public channel, identity, default name, `begin()`);
-`companion_cli_exec` without the v-contact and power-policy commands, over a `CompanionCLI.h` shell with
+`companion_cli_exec` with the `v.contact` commands (extracted text, see below) but without the power-policy commands, over a `CompanionCLI.h` shell with
 the radio-driver calls stubbed; no GNSS (`gps_*` as `ZephyrGPSManager.cpp` without `HAS_GNSS`), no
 environment sensors, battery 3987 mV, MCU 23.5 C; `sys_reboot` is recorded (`effects`), not run.
-`prefs.v_contact_enabled` is forced to `input.vcontact` (off except in `vcontact_default`).
+`prefs.v_contact_enabled` is forced to `input.vcontact` (off except in `vcontact_default` and the `vcontact_*` sessions).
 
 Input: `{self_prv, self_pub, rtc_base, t_start, t_end, airtime_base_ms, airtime_per_byte_ms, rng,
 connected, vcontact, boot_contacts, boot_blobs, steps}`. `boot_contacts` are contacts3 records (152
@@ -380,6 +380,51 @@ the 0xFF dummy type of a PATH return without extra); a consumer with another RNG
 (`em-conformance/tests/p3_companion.rs` in the `embermesh` repository, `canon`). Sessions: `info`, `short` (every opcode at
 lengths 1 and 2), `contacts`, `messages`, `send`, `channels`, `sign`, `cli`, `boot_store`,
 `vcontact_default`, `inbound`, `autoadd`, `queue_full`, `table_full`, `reboot`.
+
+**V-contact sessions (nine, appended after `reboot`; ZephCore `app/VContact.cpp`, 1.18.3 pin `c6e4958`).** All run with
+`vcontact: true` and the clock valid unless noted. The contact's key is derived by `deriveVContactKey`
+(SHA-256 of `"zc-vcontact" || prv[64] || counter`, then Ed25519 from that seed; counter 0 here) and read by the
+generator from the oracle's own dump (`vkey()`); nothing in the generator computes it. Steps are 400 ms apart unless
+the note says otherwise, and never exactly 300 ms after a PACKET_SENT (see the timer, below).
+
+| Session | What it pins |
+|---|---|
+| `vcontact_chat` | CLI chat by `SEND_TXT_MSG`: PACKET_SENT (direct, ack, 3000 ms); ack = `sha256(ts_le4 \| attempt&3 \| text \| self_pub)[0..4]` over the original text; `SEND_CONFIRMED` 300 ms later; first character lower-cased; replies queued as plain messages; a duplicate timestamp re-acks (same text, other attempt, other text) without re-running; timestamp 0 never recorded; txt types 1 and 3 accepted (`xx\|` tag reflected), 2 and 4 `ERR_UNSUPPORTED`; frame under 14 bytes and a non-v key prefix fall through to the normal handler; two sends 100 ms apart (the second flushes the first confirm); `APP_START` 5 ms after a send drops the pending confirm |
+| `vcontact_dedup` | the 16-slot timestamp ring: 17 timestamps, then resends of the 1st, 2nd, 3rd (each runs again: the eviction cascades) and the 17th (duplicate) |
+| `vcontact_lookup` | `GET_CONTACT_BY_KEY`, `GET_ADVERT_PATH` (`[cmd][reserved][7-byte prefix]`: direct, lastmod; re-stamped after a later `APP_START`), `RESET_PATH`; wrong key, short frames, trailing bytes |
+| `vcontact_flags` | `ADD_UPDATE_CONTACT` keeps only the flags byte (frame offset 34), answers OK; round trip through `GET_CONTACT_BY_KEY` and the dump, across `APP_START`; frames of 33, 34, 35 bytes; type ignored; a real contact is unaffected |
+| `vcontact_remove` | `REMOVE_CONTACT` hides it for the session (dump without it, count without it; chat and lookup still answer; a reply queues with no MSG_WAITING); `APP_START` brings it back with its flags |
+| `vcontact_telemetry` | `SEND_TELEMETRY_REQ`: PACKET_SENT with a tag from the RNG, then `PUSH_TELEMETRY_RESPONSE` (6-byte key prefix + LPP voltage/temperature); wrong key / short frame fall through. Nothing is ever started on the radio |
+| `vcontact_off` | `set v.contact off\|on\|0\|1` (from the chat and from `RUN_CLI_COMMAND`): `CONTACT_DELETED` push, flags cleared, reply still queued, then not intercepted and absent from the dump; `on` pushes `NEW_ADVERT` with flags 0; repeating the current state pushes nothing; bad argument |
+| `vcontact_dump` | the dump with the v-contact as the virtual tail: count = table + 1, `CONTACT_END` lastmod; `since` = lastmod excludes it, one less includes it; lastmod re-stamped by `APP_START`; `SET_ADVERT_NAME` pushes an advert |
+| `vcontact_clock` | clock before the build epoch: not activated (absent from the dump, lastmod 0, advert-path answers the current time), chat works; `SET_DEVICE_TIME` to a valid time activates it with a `NEW_ADVERT` push |
+
+**The 300 ms confirm (timer).** ZephCore sends `SEND_CONFIRMED` from a `k_work_delayable`. The oracle's Zephyr shim
+(`oracle/cshim/zephyr/kernel.h`) only marks the work scheduled and calls `mcx_k_work_record`; before these sessions
+nothing ran it. The companion harness now records the due time there and, once per scripted millisecond (before that
+millisecond's steps), runs the due works that live inside the `CompanionMesh` object, which is the v-contact's confirm
+only. `CommonCLI`'s reboot work is still only recorded (the reboot is an effect). So the delayed confirm **is** in the
+vectors: it appears in the result of the step whose window contains `t_send + 300`. Zephyr's work queue is asynchronous to
+the main loop, so a timer due in the same millisecond as a step has no defined order; the generator never schedules a step
+exactly 300 ms after a send, and a consumer need not match that case. The re-ack and the flush of a pending confirm by the
+next send (`vcontactFlushConfirm`) are exact. Not modelled: `k_work` execution latency, and the `transportTxIdle` gate that
+reboot-class commands use while a confirm is pending (the harness answers it, but no session reboots mid-confirm).
+
+**`v.*` CLI.** `handle_vcontact_cli` is extracted from `src/main_companion.cpp` at build time (`build.rs`,
+`zc_companion_vcli.inc`) and run first by the harness's `cli_exec`, as `companion_cli_exec` does. Its stubs: `power_policy`
+(no threshold), `mesh_events`. Not run, so not covered: `help` / `?` (the text lists `autoshutdown` only when
+`CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS` is set, which this board model does not define) and `get/set v.batteryalert`.
+
+**Not covered by these sessions.** `vcontactNotify` and its callers in `main_companion.cpp` (boot notice, battery alert,
+low-battery shutdown notice, the 2 x 128 B hold for an invalid clock), the private-key import path (delete, re-derive,
+advert), GPS-time activation, the counter > 0 key-derivation branch (first byte 0x00/0xFF; the identity in use derives at
+counter 0), and replies over 150 characters (chunking at line breaks: no companion CLI reply in this model is that long).
+Persisted flags: `ADD_UPDATE_CONTACT` calls `savePrefs` only when the flags byte changes, but the harness's in-memory
+store counts saves without exposing them and starts every session from default prefs, so persistence across a reboot is
+not observable; flags surviving `APP_START` is. The telemetry tag and nothing else in these sessions comes from the RNG
+(`rng` of the input, little-endian first four bytes; a second request takes the next four). The ack CRCs and the key were
+re-derived independently in Python (hashlib, RFC 8032 arithmetic) for the key and two acks (`vcontact_chat`); the rest is
+oracle output only.
 
 ### Not covered
 
