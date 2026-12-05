@@ -365,6 +365,7 @@ pub(crate) trait PoolOps {
     fn outbound_packet(&self, i: usize) -> Option<&Packet>;
     fn outbound_schedule(&self, i: usize) -> Option<u32>;
     fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool;
+    fn remove_outbound(&mut self, i: usize) -> Option<PacketHandle>;
 }
 
 impl<const N: usize> PoolOps for PacketPool<N> {
@@ -397,6 +398,9 @@ impl<const N: usize> PoolOps for PacketPool<N> {
     }
     fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool {
         PacketPool::reschedule_outbound(self, i, at)
+    }
+    fn remove_outbound(&mut self, i: usize) -> Option<PacketHandle> {
+        PacketPool::remove_outbound(self, i)
     }
 }
 
