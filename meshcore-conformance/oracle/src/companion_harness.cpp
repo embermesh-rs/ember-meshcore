@@ -56,7 +56,26 @@ static uint32_t g_now = 0;
 extern "C" int64_t k_uptime_get(void) { return g_now; }
 extern "C" uint32_t k_uptime_get_32(void) { return g_now; }
 extern "C" int32_t k_msleep(int32_t) { return 0; }
-extern "C" void mcx_k_work_record(const char *, struct k_work_delayable *, k_timeout_t) {}
+// k_work_schedule / k_work_reschedule (oracle/cshim/zephyr/kernel.h) call this: the harness keeps the due
+// time of every delayable work and runs the ones inside the CompanionMesh object (the v-contact's
+// SEND_CONFIRMED, 300 ms) from the session loop. Works elsewhere (CommonCLI's reboot work) are only
+// recorded: the reboot is an effect, not run.
+namespace {
+struct DueWork {
+  struct k_work_delayable *dw;
+  int64_t due;
+};
+std::vector<DueWork> g_due;
+}  // namespace
+extern "C" void mcx_k_work_record(const char *, struct k_work_delayable *dw, k_timeout_t t) {
+  for (auto &w : g_due) {
+    if (w.dw == dw) {
+      w.due = g_now + t.ticks;
+      return;
+    }
+  }
+  g_due.push_back({dw, (int64_t)g_now + t.ticks});
+}
 
 // ---- board model: XIAO nRF52840, no GNSS, no environment sensors --------------------------------
 extern "C" bool gps_is_available(void) { return false; }
@@ -404,8 +423,31 @@ struct Session {
   CommonCLI cli{g_board, rtc, sensors, nullptr, nullptr, &mesh.prefs, &cbs};
 };
 
+// ---- the `v.*` commands: handle_vcontact_cli of src/main_companion.cpp, function text extracted at
+// build time (build.rs), over the session's CompanionMesh. Not run: `help` / `?` (their text lists
+// `autoshutdown` only when CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS is set, which this board model does not
+// define) and `get/set v.batteryalert` (power_policy is a stub with no threshold: out of scope here).
+#define companion_mesh (g_session->mesh)
+#define ZEPHCORE_HAS_AUTO_SHUTDOWN 0
+#define MESH_EVENT_PREFS_DIRTY 0
+struct McxEvents {
+  int unused;
+} mesh_events;
+static inline void k_event_post(void *, uint32_t) {}
+struct McxPowerPolicy {
+  uint16_t alertThresholdMv() { return 0; }
+  void rearmAlert() {}
+} power_policy;
+#include "zc_companion_vcli.inc"
+#undef companion_mesh
+
 void cli_exec(const char *line, uint32_t sender_timestamp, uint8_t reply_hdr_used, char *reply) {
   reply[0] = '\0';
+  // companion_cli_exec: the v.* commands first, then the common CLI.
+  if (strcmp(line, "help") != 0 && strcmp(line, "?") != 0 && strstr(line, "v.batteryalert") == nullptr &&
+      handle_vcontact_cli(line, reply)) {
+    return;
+  }
   g_session->cli.setReplyHeaderUsed(reply_hdr_used);
   g_session->cli.handleCommand(sender_timestamp, line, reply);
 }
@@ -423,6 +465,7 @@ extern "C" size_t mcx_zc_companion_session(const mcx_comp_config *cfg, const mcx
   initialized = false;
   g_fs = MemFs();
   g_effects.clear();
+  g_due.clear();
   g_now = cfg->t_start;
 
   Session *s = new Session();
@@ -499,6 +542,17 @@ extern "C" size_t mcx_zc_companion_session(const mcx_comp_config *cfg, const mcx
     g_now = t;
     s->clock.now = t;
     s->radio.isr();
+    // Delayable works due now (before this millisecond's steps; Zephyr's work queue is asynchronous to the
+    // main loop, so this order is a model choice: the generator avoids steps exactly on a due time).
+    for (size_t k = 0; k < g_due.size(); k++) {
+      DueWork w = g_due[k];
+      const char *base = (const char *)&m;
+      const char *p = (const char *)w.dw;
+      if (w.dw->scheduled && w.due <= (int64_t)t && p >= base && p < base + sizeof(m)) {
+        w.dw->scheduled = 0;
+        w.dw->work.handler(&w.dw->work);
+      }
+    }
     while (si < n_steps && steps[si].t == t) {
       const mcx_comp_step &st = steps[si];
       fx[cur] = g_effects;

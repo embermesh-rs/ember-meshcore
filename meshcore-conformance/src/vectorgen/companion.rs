@@ -1368,6 +1368,358 @@ fn s_vcontact() -> Session {
     s
 }
 
+// ---- the v-contact (app/VContact.cpp) --------------------------------------------------------------
+const APP_START_FRAME: &[u8] = b"\x03\x00\x00\x00\x00\x00\x00mccli";
+const PACKET_CONTACT: u8 = 0x03;
+const PACKET_CONTACT_END: u8 = 0x04;
+
+/// A session with the v-contact enabled (ZephCore's default), clock valid.
+fn vc_session(label: &'static str, note: &'static str) -> Session {
+    let mut s = Session::new(label, note);
+    s.cfg.vcontact = true;
+    s
+}
+
+/// The v-contact's public key as the oracle derives it (`deriveVContactKey`, read from the 0x03 frame of
+/// the contact dump: nothing here recomputes it). The identity is fixed, so it is the same in every session.
+fn vkey() -> [u8; 32] {
+    let mut s = vc_session("vckey", "");
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    let i = s.app(vec![CMD_GET_CONTACTS]);
+    let out = s.run();
+    let f = Session::frames(&out, i)
+        .into_iter()
+        .rev()
+        .find(|f| f.first() == Some(&PACKET_CONTACT))
+        .expect("the dump ends with the v-contact");
+    f[1..33].try_into().unwrap()
+}
+
+fn vc_txt(txt_type: u8, attempt: u8, ts: u32, text: &str) -> Vec<u8> {
+    send_txt(txt_type, attempt, ts, &vkey(), text.as_bytes())
+}
+
+/// Drains the offline queue: `n` SYNC_NEXT_MESSAGE (the last answers NO_MORE_MSGS when `n` is generous).
+fn drain(s: &mut Session, n: usize) {
+    for _ in 0..n {
+        s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    }
+}
+
+fn s_vcontact_chat() -> Session {
+    let mut s = vc_session(
+        "vcontact_chat",
+        "v-contact CLI chat over SEND_TXT_MSG: ack = sha256(ts|attempt&3|text, self pub)[0..4] over the ORIGINAL text, PACKET_SENT then (300 ms later, harness timer) SEND_CONFIRMED, first character lower-cased, replies queued as plain messages; the same timestamp re-acked without re-running (also with another attempt or text); timestamp 0 never deduplicated; types 1 and 3 accepted, 2 and 4 ERR_UNSUPPORTED; a non-v key prefix (ERR_NOT_FOUND) or a frame under 14 bytes (ERR_ILLEGAL_ARG) falls through to the ordinary handler; a send 100 ms after another flushes the pending confirm first. Steps are 400 ms apart unless noted, never exactly 300 ms (the order of a due timer against a step in the same millisecond is not specified)",
+    );
+    let a = &peers()[0];
+    let ts = RTC_BASE + 10;
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    // Autocapitalised command: ack over "Get name", the CLI sees "get name".
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts, "Get name"));
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    // Resend: same timestamp. Same text and attempt; another attempt; another text.
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts, "Get name"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 1, ts, "Get name"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 2, ts, "ver"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 7, ts, "ver")); // attempt & 3 = 3, still a duplicate
+    drain(&mut s, 2);
+    // Timestamp 0: never recorded, runs every time.
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, 0, "get role"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, 0, "get role"));
+    // CLI_DATA (1) and CLI_COMMAND (3) with the `xx|` tag (reflected); SIGNED_PLAIN (2) and 4 are refused.
+    s.app(vc_txt(TXT_TYPE_CLI_DATA, 0, ts + 1, "ver"));
+    s.app(vc_txt(TXT_TYPE_CLI_COMMAND, 1, ts + 2, "xx|ver"));
+    s.app(vc_txt(TXT_TYPE_SIGNED_PLAIN, 0, ts + 3, "ver"));
+    s.app(vc_txt(4, 0, ts + 4, "ver"));
+    // No reply (empty), unknown command, only the first letter folded, a one-byte command.
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 5, "nonsense"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 6, "GET NAME"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 7, "x"));
+    // The frame is too short for a text (13 bytes), or the key prefix does not match: normal path.
+    let short = vc_txt(TXT_TYPE_PLAIN, 0, ts + 8, "");
+    s.app(short);
+    s.app(send_txt(TXT_TYPE_PLAIN, 0, ts + 9, &a.pk(), b"hello"));
+    let mut off_by_one = vc_txt(TXT_TYPE_PLAIN, 0, ts + 10, "ver");
+    off_by_one[12] ^= 1; // last byte of the 6-byte key prefix
+    s.app(off_by_one);
+    drain(&mut s, 12);
+    // Two sends 100 ms apart: the second flushes the first's pending confirm (one slot), then its own
+    // fires 300 ms after it.
+    s.gap = 100;
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 20, "ver"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 21, "get role"));
+    s.gap = 400;
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 22, "get role"));
+    drain(&mut s, 5);
+    // APP_START drops a confirm still pending (5 ms after its PACKET_SENT).
+    s.gap = 5;
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 23, "ver"));
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.gap = 400;
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s
+}
+
+fn s_vcontact_dedup() -> Session {
+    let mut s = vc_session(
+        "vcontact_dedup",
+        "the 16-slot timestamp ring: 17 distinct timestamps (the 17th overwrites the 1st), then resends of the 1st, 2nd and 3rd (each runs again, because each resend is recorded over the next-oldest slot, so the eviction cascades) and of the 17th (a duplicate); steps 50 ms apart so each confirm is flushed by the next send, the last fires 300 ms after its PACKET_SENT",
+    );
+    let ts = RTC_BASE + 100;
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s.gap = 50;
+    for i in 0..17 {
+        s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + i, "get role"));
+    }
+    for i in [0, 1, 2, 16] {
+        s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + i, "get role"));
+    }
+    s.gap = 400;
+    drain(&mut s, 25);
+    s
+}
+
+fn s_vcontact_lookup() -> Session {
+    let mut s = vc_session(
+        "vcontact_lookup",
+        "GET_CONTACT_BY_KEY (full key; a wrong key falls through to ERR_NOT_FOUND, 31 bytes to ERR_ILLEGAL_ARG), GET_ADVERT_PATH ([cmd][reserved][7-byte prefix]: direct, lastmod; wrong prefix falls through to ERR_NOT_FOUND, an 8-byte frame to ERR_ILLEGAL_ARG), RESET_PATH (OK)",
+    );
+    let vk = vkey();
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk[..31]));
+    let mut bad = vk;
+    bad[31] ^= 0x80;
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &bad));
+    let mut p = vec![0u8];
+    p.extend_from_slice(&vk[..7]);
+    s.app(cmd(CMD_GET_ADVERT_PATH, &p));
+    s.app(cmd(CMD_GET_ADVERT_PATH, &p[..7])); // 8 bytes: one short of the 7-byte prefix
+    p[7] ^= 1;
+    s.app(cmd(CMD_GET_ADVERT_PATH, &p));
+    let mut p2 = vec![0x55u8];
+    p2.extend_from_slice(&vk[..7]); // the reserved byte is not checked
+    p2.extend_from_slice(&[1, 2, 3]); // trailing bytes ignored
+    s.app(cmd(CMD_GET_ADVERT_PATH, &p2));
+    s.app(cmd(CMD_RESET_PATH, &vk));
+    s.app(cmd(CMD_RESET_PATH, &bad));
+    let mut long = vk.to_vec();
+    long.extend_from_slice(&[9; 5]);
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &long)); // trailing bytes ignored
+    s.app(cmd(CMD_RESET_PATH, &vk[..31]));
+    // After the next APP_START the contact is re-stamped (a second later).
+    s.wait(2000);
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(cmd(CMD_GET_ADVERT_PATH, &{
+        let mut q = vec![0u8];
+        q.extend_from_slice(&vk[..7]);
+        q
+    }));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s
+}
+
+fn s_vcontact_flags() -> Session {
+    let mut s = vc_session(
+        "vcontact_flags",
+        "ADD_UPDATE_CONTACT on the v-contact: only the flags byte (offset 34 of the frame; saved to prefs, which the harness counts but does not expose) is kept, the answer is OK; shown by GET_CONTACT_BY_KEY and the contact dump (flags survive APP_START); frames of 33 and 34 bytes change nothing; the type byte is ignored",
+    );
+    let vk = vkey();
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(add_contact(
+        &vk,
+        1,
+        0x01,
+        0,
+        &[],
+        "vfavourite",
+        0,
+        None,
+        None,
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    // Short frames: 33 bytes (key only) and 34 (type, no flags): flags untouched.
+    let full = add_contact(&vk, 1, 0x00, 0, &[], "x", 0, None, None);
+    s.app(full[..33].to_vec());
+    s.app(full[..34].to_vec());
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    // 35 bytes: type and flags only. Type 2 (repeater) and flags 0xFF: type is not stored.
+    let mut f = add_contact(
+        &vk,
+        2,
+        0xFF,
+        7,
+        &[1, 2],
+        "other name",
+        5,
+        Some((1, 2)),
+        Some(9),
+    );
+    s.app(f[..35].to_vec());
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    f[34] = 0x0A;
+    s.app(f);
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    // A real contact is still added normally by the same opcode (key not the v-contact's).
+    let a = &peers()[0];
+    s.app(add_contact(
+        &a.pk(),
+        1,
+        0x01,
+        0xFF,
+        &[],
+        "Alice",
+        RTC_BASE - 500,
+        None,
+        None,
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // Back to 0.
+    s.app(add_contact(&vk, 1, 0x00, 0, &[], "x", 0, None, None));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s
+}
+
+fn s_vcontact_remove() -> Session {
+    let mut s = vc_session(
+        "vcontact_remove",
+        "REMOVE_CONTACT hides the v-contact for the session: OK, then it is absent from GET_CONTACTS (count, tail) while GET_CONTACT_BY_KEY and chat still answer; a chat reply is queued WITHOUT MSG_WAITING while hidden; flags are kept; APP_START brings it back (dump, then the queued reply is waiting for sync)",
+    );
+    let vk = vkey();
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(add_contact(&vk, 1, 0x01, 0, &[], "x", 0, None, None));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s.app(cmd(CMD_REMOVE_CONTACT, &vk));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s.app(cmd(CMD_REMOVE_CONTACT, &vk)); // again: still OK
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, RTC_BASE + 30, "get role"));
+    s.app(cmd(CMD_REMOVE_CONTACT, &vk[..31])); // short: falls through, ERR_ILLEGAL_ARG
+    s.wait(2000);
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s
+}
+
+fn s_vcontact_telemetry() -> Session {
+    let mut s = vc_session(
+        "vcontact_telemetry",
+        "SEND_TELEMETRY_REQ ([cmd][3 reserved][32-byte key]) to the v-contact: PACKET_SENT (direct, 3000 ms) with a tag from the RNG (the first four bytes of `rng`, little endian; a consumer with another RNG masks it) then PUSH_TELEMETRY_RESPONSE under the v-key (6-byte prefix) carrying the node's own telemetry; a wrong key or a short frame falls through; no packet is ever started on the radio",
+    );
+    let vk = vkey();
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    let mut f = vec![0u8; 3];
+    f.extend_from_slice(&vk);
+    s.app(cmd(CMD_SEND_TELEMETRY_REQ, &f));
+    let mut f2 = vec![1u8, 2, 3];
+    f2.extend_from_slice(&vk);
+    s.app(cmd(CMD_SEND_TELEMETRY_REQ, &f2)); // reserved bytes are not checked; a second tag
+    let mut bad = f.clone();
+    bad[10] ^= 1;
+    s.app(cmd(CMD_SEND_TELEMETRY_REQ, &bad));
+    s.app(cmd(CMD_SEND_TELEMETRY_REQ, &f[..f.len() - 1]));
+    s
+}
+
+fn s_vcontact_off() -> Session {
+    let mut s = vc_session(
+        "vcontact_off",
+        "`set v.contact off` (handle_vcontact_cli, text extracted from src/main_companion.cpp): PUSH_CONTACT_DELETED with the v-key and flags cleared; the reply is still queued; afterwards the v-contact is not intercepted (chat and lookups fall through), is absent from the dump; `set v.contact on` pushes NEW_ADVERT (flags 0, lastmod = now); `get v.contact`; bad argument; `0` / `1`; `off` twice pushes once. Run from the v-contact chat and from RUN_CLI_COMMAND",
+    );
+    let vk = vkey();
+    let ts = RTC_BASE + 50;
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(add_contact(&vk, 1, 0x01, 0, &[], "x", 0, None, None));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts, "get v.contact"));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 1, "set v.contact off"));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 2, "get role"));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"get v.contact"));
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"set v.contact off")); // already off: no push
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"set v.contact maybe"));
+    s.wait(1500);
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"set v.contact 1"));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"set v.contact on")); // already on: no push
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, ts + 3, "get v.contact"));
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"set v.contact  0")); // extra space skipped
+    s.app(cmd(CMD_RUN_CLI_COMMAND, b"get v.contact"));
+    drain(&mut s, 8);
+    s
+}
+
+fn s_vcontact_dump() -> Session {
+    let mut s = vc_session(
+        "vcontact_dump",
+        "contact dump with the v-contact as the virtual tail entry: CONTACT_START count = table + 1, the table, the v-contact (flags from prefs, path 0, name \"v\" + node name), CONTACT_END with the greatest lastmod; APP_START re-stamps lastmod (3 s later); `since` equal to lastmod excludes it, one less includes it (the count stays unfiltered)",
+    );
+    let [a, _r, c, _d] = peers();
+    s.cfg.boot_contacts.push(contact_record(
+        &a,
+        0x01,
+        0xFF,
+        RTC_BASE - 500,
+        RTC_BASE - 400,
+    ));
+    s.cfg
+        .boot_contacts
+        .push(contact_record(&c, 0, 2, RTC_BASE - 300, RTC_BASE - 200));
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.wait(3000);
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    let i = s.app(vec![CMD_GET_CONTACTS]);
+    let out = s.run();
+    let end = Session::frames(&out, i)
+        .into_iter()
+        .find(|f| f.first() == Some(&PACKET_CONTACT_END))
+        .expect("CONTACT_END");
+    let last = u32::from_le_bytes(end[1..5].try_into().unwrap());
+    s.app(cmd(CMD_GET_CONTACTS, &le32(last)));
+    s.app(cmd(CMD_GET_CONTACTS, &le32(last - 1)));
+    s.app(cmd(CMD_GET_CONTACTS, &le32(RTC_BASE - 300)));
+    // A rename pushes an advert for the v-contact (name "v" + node name, lastmod bumped).
+    s.wait(1000);
+    s.app(cmd(CMD_SET_ADVERT_NAME, b"Renamed"));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s
+}
+
+fn s_vcontact_clock() -> Session {
+    let mut s = vc_session(
+        "vcontact_clock",
+        "clock never synced (RTC 2001, before the build epoch): the v-contact is not activated (absent from the dump, lastmod 0 in GET_CONTACT_BY_KEY, GET_ADVERT_PATH answers the current time) but chat works; SET_DEVICE_TIME to a valid time activates it with a NEW_ADVERT push, and then it is in the dump",
+    );
+    s.cfg.rtc_base = 1_000_000_000;
+    let vk = vkey();
+    s.app(cmd(CMD_APP_START, APP_START_FRAME));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    let mut p = vec![0u8];
+    p.extend_from_slice(&vk[..7]);
+    s.app(cmd(CMD_GET_ADVERT_PATH, &p));
+    s.app(vc_txt(TXT_TYPE_PLAIN, 0, 1_000_000_010, "get role"));
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s.app(cmd(CMD_SET_DEVICE_TIME, &le32(RTC_BASE + 5)));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    s
+}
+
 /// A peer packet of `kind` (raw / control), zero hop.
 fn peer_plain(kind: PeerKind, p: &Peer, data: &[u8]) -> Vec<u8> {
     let mut r = base_req(kind, p, &[0; 32]);
@@ -1651,6 +2003,15 @@ pub fn cases() -> Vec<Value> {
         s_queue_full(),
         s_table_full(),
         s_reboot(),
+        s_vcontact_chat(),
+        s_vcontact_dedup(),
+        s_vcontact_lookup(),
+        s_vcontact_flags(),
+        s_vcontact_remove(),
+        s_vcontact_telemetry(),
+        s_vcontact_off(),
+        s_vcontact_dump(),
+        s_vcontact_clock(),
     ] {
         s.case(&mut out);
     }
