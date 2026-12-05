@@ -258,6 +258,18 @@ impl<'a> MeshCtx<'a> {
         self.pool.reschedule_outbound(i, at)
     }
 
+    /// Removes the `i`th queued packet and frees its slot (`removeOutboundByIdx`); false if `i`
+    /// is out of range.
+    pub fn remove_outbound(&mut self, i: usize) -> bool {
+        match self.pool.remove_outbound(i) {
+            Some(h) => {
+                self.pool.free(h);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Allocates an empty packet; sets the dispatcher's `ERR_EVENT_FULL` if the pool is empty
     /// (`obtainNewPacket`).
     pub fn obtain_new_packet(&mut self) -> Option<PacketHandle> {
@@ -2780,6 +2792,44 @@ mod tests {
         a.mesh.poll(&mut h, &mut env);
         assert_eq!(h.0.events, vec![Ev::Dup]);
         assert_eq!(a.mesh.dispatcher().pool().outbound_schedule(0), Some(6000));
+    }
+
+    #[test]
+    fn hooks_can_remove_pending_retransmits() {
+        struct Drop(H);
+        impl MeshHandler for Drop {
+            fn allow_packet_forward(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+                true
+            }
+            fn retransmit_delay_ms(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+                1000
+            }
+            fn on_duplicate_heard(&mut self, c: &mut MeshCtx<'_>, _p: &Packet) {
+                assert_eq!(c.outbound_total(), 1);
+                let free = c.free_slots();
+                assert!(!c.remove_outbound(1));
+                assert!(c.remove_outbound(0));
+                assert_eq!(c.outbound_total(), 0);
+                assert_eq!(c.free_slots(), free + 1);
+                assert!(!c.remove_outbound(0));
+                self.0.events.push(Ev::Dup);
+            }
+        }
+        let (mut a, _, _) = nodes();
+        let mut h = Drop(H::default());
+        let f = frame(0x09, 0, &[], &[0x55, 0x66, 1, 2, 3]);
+        let mut env = Env {
+            ms: &a.clock,
+            rtc: &mut a.rtc,
+            rng: &mut a.rng,
+        };
+        a.mesh.radio().push(&f);
+        a.mesh.poll(&mut h, &mut env);
+        assert_eq!(a.mesh.dispatcher().pool().outbound_total(), 1);
+        a.mesh.radio().push(&f);
+        a.mesh.poll(&mut h, &mut env);
+        assert_eq!(h.0.events, vec![Ev::Dup]);
+        assert_eq!(a.mesh.dispatcher().pool().outbound_total(), 0);
     }
 
     /// Arbitrary frames: no panic, every slot returns to the pool.
