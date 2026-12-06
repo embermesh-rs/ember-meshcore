@@ -103,6 +103,44 @@ pub fn mac_then_decrypt(secret: &[u8; 32], dest: &mut [u8], src: &[u8]) -> Optio
     Some(ct.len())
 }
 
+/// AES-128 block decryptor with its key schedule expanded once.
+///
+/// The key is `secret[..16]`, as in [`mac_then_decrypt`]. Use this when many blocks are tried
+/// under the same key, so the key schedule is not rebuilt for each one. The key schedule is
+/// zeroized when the value is dropped (the `aes` crate's `Drop` impl, enabled by this crate's
+/// `zeroize` feature). The type does not implement `Clone` or `Copy`, so the key is not copied.
+pub struct BlockDecryptor(Aes128);
+
+impl BlockDecryptor {
+    /// Expands the AES key `secret[..16]`.
+    pub fn new(secret: &[u8; 32]) -> Self {
+        Self(aes_new(secret))
+    }
+
+    /// Decrypts one 16-byte block in place (AES-128 ECB, a single block, no padding handling).
+    pub fn decrypt(&self, block: &mut [u8; CIPHER_BLOCK_SIZE]) {
+        self.0.decrypt_block(block.into());
+    }
+}
+
+impl core::fmt::Debug for BlockDecryptor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The key schedule is secret, so it is not printed.
+        f.debug_struct("BlockDecryptor").finish_non_exhaustive()
+    }
+}
+
+/// Returns `true` if `mac` is the 2-byte MAC of `ct` under `secret`.
+///
+/// The MAC is HMAC-SHA256 keyed with all 32 bytes of `secret` over `ct`, truncated to
+/// [`CIPHER_MAC_SIZE`] bytes, as written by [`encrypt_then_mac`]. The comparison is constant
+/// time. `ct` is not checked for length or block alignment.
+pub fn mac_matches(secret: &[u8; 32], mac: &[u8; CIPHER_MAC_SIZE], ct: &[u8]) -> bool {
+    let mut computed = [0u8; CIPHER_MAC_SIZE];
+    hmac_sha256_into(&mut computed, secret, &[ct]);
+    bool::from(computed.ct_eq(mac))
+}
+
 fn hmac_new(key: &[u8]) -> HmacSha256 {
     HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length")
 }
@@ -279,5 +317,109 @@ mod tests {
         encrypt_then_mac(&secret, &mut ct, &[1; 20]);
         let mut dest = [0u8; 31];
         assert_eq!(mac_then_decrypt(&secret, &mut dest, &ct), None);
+    }
+
+    /// FIPS-197 C.1: key 000102..0f, plaintext 001122..ff, ciphertext 69c4e0d8...5a.
+    #[test]
+    fn block_decryptor_matches_fips197_vector() {
+        let mut secret = [0xA5u8; 32];
+        secret[..16].copy_from_slice(&hex::<16>("000102030405060708090a0b0c0d0e0f"));
+        let dec = BlockDecryptor::new(&secret);
+        let mut block: [u8; 16] = hex("69c4e0d86a7b0430d8cdb78070b4c55a");
+        dec.decrypt(&mut block);
+        assert_eq!(block, hex::<16>("00112233445566778899aabbccddeeff"));
+    }
+
+    /// Only `secret[..16]` is the AES key; bytes 16..32 are the MAC key and must not change
+    /// the block cipher.
+    #[test]
+    fn block_decryptor_ignores_mac_half_of_secret() {
+        let mut a = [0u8; 32];
+        a[..16].copy_from_slice(&[0x11; 16]);
+        let mut b = a;
+        b[16..].fill(0xEE);
+        let mut x = [0x42u8; 16];
+        let mut y = x;
+        BlockDecryptor::new(&a).decrypt(&mut x);
+        BlockDecryptor::new(&b).decrypt(&mut y);
+        assert_eq!(x, y);
+    }
+
+    #[test]
+    fn block_decryptor_inverts_encrypt_then_mac_ecb() {
+        let secret = [0x3Cu8; 32];
+        let pt: [u8; 16] = hex("0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+        let mut out = [0u8; 2 + 16];
+        assert_eq!(encrypt_then_mac(&secret, &mut out, &pt), 18);
+        let (_, ct) = out.split_at(CIPHER_MAC_SIZE);
+        let dec = BlockDecryptor::new(&secret);
+        // Each ECB block on its own, including repeated blocks.
+        let mut block: [u8; 16] = ct.try_into().expect("one 16-byte block");
+        dec.decrypt(&mut block);
+        assert_eq!(block, pt);
+
+        let mut two_pt = [0u8; 32];
+        two_pt[..16].copy_from_slice(&pt);
+        two_pt[16..].copy_from_slice(&pt);
+        let mut two = [0u8; 2 + 32];
+        assert_eq!(encrypt_then_mac(&secret, &mut two, &two_pt), 34);
+        for block in two[2..].as_chunks::<16>().0 {
+            let mut b = *block;
+            dec.decrypt(&mut b);
+            assert_eq!(b, pt);
+        }
+    }
+
+    #[test]
+    fn block_decryptor_debug_hides_key() {
+        let dec = BlockDecryptor::new(&[0x77; 32]);
+        let s = alloc_free_debug(&dec);
+        assert!(s.contains("BlockDecryptor"));
+        assert!(!s.contains("77"));
+    }
+
+    /// Formats `Debug` into a fixed buffer, since the crate is `no_std` with no alloc.
+    fn alloc_free_debug(v: &impl core::fmt::Debug) -> heapless::String<128> {
+        let mut s = heapless::String::<128>::new();
+        core::fmt::Write::write_fmt(&mut s, format_args!("{v:?}")).expect("fits in 128 bytes");
+        s
+    }
+
+    #[test]
+    fn mac_matches_accepts_encrypt_then_mac_output() {
+        let secret = [0x9Au8; 32];
+        let msg = b"hello, mesh! this spans two blocks";
+        let mut out = [0u8; 2 + 48];
+        let n = encrypt_then_mac(&secret, &mut out, msg);
+        let mac: [u8; 2] = out[..2].try_into().expect("2-byte MAC");
+        assert!(mac_matches(&secret, &mac, &out[2..n]));
+        // Empty ciphertext: MAC of nothing, as upstream writes it.
+        let mut empty = [0u8; 2];
+        assert_eq!(encrypt_then_mac(&secret, &mut empty, &[]), 2);
+        let empty_mac: [u8; 2] = empty;
+        assert!(mac_matches(&secret, &empty_mac, &[]));
+    }
+
+    #[test]
+    fn mac_matches_rejects_one_byte_change() {
+        let secret = [0x9Au8; 32];
+        let mut out = [0u8; 2 + 32];
+        let n = encrypt_then_mac(&secret, &mut out, &[0x5A; 20]);
+        let mac: [u8; 2] = out[..2].try_into().expect("2-byte MAC");
+        let ct = &out[2..n];
+        for i in 0..ct.len() {
+            let mut bad = [0u8; 32];
+            bad[..ct.len()].copy_from_slice(ct);
+            bad[i] ^= 0x01;
+            assert!(!mac_matches(&secret, &mac, &bad[..ct.len()]), "ct byte {i}");
+        }
+        for i in 0..2 {
+            let mut bad = mac;
+            bad[i] ^= 0x80;
+            assert!(!mac_matches(&secret, &bad, ct), "mac byte {i}");
+        }
+        let mut other = secret;
+        other[31] ^= 1; // The MAC key is all 32 bytes.
+        assert!(!mac_matches(&other, &mac, ct));
     }
 }
