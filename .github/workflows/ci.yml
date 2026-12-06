@@ -63,6 +63,8 @@ jobs:
         run: rustup toolchain install
       - name: cargo test
         run: cargo test --locked --workspace
+      - name: cargo test ember-meshcore with crypto-v2
+        run: cargo test --locked -p ember-meshcore --features crypto-v2
   thumb:
     name: no_std build (thumbv7em-none-eabihf)
     needs: lint
@@ -84,3 +86,5 @@ jobs:
         run: rustup toolchain install
       - name: cargo build ember-meshcore for thumb
         run: cargo build --locked -p ember-meshcore --target thumbv7em-none-eabihf
+      - name: cargo build ember-meshcore for thumb with crypto-v2
+        run: cargo build --locked -p ember-meshcore --target thumbv7em-none-eabihf --features crypto-v2

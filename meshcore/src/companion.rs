@@ -2190,7 +2190,7 @@ mod tests {
         assert_eq!(strzcpy::<4>(b"ab"), *b"ab\0\0");
         assert_eq!(strzcpy::<4>(b"a\0bcd"), *b"a\0\0\0");
         assert_eq!(strzcpy::<1>(b"x"), [0]);
-        assert_eq!(strzcpy::<0>(b"x"), []);
+        assert_eq!(strzcpy::<0>(b"x"), [0u8; 0]);
     }
 
     #[test]
