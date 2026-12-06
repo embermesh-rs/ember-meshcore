@@ -356,7 +356,9 @@ Independent cross-check: `python3 -I meshcore-conformance/tools/crosscheck.py` r
 with hashlib/hmac, and (when Python's `cryptography` package is installed) every `seal` envelope and every `open`
 verdict with its `AESSIV` plus the length rules above: all 153 `seal` and 367 `open` cases agree.
 Replay: `meshcore-conformance/tests/flux_vectors.rs` checks the structure and the pad / length / ctx relations
-without any crypto; the Rust AES-SIV implementation does not exist yet and will replay these cases later.
+without any crypto. The Rust implementation (`meshcore`, feature `crypto-v2`, `envelope/siv.rs`) replays every
+`kdf` (key, k1, k2; not `policy_id`), `cmac`, `siv_raw`, `seal` and `open` case in its unit tests:
+`cargo test -p ember-meshcore --features crypto-v2`.
 Not covered: `Mesh.cpp` / `BaseChatMesh.cpp` (the policy table, auto-upgrade, the retry that re-seals as v1),
 the nRF52 CC310 hardware path (`USE_CC310_HW_CRYPTO`), the ESP32 AES peripheral path.
 

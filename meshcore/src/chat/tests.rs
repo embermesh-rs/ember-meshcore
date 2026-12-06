@@ -85,6 +85,8 @@ struct TH {
     blobs: StdVec<(StdVec<u8>, StdVec<u8>)>,
     scoped: StdVec<(u8, u32)>,
     forward: bool,
+    /// `accept_envelope` also takes envelopes other than V1.
+    accept_v2: bool,
 }
 
 impl TH {
@@ -103,6 +105,7 @@ impl TH {
             blobs: StdVec::new(),
             scoped: StdVec::new(),
             forward: false,
+            accept_v2: false,
         }
     }
     fn take(&mut self) -> StdVec<Ev> {
@@ -312,6 +315,9 @@ impl ChatHandler for TH {
         self.blobs.retain(|b| b.0 != key);
         self.blobs.push((key.to_vec(), src.to_vec()));
         true
+    }
+    fn accept_envelope(&mut self, _from: ChatPeer<'_>, env: Envelope) -> bool {
+        env == Envelope::V1 || self.accept_v2
     }
 }
 
@@ -2218,4 +2224,101 @@ fn default_envelope_hooks_send_and_accept_only_v1() {
         EnvelopePeer::Anon(&id),
         Envelope::TestOnly
     ));
+}
+
+/// Short V2 plaintexts (0 to 20 bytes, which V1 padding never produced) through every ChatMesh
+/// receive path: TXT_MSG, REQ, RESPONSE, PATH, ANON_REQ, GRP_TXT and GRP_DATA. Nothing may
+/// panic or read past the plaintext; a short valid text still arrives.
+#[cfg(feature = "crypto-v2")]
+mod v2_short_plaintexts {
+    use super::*;
+    use crate::envelope::{self, KeyCtx, KeyRole};
+
+    /// A flood frame `header ‖ path_len 0 ‖ head ‖ V2 envelope`, with FluxCore's context
+    /// `type ‖ head`. An empty plaintext cannot be sealed; it is sent as 16 bytes, a length the
+    /// receiver refuses before any key work.
+    fn v2_frame(ty: u8, head: &[u8], secret: &[u8; 32], plain: &[u8]) -> StdVec<u8> {
+        let mut ctx = vec![ty];
+        ctx.extend_from_slice(head);
+        let mut f = vec![(ty << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD, 0];
+        f.extend_from_slice(head);
+        if plain.is_empty() {
+            f.extend_from_slice(&[0xA5; 16]);
+            return f;
+        }
+        let mut env = [0u8; MAX_PACKET_PAYLOAD];
+        let mut key = KeyCtx::new(secret, KeyRole::Peer);
+        let n = envelope::seal(Envelope::V2Siv, &mut key, &[&ctx], &mut env, plain).unwrap();
+        f.extend_from_slice(&env[..n]);
+        f
+    }
+
+    /// Plaintexts of length `n`: fixed fills, a counter, and a recent timestamp followed by
+    /// each flags or request byte the handlers branch on, then text.
+    fn patterns(n: usize, ts: u32) -> StdVec<StdVec<u8>> {
+        let mut v = vec![
+            vec![0u8; n],
+            vec![0xFFu8; n],
+            (0..n).map(|i| i as u8).collect(),
+        ];
+        for b4 in [0x00, 0x01, 0x04, 0x05, 0x08, 0x0C, 0xFF] {
+            let mut d: StdVec<u8> = ts.to_le_bytes().to_vec();
+            d.push(b4);
+            d.extend(b"hello, short v2 text".iter());
+            d.truncate(n);
+            d.resize(n, 0);
+            v.push(d);
+        }
+        // Equal frames would be dropped as duplicates by the seen table.
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn every_receive_path_survives_short_plaintexts() {
+        let (mut a, b) = linked_pair();
+        a.h().accept_v2 = true;
+        let s = secret(&a, &b);
+        let ch = a.add_channel();
+        let ts = a.rtc.0 + 10;
+        let peer_head = [a.hash(), b.hash()];
+        let mut anon_head = vec![a.hash()];
+        anon_head.extend_from_slice(&b.key());
+        let mut frames = 0;
+        for n in 0..=20 {
+            for plain in patterns(n, ts) {
+                let cases: [(u8, &[u8], &[u8; 32]); 7] = [
+                    (PAYLOAD_TYPE_TXT_MSG, &peer_head, &s),
+                    (PAYLOAD_TYPE_REQ, &peer_head, &s),
+                    (PAYLOAD_TYPE_RESPONSE, &peer_head, &s),
+                    (PAYLOAD_TYPE_PATH, &peer_head, &s),
+                    (PAYLOAD_TYPE_ANON_REQ, &anon_head, &s),
+                    (PAYLOAD_TYPE_GRP_TXT, &ch.hash, &ch.secret),
+                    (PAYLOAD_TYPE_GRP_DATA, &ch.hash, &ch.secret),
+                ];
+                for (ty, head, key) in cases {
+                    a.rx(&v2_frame(ty, head, key, &plain));
+                    frames += 1;
+                    // Send whatever the handlers queued (ACKs, path returns, replies) so the
+                    // pool never runs dry.
+                    a.flush_tx(60_000);
+                    a.h().take();
+                }
+            }
+        }
+        assert!(frames > 21 * 7 * 3, "{frames}");
+
+        // A short, exact v2 text still arrives: timestamp, flags 0, "hi", no NUL, no padding.
+        let mut txt = (ts + 100).to_le_bytes().to_vec();
+        txt.push(0);
+        txt.extend_from_slice(b"hi");
+        a.rx(&v2_frame(PAYLOAD_TYPE_TXT_MSG, &peer_head, &s, &txt));
+        let ev = a.h().take();
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, Ev::Msg { text, .. } if text == b"hi")),
+            "{ev:?}"
+        );
+    }
 }

@@ -403,6 +403,15 @@ impl<'a> MeshCtx<'a> {
         let p = self.pool.get_mut(&h);
         let ty = [p.payload_type()];
         let hdr = layout.header_len();
+        // FluxCore (`Mesh::fitsPayload`) sends v2 only when the header, the data and the most a v2
+        // envelope can add fit the payload, even where this envelope would need no pad byte.
+        #[cfg(feature = "crypto-v2")]
+        if env == Envelope::V2Siv
+            && hdr + data.len() + envelope::V2_SIV_OVERHEAD_MAX > MAX_PACKET_PAYLOAD
+        {
+            self.pool.free(h);
+            return None;
+        }
         // Every header fits in the payload; the checked split shares the failure path.
         let sealed = p
             .payload
@@ -874,8 +883,12 @@ pub trait MeshHandler {
 
     // ---- events (Mesh.h:95-167) --------------------------------------------------------------
 
-    /// Decrypted TXT_MSG, REQ or RESPONSE from peer `sender` (`onPeerDataRecv`). `data`
-    /// includes the cipher's zero padding.
+    /// Decrypted TXT_MSG, REQ or RESPONSE from peer `sender` (`onPeerDataRecv`).
+    ///
+    /// Under [`Envelope::V1`] `data` includes the cipher's zero padding, so it is a multiple of
+    /// 16 bytes long. Under a newer envelope (`V2Siv`, `crypto-v2` feature) it is exactly the
+    /// sealed plaintext, which can be shorter than 16 bytes. A handler must check the length
+    /// before it reads a field and must not rely on padding or a trailing NUL.
     fn on_peer_data_recv(
         &mut self,
         _ctx: &mut MeshCtx<'_>,
@@ -913,7 +926,8 @@ pub trait MeshHandler {
         _app_data: &[u8],
     ) {
     }
-    /// A decrypted ANON_REQ (`onAnonDataRecv`).
+    /// A decrypted ANON_REQ (`onAnonDataRecv`). `data` is padded under V1 and exact under a
+    /// newer envelope, as for [`on_peer_data_recv`](Self::on_peer_data_recv).
     fn on_anon_data_recv(
         &mut self,
         _ctx: &mut MeshCtx<'_>,
@@ -923,7 +937,8 @@ pub trait MeshHandler {
         _data: &[u8],
     ) {
     }
-    /// A decrypted GRP_TXT or GRP_DATA (`onGroupDataRecv`).
+    /// A decrypted GRP_TXT or GRP_DATA (`onGroupDataRecv`). `data` is padded under V1 and exact
+    /// under a newer envelope, as for [`on_peer_data_recv`](Self::on_peer_data_recv).
     fn on_group_data_recv(
         &mut self,
         _ctx: &mut MeshCtx<'_>,
@@ -1538,28 +1553,31 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
             continue;
         }
         envelope::commit(&mut key, &opened);
-        let len = opened.len;
+        // Only the opened bytes: a V2 plaintext is exactly as long as it was sealed, so it can
+        // be shorter than 16 bytes, even empty in principle. Nothing past it is read.
+        let d = &data[..opened.len];
         if ty == PAYLOAD_TYPE_PATH {
-            let path_len = data[0];
+            let Some(&path_len) = d.first() else {
+                break; // no path length byte
+            };
             if !Packet::is_valid_path_len(path_len) {
                 break; // reject bad encoding (upstream leaves `found` false)
             }
             let bl = usize::from(path_len & PATH_COUNT_MASK)
                 * (usize::from(path_len >> PATH_SIZE_SHIFT) + 1);
-            if 1 + bl + 1 > len {
-                break; // ZephCore Mesh.cpp:235: the inner path must fit
-            }
-            let path = &data[1..1 + bl];
+            // ZephCore Mesh.cpp:235: the inner path and the extra type byte must fit.
+            let Some((path, rest)) = d[1..].split_at_checked(bl) else {
+                break;
+            };
+            let Some((&extra_byte, extra)) = rest.split_first() else {
+                break;
+            };
             // ZephCore: the extra is a RESPONSE, an ACK or the 0xFF filler. A text or request
             // relabelled as a path return (the header is not MAC'd) has another byte here.
-            if !matches!(
-                data[1 + bl],
-                PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_ACK | 0xFF
-            ) {
+            if !matches!(extra_byte, PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_ACK | 0xFF) {
                 break;
             }
-            let extra_type = data[1 + bl] & 0x0F;
-            let extra = &data[2 + bl..len];
+            let extra_type = extra_byte & 0x0F;
             let p: &Packet = pkt;
             if h.on_peer_path_recv(ctx, p, idx, &secret, path, path_len, extra_type, extra)
                 && p.is_route_flood()
@@ -1581,7 +1599,7 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
                 }
             }
         } else {
-            h.on_peer_data_recv(ctx, pkt, ty, idx, &secret, &data[..len]);
+            h.on_peer_data_recv(ctx, pkt, ty, idx, &secret, d);
         }
         found = true;
         break;
@@ -1743,6 +1761,8 @@ mod tests {
         refuse_envelopes: usize,
         /// Every `accept_envelope` call: peer kind (`c`, `g`, `a`), contact id, envelope.
         envelope_calls: StdVec<(char, u16, Envelope)>,
+        /// `accept_envelope` also takes envelopes other than V1.
+        accept_v2: bool,
     }
 
     impl H {
@@ -1785,7 +1805,7 @@ mod tests {
                 self.refuse_envelopes -= 1;
                 return false;
             }
-            env == Envelope::V1
+            env == Envelope::V1 || self.accept_v2
         }
         fn on_flood_heard(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) {
             self.events.push(Ev::FloodHeard);
@@ -3317,5 +3337,250 @@ mod tests {
         assert_eq!(a.free(), 32);
         assert_eq!(a.queued(), 0);
         assert!(a.mesh.stats().recv_flood + a.mesh.stats().recv_direct > 1000);
+    }
+
+    /// Short V2 plaintexts (0 to 20 bytes, which V1 padding never produced) through every
+    /// receive path: no panic, no read past the plaintext, and the handler gets exactly the
+    /// sealed bytes.
+    #[cfg(feature = "crypto-v2")]
+    mod v2_short_plaintexts {
+        use super::*;
+
+        /// Plaintext patterns of length `n`: zeros, 0xFF, a counter, and bytes that parse as a
+        /// valid PATH (`path_len` 0 or 1 hop, then an ACK, RESPONSE or 0xFF type).
+        fn patterns(n: usize) -> StdVec<StdVec<u8>> {
+            let mut v = vec![
+                vec![0u8; n],
+                vec![0xFFu8; n],
+                (0..n).map(|i| i as u8).collect(),
+            ];
+            for (hops, ty) in [
+                (0u8, PAYLOAD_TYPE_ACK),
+                (1, PAYLOAD_TYPE_RESPONSE),
+                (2, 0xFF),
+            ] {
+                let mut d = vec![0x5Au8; n];
+                if let Some(b) = d.first_mut() {
+                    *b = hops;
+                }
+                if let Some(b) = d.get_mut(1 + usize::from(hops)) {
+                    *b = ty;
+                }
+                v.push(d);
+            }
+            // Equal frames would be dropped as duplicates by the seen table.
+            v.sort();
+            v.dedup();
+            v
+        }
+
+        /// `head ‖ V2 envelope of plain`, or `head ‖ 16 bytes` for an empty plaintext, which no
+        /// sender can seal (the receiver refuses the 16-byte length before any key work).
+        fn payload(
+            secret: &[u8; 32],
+            ty: u8,
+            layout: AdLayout,
+            head: &[u8],
+            plain: &[u8],
+        ) -> StdVec<u8> {
+            let mut out = head.to_vec();
+            if plain.is_empty() {
+                out.extend_from_slice(&[0xA5; 16]);
+                return out;
+            }
+            let ty = [ty];
+            let mut parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
+            let ad = payload_ad(layout, &ty, head, &mut parts);
+            let mut key = KeyCtx::new(secret, KeyRole::Peer);
+            let mut env = [0u8; MAX_PACKET_PAYLOAD];
+            let n = envelope::seal(Envelope::V2Siv, &mut key, ad, &mut env, plain).unwrap();
+            out.extend_from_slice(&env[..n]);
+            out
+        }
+
+        /// What the PATH parser must report for `d`, modelled independently.
+        fn path_model(d: &[u8]) -> Option<(StdVec<u8>, u8, u8)> {
+            let &pl = d.first()?;
+            if !Packet::is_valid_path_len(pl) {
+                return None;
+            }
+            let bl = usize::from(pl & PATH_COUNT_MASK) * (usize::from(pl >> PATH_SIZE_SHIFT) + 1);
+            let &t = d.get(1 + bl)?;
+            matches!(t, PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_ACK | 0xFF)
+                .then(|| (d[1..1 + bl].to_vec(), pl, t & 0x0F))
+        }
+
+        #[test]
+        fn peer_datagrams_and_path() {
+            let (mut a, b, _) = nodes();
+            let s = secret(&a, &b);
+            a.h.accept_v2 = true;
+            a.h.peers = vec![(b.hash(), 7, s)];
+            let head = [a.hash(), b.hash()];
+            let types = [
+                PAYLOAD_TYPE_TXT_MSG,
+                PAYLOAD_TYPE_REQ,
+                PAYLOAD_TYPE_RESPONSE,
+                PAYLOAD_TYPE_PATH,
+            ];
+            let mut delivered = 0;
+            for n in 0..=20 {
+                for plain in patterns(n) {
+                    for ty in types {
+                        let pl = payload(&s, ty, AdLayout::Peer, &head, &plain);
+                        a.rx(&frame(hdr(ty, ROUTE_TYPE_FLOOD), 0, &[], &pl));
+                        let ev = a.h.take_main();
+                        let want = match (n, ty) {
+                            (0, _) => vec![],
+                            (_, PAYLOAD_TYPE_PATH) => path_model(&plain)
+                                .map(|(path, path_len, extra_type)| Ev::Path {
+                                    sender: 7,
+                                    path,
+                                    path_len,
+                                    extra_type,
+                                })
+                                .into_iter()
+                                .collect(),
+                            _ => vec![Ev::Peer {
+                                ty,
+                                sender: 7,
+                                data: plain.clone(),
+                            }],
+                        };
+                        delivered += want.len();
+                        assert_eq!(ev, want, "type {ty} plaintext {plain:02x?}");
+                    }
+                }
+            }
+            // Every non-empty TXT/REQ/RESPONSE, and the valid PATH patterns, got through.
+            assert!(delivered > 20 * 6 * 3, "{delivered}");
+            assert!(a.h.envelope_calls.iter().all(|c| c.2 == Envelope::V2Siv));
+        }
+
+        #[test]
+        fn anon_requests() {
+            let (mut a, b, _) = nodes();
+            let s = secret(&b, &a);
+            a.h.accept_v2 = true;
+            let mut head = vec![a.hash()];
+            head.extend_from_slice(&b.id().pub_key);
+            for n in 0..=20 {
+                for plain in patterns(n) {
+                    let ty = PAYLOAD_TYPE_ANON_REQ;
+                    let pl = payload(&s, ty, AdLayout::Anon, &head, &plain);
+                    a.rx(&frame(hdr(ty, ROUTE_TYPE_FLOOD), 0, &[], &pl));
+                    let want = if n == 0 {
+                        vec![]
+                    } else {
+                        vec![Ev::Anon {
+                            sender: b.id().pub_key,
+                            data: plain.clone(),
+                        }]
+                    };
+                    assert_eq!(a.h.take_main(), want, "plaintext {plain:02x?}");
+                }
+            }
+        }
+
+        #[test]
+        fn group_datagrams() {
+            let (mut a, _, _) = nodes();
+            let secret = [7u8; 32];
+            a.h.accept_v2 = true;
+            a.h.channels = vec![([0x42], secret)];
+            for n in 0..=20 {
+                for plain in patterns(n) {
+                    for ty in [PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_GRP_DATA] {
+                        let pl = payload(&secret, ty, AdLayout::Group, &[0x42], &plain);
+                        a.rx(&frame(hdr(ty, ROUTE_TYPE_FLOOD), 0, &[], &pl));
+                        let want = if n == 0 {
+                            vec![]
+                        } else {
+                            vec![Ev::Group {
+                                ty,
+                                data: plain.clone(),
+                            }]
+                        };
+                        assert_eq!(a.h.take_main(), want, "type {ty} plaintext {plain:02x?}");
+                    }
+                }
+            }
+        }
+
+        /// A failed V2 tag never counts toward the MAC-failure budget; a V1 failure does.
+        #[test]
+        fn v2_tag_failures_spend_no_budget() {
+            let (mut a, b, _) = nodes();
+            let s = secret(&a, &b);
+            a.h.throttle = true;
+            a.h.accept_v2 = true;
+            a.h.peers = vec![(b.hash(), 7, s)];
+            let head = [a.hash(), b.hash()];
+            let ty = PAYLOAD_TYPE_TXT_MSG;
+            for i in 0..4 * MacFailThrottle::BUDGET {
+                let mut pl = payload(&[0x99; 32], ty, AdLayout::Peer, &head, &[i, 1, 2, 3, 4, 5]);
+                pl[2] ^= 1;
+                a.rx(&frame(hdr(ty, ROUTE_TYPE_FLOOD), 0, &[], &pl));
+                assert!(a.h.take_main().is_empty());
+            }
+            let pl = payload(&s, ty, AdLayout::Peer, &head, b"after");
+            a.rx(&frame(hdr(ty, ROUTE_TYPE_FLOOD), 0, &[], &pl));
+            assert_eq!(a.h.take_main().len(), 1);
+            assert_eq!(a.mesh.mac_throttled(), 0);
+        }
+
+        /// v2 sends follow FluxCore's size rule (header + data + 17 <= 184) and never fall
+        /// back to V1; the reciprocal path return uses the envelope that was received.
+        #[test]
+        fn create_limits_and_path_return_envelope() {
+            let (mut a, mut b, _) = nodes();
+            let s = secret(&a, &b);
+            let a_id = a.id();
+            let ch = GroupChannel {
+                hash: [0x42],
+                secret: [7; 32],
+            };
+            b.ctx(|_, c| {
+                let v2 = Envelope::V2Siv;
+                let t = PAYLOAD_TYPE_TXT_MSG;
+                let h = c.create_datagram(t, &a_id, &s, &[1; 165], v2).unwrap();
+                c.pool.free(h);
+                assert!(c.create_datagram(t, &a_id, &s, &[1; 166], v2).is_none());
+                let g = PAYLOAD_TYPE_GRP_TXT;
+                let h = c.create_group_datagram(g, &ch, &[1; 166], v2).unwrap();
+                c.pool.free(h);
+                assert!(c.create_group_datagram(g, &ch, &[1; 167], v2).is_none());
+                let an = PAYLOAD_TYPE_ANON_REQ;
+                let h = c
+                    .create_anon_datagram(an, &a_id, &s, &[1; 134], v2)
+                    .unwrap();
+                c.pool.free(h);
+                assert!(
+                    c.create_anon_datagram(an, &a_id, &s, &[1; 135], v2)
+                        .is_none()
+                );
+                assert!(c.create_datagram(t, &a_id, &s, &[], v2).is_none());
+            });
+            assert_eq!(b.free(), 32);
+
+            // A flood PATH sealed under V2 gets a V2 reciprocal path.
+            a.h.accept_v2 = true;
+            a.h.accept_path = true;
+            a.h.peers = vec![(b.hash(), 7, s)];
+            b.ctx(|_, c| {
+                let h = c
+                    .create_path_return(&[a.hash()], &s, &[], 0, 0, &[], Envelope::V2Siv)
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            let f = b.flush_tx(1000).remove(0);
+            a.rx(&f);
+            assert!(matches!(a.h.take_main()[..], [Ev::Path { sender: 7, .. }]));
+            let back = a.flush_tx(1000);
+            let rp = parse(&back[0]);
+            assert_eq!(rp.payload_type(), PAYLOAD_TYPE_PATH);
+            let env_len = usize::from(rp.payload_len) - 2;
+            assert_eq!(envelope::classify(env_len), Some(Envelope::V2Siv));
+        }
     }
 }

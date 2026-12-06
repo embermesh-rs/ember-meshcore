@@ -1,6 +1,6 @@
 //! Structural replay of `vectors/crypto_v2_flux.json` (FluxCore crypto v2, AES-SIV). Pure Rust: needs no C++
-//! toolchain and no oracle, and does not implement AES-SIV (the Rust implementation does not exist yet; it
-//! will replay these cases later). It checks the file's shape and every relation between fields that holds
+//! toolchain and no oracle, and does not implement AES-SIV (the Rust implementation replays these cases in
+//! `meshcore`'s unit tests under its `crypto-v2` feature). It checks the file's shape and every relation between fields that holds
 //! without cryptography: the pad rule, the length classes, the context layouts, that each `open` of a
 //! sealed envelope names a `seal` case, and the RFC known answers (typed here from RFC 4493 and RFC 5297).
 
