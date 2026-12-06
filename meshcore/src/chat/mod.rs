@@ -76,8 +76,9 @@ use crate::advert::{
 };
 use crate::consts::*;
 use crate::dispatcher::{AirtimeAccounting, DutyCycle, LbtRefusal};
+use crate::envelope::Envelope;
 use crate::identity::{GroupChannel, Identity, LocalIdentity};
-use crate::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
+use crate::mesh::{EnvelopePeer, MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use crate::packet::Packet;
 use crate::pool::PacketHandle;
 use crate::rng::Rng;
@@ -167,8 +168,9 @@ impl core::error::Error for SendError {}
 /// dispatcher and mesh policy hooks and the hooks `BaseChatMesh` does not implement
 /// (`on_anon_data_recv`, `on_trace_recv`, `on_control_data_recv`, `on_raw_data_recv`, logging)
 /// to it. The hooks `ChatMesh` implements itself (`search_peers_by_hash`, `peer_shared_secret`,
-/// `search_channels_by_hash`, `on_peer_data_recv`, `on_peer_path_recv`, `on_advert_recv`,
-/// `on_group_data_recv`, `on_ack_recv`) are never called on the handler.
+/// `search_channels_by_hash`, `accept_envelope`, `on_peer_data_recv`, `on_peer_path_recv`,
+/// `on_advert_recv`, `on_group_data_recv`, `on_ack_recv`) are never called on the handler;
+/// `accept_envelope` goes to [`ChatHandler::accept_envelope`] instead.
 ///
 /// Contacts arrive as snapshots without their cached secret; see the module docs.
 pub trait ChatHandler: MeshHandler {
@@ -327,7 +329,7 @@ pub trait ChatHandler: MeshHandler {
         path: &[u8],
         path_len: u8,
     ) {
-        default_handle_return_path_retry(ctx, contact, path, path_len);
+        default_handle_return_path_retry(self, ctx, contact, path, path_len);
     }
     /// Sends a flood addressed to a contact (`sendFloodScoped(ContactInfo)`). The default floods
     /// unscoped with 1-byte hashes. Roles with a region scope set transport codes here.
@@ -365,6 +367,38 @@ pub trait ChatHandler: MeshHandler {
     fn put_blob_by_key(&mut self, _key: &[u8], _src: &[u8]) -> bool {
         false
     }
+
+    // ---- envelope policy -------------------------------------------------------------------
+
+    /// The envelope to seal with when sending to `contact`. The default is [`Envelope::V1`].
+    fn contact_envelope(&self, _contact: &ContactInfo) -> Envelope {
+        Envelope::V1
+    }
+    /// The envelope to seal with when sending to `channel`. The default is [`Envelope::V1`].
+    fn channel_envelope(&self, _channel: &GroupChannel) -> Envelope {
+        Envelope::V1
+    }
+    /// Whether a payload that opened for `from` under `env` is accepted, before it is
+    /// dispatched. False drops it for this candidate (see [`MeshHandler::accept_envelope`],
+    /// which `ChatMesh` implements by calling this). The default accepts only
+    /// [`Envelope::V1`].
+    ///
+    /// A type that is both a `ChatHandler` and a `MeshHandler` has two methods of this name;
+    /// call this one as `ChatHandler::accept_envelope(h, ..)`.
+    fn accept_envelope(&mut self, _from: ChatPeer<'_>, env: Envelope) -> bool {
+        env == Envelope::V1
+    }
+}
+
+/// The peer a payload opened for, as given to [`ChatHandler::accept_envelope`].
+#[derive(Clone, Copy, Debug)]
+pub enum ChatPeer<'a> {
+    /// A contact (a snapshot without its cached secret).
+    Contact(&'a ContactInfo),
+    /// A channel.
+    Channel(&'a GroupChannel),
+    /// The sender of an ANON_REQ.
+    Anon(&'a Identity),
 }
 
 /// `BaseChatMesh::onContactPathRecv`: replaces the contact's out path with the one received,
@@ -406,7 +440,8 @@ pub fn default_on_contact_path_recv<H: ChatHandler + ?Sized>(
 
 /// `BaseChatMesh::handleReturnPathRetry`: sends a reciprocal path to the contact, directly, after
 /// [`RETURN_PATH_RETRY_DELAY_MS`].
-pub fn default_handle_return_path_retry(
+pub fn default_handle_return_path_retry<H: ChatHandler + ?Sized>(
+    h: &H,
     ctx: &mut ChatCtx<'_, '_>,
     contact: &ContactInfo,
     path: &[u8],
@@ -419,9 +454,10 @@ pub fn default_handle_return_path_retry(
         return;
     };
     let c = &ctx.tables.contacts[idx];
-    if let Some(rp) = ctx
-        .mesh
-        .create_path_return(&c.id.pub_key, &secret, path, path_len, 0, &[])
+    let env = h.contact_envelope(contact);
+    if let Some(rp) =
+        ctx.mesh
+            .create_path_return(&c.id.pub_key, &secret, path, path_len, 0, &[], env)
     {
         ctx.mesh
             .send_direct(rp, &c.out_path, c.out_path_len, RETURN_PATH_RETRY_DELAY_MS);
@@ -827,9 +863,10 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
         }
         let secret = self.secret_for(idx).ok_or(SendError::BadKey)?;
         let id = self.tables.contacts[idx].id;
+        let env = h.contact_envelope(&self.tables.contacts[idx].snapshot());
         let pkt = self
             .mesh
-            .create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret, &temp[..len])
+            .create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret, &temp[..len], env)
             .ok_or(SendError::NoPacket)?;
         let (route, est) = self.dispatch_to(h, idx, pkt)?;
         self.misc.txt_send_timeout = Some(self.mesh.millis().wrapping_add(est));
@@ -866,9 +903,16 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
         temp[5..5 + text.len()].copy_from_slice(text);
         let secret = self.secret_for(idx).ok_or(SendError::BadKey)?;
         let id = self.tables.contacts[idx].id;
+        let env = h.contact_envelope(&self.tables.contacts[idx].snapshot());
         let pkt = self
             .mesh
-            .create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret, &temp[..5 + text.len()])
+            .create_datagram(
+                PAYLOAD_TYPE_TXT_MSG,
+                &id,
+                &secret,
+                &temp[..5 + text.len()],
+                env,
+            )
             .ok_or(SendError::NoPacket)?;
         let (route, est) = self.dispatch_to(h, idx, pkt)?;
         self.misc.txt_send_timeout = Some(self.mesh.millis().wrapping_add(est));
@@ -904,7 +948,12 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
         }
         let pkt = self
             .mesh
-            .create_group_datagram(PAYLOAD_TYPE_GRP_TXT, channel, &temp[..5 + n])
+            .create_group_datagram(
+                PAYLOAD_TYPE_GRP_TXT,
+                channel,
+                &temp[..5 + n],
+                h.channel_envelope(channel),
+            )
             .ok_or(SendError::NoPacket)?;
         h.send_flood_scoped_channel(self.mesh, channel, pkt, 0);
         Ok(())
@@ -934,7 +983,12 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
         temp[3..3 + data.len()].copy_from_slice(data);
         let pkt = self
             .mesh
-            .create_group_datagram(PAYLOAD_TYPE_GRP_DATA, channel, &temp[..3 + data.len()])
+            .create_group_datagram(
+                PAYLOAD_TYPE_GRP_DATA,
+                channel,
+                &temp[..3 + data.len()],
+                h.channel_envelope(channel),
+            )
             .ok_or(SendError::NoPacket)?;
         if path_len == OUT_PATH_UNKNOWN {
             h.send_flood_scoped_channel(self.mesh, channel, pkt, 0);
@@ -1005,9 +1059,10 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
     ) -> Result<Sent, SendError> {
         let secret = self.secret_for(idx).ok_or(SendError::BadKey)?;
         let id = self.tables.contacts[idx].id;
+        let env = h.contact_envelope(&self.tables.contacts[idx].snapshot());
         let pkt = self
             .mesh
-            .create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &id, &secret, data)
+            .create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &id, &secret, data, env)
             .ok_or(SendError::NoPacket)?;
         let (route, est) = self.dispatch_to(h, idx, pkt)?;
         Ok(Sent {
@@ -1071,9 +1126,10 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
     ) -> Result<Sent, SendError> {
         let secret = self.secret_for(idx).ok_or(SendError::BadKey)?;
         let id = self.tables.contacts[idx].id;
+        let env = h.contact_envelope(&self.tables.contacts[idx].snapshot());
         let pkt = self
             .mesh
-            .create_datagram(PAYLOAD_TYPE_REQ, &id, &secret, data)
+            .create_datagram(PAYLOAD_TYPE_REQ, &id, &secret, data, env)
             .ok_or(SendError::NoPacket)?;
         let (route, est) = self.dispatch_to(h, idx, pkt)?;
         Ok(Sent {
@@ -1288,7 +1344,7 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
     }
 
     /// Drops lost connections and sends due keep-alive requests (`checkConnections`).
-    fn check_connections(&mut self) {
+    fn check_connections<H: ChatHandler + ?Sized>(&mut self, h: &H) {
         for i in 0..MAX_CONNECTIONS {
             let c = self.misc.connections[i];
             if c.keep_alive_millis == 0 {
@@ -1323,9 +1379,10 @@ impl<'a, 'm> ChatCtx<'a, 'm> {
 
             if let Some(secret) = self.secret_for(idx) {
                 let contact = &self.tables.contacts[idx];
+                let env = h.contact_envelope(&contact.snapshot());
                 if let Some(pkt) =
                     self.mesh
-                        .create_datagram(PAYLOAD_TYPE_REQ, &contact.id, &secret, &data)
+                        .create_datagram(PAYLOAD_TYPE_REQ, &contact.id, &secret, &data, env)
                 {
                     self.mesh
                         .send_direct(pkt, &contact.out_path, contact.out_path_len, 0);
@@ -1662,6 +1719,7 @@ fn send_path_return<H: ChatHandler + ?Sized>(
         p.path_len,
         extra_type,
         extra,
+        h.contact_envelope(from),
     ) {
         h.send_flood_scoped_contact(ctx.mesh, from, pkt, delay_ms);
     }
@@ -1761,6 +1819,7 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
                         &from.id,
                         secret,
                         &temp[..5 + reply.len()],
+                        h.contact_envelope(&from),
                     ) {
                         if from.out_path_len == OUT_PATH_UNKNOWN {
                             h.send_flood_scoped_contact(ctx.mesh, &from, pkt, CLI_REPLY_DELAY_MS);
@@ -1832,10 +1891,13 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
                     (PAYLOAD_TYPE_RESPONSE, reply),
                     SERVER_RESPONSE_DELAY_MS,
                 );
-            } else if let Some(pkt) =
-                ctx.mesh
-                    .create_datagram(PAYLOAD_TYPE_RESPONSE, &from.id, secret, reply)
-            {
+            } else if let Some(pkt) = ctx.mesh.create_datagram(
+                PAYLOAD_TYPE_RESPONSE,
+                &from.id,
+                secret,
+                reply,
+                h.contact_envelope(&from),
+            ) {
                 if from.out_path_len != OUT_PATH_UNKNOWN {
                     ctx.mesh.send_direct(
                         pkt,
@@ -2024,7 +2086,7 @@ impl<H: ChatHandler, const C: usize, const CH: usize> MeshHandler for ChatMesh<H
             if let Some(pkt) = c.misc.loopback.take() {
                 loopback_advert(h, &mut c, &pkt); // as if received over radio
             }
-            c.check_connections();
+            c.check_connections(h);
         }
         self.handler.on_maintenance(ctx);
     }
@@ -2084,6 +2146,22 @@ impl<H: ChatHandler, const C: usize, const CH: usize> MeshHandler for ChatMesh<H
                 break;
             }
         }
+    }
+
+    fn accept_envelope(&mut self, from: EnvelopePeer<'_>, env: Envelope) -> bool {
+        let peer_snap;
+        let peer = match from {
+            EnvelopePeer::Contact(idx) => {
+                let Some(c) = self.contacts.get(usize::from(idx)) else {
+                    return false; // not a contact the mesh could have found
+                };
+                peer_snap = c.snapshot();
+                ChatPeer::Contact(&peer_snap)
+            }
+            EnvelopePeer::Channel(ch) => ChatPeer::Channel(ch),
+            EnvelopePeer::Anon(id) => ChatPeer::Anon(id),
+        };
+        ChatHandler::accept_envelope(&mut self.handler, peer, env)
     }
 
     // ---- events ----------------------------------------------------------------------------

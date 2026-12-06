@@ -18,6 +18,7 @@ pub mod consts;
 pub mod crypto;
 pub mod decfloat;
 pub mod dispatcher;
+pub mod envelope;
 pub mod frame;
 pub mod identity;
 pub mod kiss;

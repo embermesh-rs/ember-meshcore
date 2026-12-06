@@ -2160,3 +2160,62 @@ fn debug_output_hides_secrets() {
     let s = std::format!("{c:?}");
     assert!(s.contains("redacted"));
 }
+
+#[test]
+fn default_envelope_hooks_send_and_accept_only_v1() {
+    let mut th = TH::new();
+    let c = entry(9, 0, 0, ADV_TYPE_CHAT);
+    let ch = GroupChannel {
+        hash: [1],
+        secret: [2; 32],
+    };
+    let id = ident(10);
+    assert_eq!(th.contact_envelope(&c), Envelope::V1);
+    assert_eq!(th.channel_envelope(&ch), Envelope::V1);
+    for peer in [
+        ChatPeer::Contact(&c),
+        ChatPeer::Channel(&ch),
+        ChatPeer::Anon(&id),
+    ] {
+        assert!(ChatHandler::accept_envelope(&mut th, peer, Envelope::V1));
+        assert!(!ChatHandler::accept_envelope(
+            &mut th,
+            peer,
+            Envelope::TestOnly
+        ));
+    }
+
+    // ChatMesh resolves a contact id for the handler; an id it never gave out is refused.
+    let mut n = Node::new(1);
+    n.run(|h, ctx| assert!(ctx.add_contact(h, c.clone())));
+    let mut found = Vec::<u16, MAX_SEARCH_RESULTS>::new();
+    n.chat
+        .search_peers_by_hash(n.mesh.self_id(), c.id.pub_key[0], &mut found);
+    let idx = found[0];
+    let chat = &mut n.chat;
+    assert!(MeshHandler::accept_envelope(
+        chat,
+        EnvelopePeer::Contact(idx),
+        Envelope::V1
+    ));
+    assert!(!MeshHandler::accept_envelope(
+        chat,
+        EnvelopePeer::Contact(idx),
+        Envelope::TestOnly
+    ));
+    assert!(!MeshHandler::accept_envelope(
+        chat,
+        EnvelopePeer::Contact(999),
+        Envelope::V1
+    ));
+    assert!(MeshHandler::accept_envelope(
+        chat,
+        EnvelopePeer::Channel(&ch),
+        Envelope::V1
+    ));
+    assert!(!MeshHandler::accept_envelope(
+        chat,
+        EnvelopePeer::Anon(&id),
+        Envelope::TestOnly
+    ));
+}
