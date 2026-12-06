@@ -12,6 +12,7 @@ pub mod cli;
 pub mod companion;
 pub mod config;
 pub mod crypto;
+pub mod crypto_v2_flux;
 pub mod crypto_zc;
 pub mod framing;
 pub mod helpers;
@@ -134,6 +135,8 @@ pub struct Meta {
     pub upstream_dir: PathBuf,
     /// ZephCore tree.
     pub zephcore_dir: PathBuf,
+    /// FluxCore tree (`$FLUXCORE_UPSTREAM`).
+    pub fluxcore_dir: PathBuf,
 }
 
 fn git_head(dir: &Path) -> String {
@@ -397,6 +400,7 @@ pub fn generate_all(meta: &Meta) -> Vec<(&'static str, String)> {
             ),
         ),
     ];
+    v.push(("crypto_v2_flux.json", crypto_v2_flux::render(meta)));
     v.extend(observer::suites(meta));
     v
 }

@@ -3,6 +3,7 @@
 //! Inputs (all read-only, never modified):
 //!   * upstream MeshCore  : `$MESHCORE_UPSTREAM`  (default `<workspace>/../meshcore`)
 //!   * ZephCore           : `$ZEPHCORE_UPSTREAM`  (default `<workspace>/../zephcore`)
+//!   * FluxCore           : `$FLUXCORE_UPSTREAM`   (default `<workspace>/../fluxcore`)
 //!   * rweather Crypto    : vendored in `oracle/third_party/rweather-crypto`
 
 #[cfg(not(feature = "oracle"))]
@@ -60,15 +61,18 @@ mod oracle {
         };
         let up = root("MESHCORE_UPSTREAM", "meshcore");
         let zc = root("ZEPHCORE_UPSTREAM", "zephcore");
+        let fx = root("FLUXCORE_UPSTREAM", "fluxcore");
         let oracle = manifest.join("oracle");
         let rw = oracle.join("third_party/rweather-crypto/Crypto");
-        for p in [&up, &zc, &rw] {
+        for p in [&up, &zc, &fx, &rw] {
             assert!(p.is_dir(), "oracle input missing: {}", p.display());
         }
         println!("cargo:rerun-if-changed={}", oracle.display());
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-env-changed=MESHCORE_UPSTREAM");
         println!("cargo:rerun-if-env-changed=ZEPHCORE_UPSTREAM");
+        println!("cargo:rerun-if-env-changed=FLUXCORE_UPSTREAM");
+        println!("cargo:rerun-if-changed={}", fx.join("src").display());
         for p in [
             up.join("src"),
             up.join("lib/ed25519"),
@@ -845,6 +849,18 @@ mod oracle {
         b.file(zcp.join("lib/monocypher/monocypher.c"))
             .file(zcp.join("lib/monocypher/monocypher-ed25519.c"));
         b.compile("mcx_monocypher");
+
+        // ---- FluxCore crypto v2: AesSiv.cpp and CryptoV2.cpp compiled unmodified ----
+        // Only FluxCore's `src` is on the include path (its own MeshCore.h compiles on the host, so no shim
+        // is needed) plus rweather's AES.h / SHA256.h. `mesh` is renamed like for the other oracles.
+        let mut b = cc::Build::new();
+        common(&mut b);
+        rename(&mut b, "fx");
+        b.include(fx.join("src")).include(&rw);
+        b.file(fx.join("src/AesSiv.cpp"))
+            .file(fx.join("src/CryptoV2.cpp"))
+            .file(oracle.join("src/flux_harness.cpp"));
+        b.compile("mcx_flux");
 
         // ---- rweather Crypto 0.4.x (real, not the mocks) ----
         let mut b = cc::Build::new();

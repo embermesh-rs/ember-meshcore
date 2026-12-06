@@ -24,6 +24,9 @@ upstream trees is modified.
   `adapters/usb/ZephyrCompanionUSB.cpp` by `build.rs`), `zc_ext.cpp` (Utils crypto, CayenneLPP).
 * Global class names that both trees define (`KissModem`, `RegionMap`, `ConfigSerializer`, …) are renamed per
   oracle with `-D` (list in `build.rs`, `GLOBALS`), like `mesh`/`Stream`/`Print`.
+* `src/flux_harness.cpp`: C ABI (`mcx_fx_*`) over FluxCore's own `src/AesSiv.cpp` and `src/CryptoV2.cpp` (crypto v2,
+  AES-SIV), compiled unmodified with `-Dmesh=fx_mesh` against rweather's AES128 and SHA256. FluxCore's own
+  `MeshCore.h` compiles on the host, so no shim directory is needed. Tree: `$FLUXCORE_UPSTREAM` (default `../fluxcore`).
 * `src/airtime.cpp`: ZephCore airtime; function text extracted from the ZephCore tree by `build.rs`.
 * `src/guard.hpp`: runs `readFrom` on a buffer whose end touches an unmapped page (SIGSEGV -> "oob_read").
 * `shim/Stream.h`: Arduino `Print`/`Stream` for upstream (shape of `meshcore/test/mocks/Stream.h` plus `println`,

@@ -617,6 +617,27 @@ size_t mcx_zc_obs_published(void *h, uint8_t *out, size_t cap);
 #define MCX_OBS_GET_DEFAULT_NAME 8 /* "Observer-%.8s" of main_observer.cpp:416 over the pubkey hex (transcribed) */
 size_t mcx_zc_obs_get(void *h, int what, uint8_t *out, size_t cap);
 
+/* ---- FluxCore crypto v2 (AES-SIV), the unmodified AesSiv.cpp / CryptoV2.cpp of beala/MeshCore ---- */
+/* KEY_SIZE, TAG_SIZE, MAX_AD, OVERHEAD_MAX, CTX_MAX, MAX_PACKET_PAYLOAD. */
+void mcx_fx_consts(int32_t out[6]);
+/* HKDF-SHA256 key (32 bytes) and policy id (8 bytes) from a 32-byte secret. */
+void mcx_fx_derive_key(const uint8_t *secret, uint8_t *key);
+void mcx_fx_policy_id(const uint8_t *secret, uint8_t *id);
+int mcx_fx_is_legacy_len(int n);
+/* CryptoV2::seal / open. seal: dest needs n + 17 bytes; returns the envelope length or 0. open: dest needs 184
+ * bytes; returns the plaintext length (> 0) or 0 (dest untouched). */
+int mcx_fx_seal(const uint8_t *secret, uint8_t *dest, const uint8_t *src, int n, const uint8_t *ctx, int ctx_len);
+int mcx_fx_open(const uint8_t *secret, uint8_t *dest, const uint8_t *src, int n, const uint8_t *ctx, int ctx_len);
+/* AesSiv::seal / open / s2v / cmac. ADs are concatenated in ad_flat with lengths in ad_lens (n_ad <= 4 for seal/open). */
+int mcx_fx_siv_seal(const uint8_t *key, const uint8_t *ad_flat, const size_t *ad_lens, int n_ad, const uint8_t *p,
+                    size_t p_len, uint8_t *out);
+int mcx_fx_siv_open(const uint8_t *key, const uint8_t *ad_flat, const size_t *ad_lens, int n_ad, const uint8_t *in,
+                    size_t in_len, uint8_t *out);
+void mcx_fx_s2v(const uint8_t *k1, const uint8_t *ad_flat, const size_t *ad_lens, int n_ad, const uint8_t *p,
+                size_t p_len, uint8_t *v);
+void mcx_fx_cmac(const uint8_t *key, const uint8_t *msg, size_t len, uint8_t *mac);
+int mcx_fx_hw_aes(void);
+
 #ifdef __cplusplus
 }
 #endif

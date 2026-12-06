@@ -24,6 +24,12 @@ env:
   UPSTREAM_SHA: 81dbae592ffad40b4212bc0b37e82b38da08f4bc # companion-v1.18.0
   ZEPHCORE_URL: https://github.com/liquidraver/zephcore
   ZEPHCORE_SHA: c6e4958c49d5961e6d135f6e846e88f93587c18d # 1.18.3-zephcore
+  # FluxCore (a MeshCore fork) crypto v2: AesSiv.cpp and CryptoV2.cpp, MIT. Pinned to a commit of its main branch.
+  FLUXCORE_URL: https://github.com/beala/MeshCore
+  FLUXCORE_SHA: a5546886b64a2c949abfb13c30a0a1af58c51467 # beala/MeshCore main, 2026-12-06
+  # The rweather Crypto library it compiles against is vendored, not fetched: rweather/arduinolibs commit
+  # 61e84b220fc8dfe83c2e04716d0fa88cfaddadf6 (Crypto 0.4.0), see meshcore-conformance/oracle/third_party/README.md.
+  RWEATHER_CRYPTO_SHA: 61e84b220fc8dfe83c2e04716d0fa88cfaddadf6 # Crypto 0.4.0 (vendored; recorded here for the pin list)
 
 jobs:
   vectors:

@@ -12,8 +12,8 @@ CARGO_TARGET_DIR=target/w2 cargo run -p meshcore-conformance --features oracle -
 
 Check without writing (exit 1 on any difference): append `-- --check`. Output is deterministic (fixed seeds,
 sorted keys, one case per line): regenerating from the same oracle sources gives byte-identical files.
-`sources_sha256` hashes the source files with CRLF folded to LF, so a Windows checkout (`core.autocrlf=true`) and a Linux one give the same files. Needs `g++`/`gcc` and the read-only trees `../meshcore` and `../zephcore` next to this repository
-(override with `MESHCORE_UPSTREAM=` / `ZEPHCORE_UPSTREAM=`). `cargo test --workspace` without
+`sources_sha256` hashes the source files with CRLF folded to LF, so a Windows checkout (`core.autocrlf=true`) and a Linux one give the same files. Needs `g++`/`gcc` and the read-only trees `../meshcore`, `../zephcore` and `../fluxcore` next to this repository
+(override with `MESHCORE_UPSTREAM=` / `ZEPHCORE_UPSTREAM=` / `FLUXCORE_UPSTREAM=`). `cargo test --workspace` without
 `--features oracle` needs no C++ toolchain; `meshcore-conformance/tests/vectors.rs` checks the committed files'
 structure. The observer suite lives in `vectors/observer/` (see its section below).
 
@@ -28,6 +28,7 @@ Ed25519 keys/signatures (scalars < 2^255), advert messages, packet wire bytes an
 |---|---|---|
 | `upstream` | MeshCore `src/Packet.cpp`, `Identity.cpp`, `Utils.cpp`, `lib/ed25519` (orlp: keygen, sign, ECDH), verify = rweather `Ed25519::verify` | git `81dbae592ffad40b4212bc0b37e82b38da08f4bc` (tag `companion-v1.18.0`), the commit CI checks out. The oracle files of that commit are byte-for-byte those of the earlier pin `75b04ef0` (the commits between them touch no oracle source), so no case changed when the pin moved. |
 | `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `c6e4958c49d5961e6d135f6e846e88f93587c18d` (1.18.3-zephcore) |
+| `fluxcore` | FluxCore (beala/MeshCore) `src/AesSiv.cpp` and `src/CryptoV2.cpp` (crypto v2, AES-SIV); suite `crypto_v2_flux` only | git `a5546886b64a2c949abfb13c30a0a1af58c51467` (`FLUXCORE_SHA` in `conformance.yml`) |
 | (library) | real rweather Crypto 0.4.0 (SHA256, SHA512, AES128, Ed25519) | vendored, commit `61e84b22...`; see `meshcore-conformance/oracle/third_party/README.md` |
 
 Each file's header records the git heads and a `sources_sha256` over the compiled source files. The
@@ -298,6 +299,66 @@ path_hash_size)`, 1 `sendDirect(path, path_len, delay)` (TRACE: `path_len` raw b
 
 Inbound frames are inputs, built by upstream peer nodes run through the same harness (so signatures and
 MACs are valid), then edited where a scenario needs a relayed copy (path byte + hash inserted).
+
+## FluxCore crypto v2 suite (experimental scheme, FluxCore only)
+
+### `crypto_v2_flux.json` (535 cases, one oracle: `fluxcore`)
+The oracle is FluxCore's own `AesSiv.cpp` and `CryptoV2.cpp`, compiled unmodified over the vendored rweather
+Crypto 0.4.0 (`AES128`, `SHA256`). No shim is needed: FluxCore's `MeshCore.h` compiles on the host as it is, so the
+oracle adds only a C ABI (`oracle/src/flux_harness.cpp`, `mcx_fx_*`) and `-Dmesh=fx_mesh`. The file header has
+`oracles.fluxcore` (`git_head`, `sources_sha256` of the five FluxCore files in `SOURCES`) and `oracles.rweather_crypto`.
+Cases carry `"oracle":"fluxcore"`; there are no pairs. This is an experimental, non-standard scheme of a third party:
+the file records what that C++ does, it is not an agreed MeshCore format.
+
+Scheme, as the C++ does it: key = HKDF-SHA256(salt = 32 zero bytes, IKM = the 32-byte secret, info =
+`"MeshCore AES-SIV v2 key"`, one block) = K1 (S2V/CMAC) || K2 (CTR). Envelope = `V(16) || C(L)` with AES-128-SIV
+(RFC 5297), ADs `["MeshCore AEAD v2", ctx]`, no nonce. If `16 + L` is 2 mod 16 (that is `L % 16 == 2`) one `0x00`
+byte is appended **outside** the tag and not authenticated, so v1 (2-byte MAC + whole blocks, length 2 mod 16) is
+told from v2 by length alone. `open` refuses `len <= 16`, `len % 16 == 2` and `len > 184`; it tries the full length
+first, and only if that fails, `len % 16 == 3` and the last byte is `0x00` does it retry without that byte.
+`seal` refuses an empty plaintext and a `ctx` over 40 bytes; `open` refuses a `ctx` over 40 bytes.
+
+**Transcribed, not compiled:** the `ctx` layouts. FluxCore builds them in `Mesh.cpp` (`createDatagram`,
+`createPathReturn`, `createAnonDatagram`, `createGroupDatagram`), which is not part of the oracle; the generator
+copies them: TXT_MSG / REQ / RESPONSE / PATH `type || dest_hash(1) || src_hash(1)` (3 bytes), ANON_REQ
+`type || dest_hash(1) || sender_pub(32)` (34 bytes), GRP_TXT / GRP_DATA `type || channel_hash(1)` (2 bytes).
+Each `seal` case also records the `ctx` it used, and the generator checks that raw `AesSiv::seal` over
+`["MeshCore AEAD v2", ctx]` gives the same bytes as `CryptoV2::seal`. A Rust implementation that builds `ctx`
+differently from `Mesh.cpp` cannot be told by this file; a `Mesh.cpp` oracle is not built.
+
+Kinds (bytes are lower-case hex):
+* `consts` (1): `AesSiv::KEY_SIZE` 32, `TAG_SIZE` 16, `MAX_AD` 4, `CryptoV2::OVERHEAD_MAX` 17, `CTX_MAX` 40,
+  `MAX_PACKET_PAYLOAD` 184, `hw_aes` false.
+* `kdf` (8): `{secret, psk16?}` -> `{key, k1, k2, policy_id}`. Secrets: `00..1f`, all zero, all `ff`, two random,
+  one differing in the last bit, and two **16-byte PSK channels zero-padded to 32** (`psk16` gives the 16 bytes;
+  the KDF always reads 32). `policy_id` = SHA-256(`"MeshCore policy id"` || secret)[0..8].
+* `cmac` (4): RFC 4493 examples (lengths 0, 16, 40, 64). `siv_raw` (2): RFC 5297 A.1 (one AD) and A.2 (three ADs).
+  **Independent source:** the generator asserts the oracle's output against the RFC literals before writing, and
+  `meshcore-conformance/tests/flux_vectors.rs` repeats the literals.
+* `seal` (153): `{layout, secret, ctx, plaintext}` -> `{ok, key, tag, ciphertext, padded, envelope, envelope_len,
+  opens}`. Every layout (txt, req, response, path, anon_req, grp_txt, grp_data) at plaintext lengths
+  0, 1, 2, 3, 5, 15, 16, 17, 18, 19, 31, 32, 34, 35, 162, 165, 166, 167, 168, 169 (0 is refused; 2, 18, 34, 162 are
+  padded; 169 gives 185 bytes, which `open` refuses; `opens` says whether `open` accepts the envelope), plus
+  plaintexts ending in `0x00` at 2, 3, 18, 19, 35, and `ctx` lengths 0, 1, 2, 3, 34, 40, 41, 64 (41 and 64 refused).
+  Direct and anon secrets are 32-byte random; the group secret is a 16-byte PSK zero-padded.
+* `open` (367, 32 accepted): `{secret, ctx, envelope}` -> `{ok, plaintext, plaintext_len}`. For TXT at 17
+  lengths (1 to 169), ANON_REQ, GRP_TXT and PATH at fewer: valid, tag bit flips (byte 0 bit 0, byte 15 bit 7),
+  ciphertext flips (first byte, last byte), last byte dropped (for a padded envelope: pad removed), pad changed to
+  `0x01` / `0xff`, one `0x00` / `0x01` appended, wrong key, wrong ctx (type byte, a hash byte, swapped dest and src,
+  one byte short, one byte long). Plus: **valid tags at lengths 2 mod 16** (raw AES-SIV over `["MeshCore AEAD v2",
+  ctx]`, no pad: refused; with the pad byte appended: accepted), random bytes at lengths 0, 1, 2, 15, 16, 17, 18, 34,
+  ..., 178, a valid tag over the empty plaintext (16 bytes: refused), envelopes of 185 bytes (refused) and 184
+  (accepted) with valid tags, and `ctx` of 40 (accepted) and 41 bytes (refused).
+  `CryptoV2::open` leaves its destination untouched on failure and writes nothing past the result; the generator
+  asserts both.
+
+Independent cross-check: `python3 -I meshcore-conformance/tools/crosscheck.py` re-derives HKDF and the policy id
+with hashlib/hmac, and (when Python's `cryptography` package is installed) every `seal` envelope and every `open`
+verdict with its `AESSIV` plus the length rules above: all 153 `seal` and 367 `open` cases agree.
+Replay: `meshcore-conformance/tests/flux_vectors.rs` checks the structure and the pad / length / ctx relations
+without any crypto; the Rust AES-SIV implementation does not exist yet and will replay these cases later.
+Not covered: `Mesh.cpp` / `BaseChatMesh.cpp` (the policy table, auto-upgrade, the retry that re-seals as v1),
+the nRF52 CC310 hardware path (`USE_CC310_HW_CRYPTO`), the ESP32 AES peripheral path.
 
 ## Prefs, CLI and companion suites (ZephCore only)
 

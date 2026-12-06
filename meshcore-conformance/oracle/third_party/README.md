@@ -31,6 +31,10 @@ SHA512`. `RNG.cpp` is not compiled (it needs Arduino timers/EEPROM); `src/rweath
 global `RNG` object, whose `rand()` aborts. The oracle never reaches it (`Ed25519::verify`, SHA-256, SHA-512
 and AES-128 do not use it).
 
+FluxCore's `AesSiv.cpp` and `CryptoV2.cpp` (the `crypto_v2_flux` suite) use only `AES128` and `SHA256` of this
+same copy (`AES.h`, `SHA256.h`, `resetHMAC` / `finalizeHMAC`); no second copy or pin is needed. FluxCore's own
+tests build against the same library.
+
 ## densaugeo/base64 1.4.0 (`densaugeo-base64/`)
 
 The base64 decoder upstream MeshCore uses for channel PSKs (`BaseChatMesh::addChannel`,
