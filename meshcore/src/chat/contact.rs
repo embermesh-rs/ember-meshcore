@@ -115,6 +115,12 @@ impl ContactInfo {
         self.secret.as_ref()
     }
 
+    /// The secret shared with this contact if it was already computed, without computing it
+    /// (no X25519 runs).
+    pub fn cached_shared_secret(&self) -> Option<&SharedSecret> {
+        self.secret.as_ref()
+    }
+
     /// Forgets the cached secret (`shared_secret_valid = false`), e.g. after the identity changed.
     pub fn clear_shared_secret(&mut self) {
         self.secret = None;
@@ -321,7 +327,9 @@ mod tests {
         let me = LocalIdentity::from_seed(&[1; 32]);
         let peer = LocalIdentity::from_seed(&[2; 32]);
         let mut c = ContactInfo::new(*peer.identity());
+        assert!(c.cached_shared_secret().is_none(), "nothing computed yet");
         let s1 = *c.shared_secret(&me).unwrap().as_bytes();
+        assert_eq!(c.cached_shared_secret().map(|s| *s.as_bytes()), Some(s1));
         assert_eq!(
             s1,
             *peer
@@ -335,6 +343,7 @@ mod tests {
         assert!(c.snapshot().secret.is_none());
         c.clear_shared_secret();
         assert!(c.secret.is_none());
+        assert!(c.cached_shared_secret().is_none());
     }
 
     #[test]

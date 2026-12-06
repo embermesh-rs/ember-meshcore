@@ -51,6 +51,12 @@ impl<const N: usize> SeenTable<N> {
         }
     }
 
+    /// True if the packet's hash is in the table, without counting a duplicate or changing
+    /// anything (a read-only [`was_seen`](Self::was_seen)).
+    pub fn contains(&self, packet: &Packet) -> bool {
+        self.hashes.contains(&packet.packet_hash())
+    }
+
     /// Records the packet's hash, overwriting the oldest entry (`markSeen`, `:54-59`).
     pub fn mark_seen(&mut self, packet: &Packet) {
         self.hashes[self.next_idx] = packet.packet_hash();
@@ -111,6 +117,19 @@ mod tests {
         assert!(!t.was_seen(&f));
         t.reset_stats();
         assert_eq!((t.num_flood_dups(), t.num_direct_dups()), (0, 0));
+    }
+
+    #[test]
+    fn contains_reads_without_counting_or_marking() {
+        let mut t = SeenTable::<4>::new();
+        let f = pkt(ROUTE_TYPE_FLOOD, 1);
+        assert!(!t.contains(&f));
+        assert!(!t.contains(&f), "a lookup does not mark the packet");
+        t.mark_seen(&f);
+        let before = t.clone();
+        assert!(t.contains(&f));
+        assert!(!t.contains(&pkt(ROUTE_TYPE_FLOOD, 2)));
+        assert_eq!(t, before, "no counter or slot changed");
     }
 
     #[test]
