@@ -8,6 +8,7 @@ use heapless::Vec as HVec;
 use meshcore::consts::*;
 use meshcore::crypto::encrypt_then_mac;
 use meshcore::dispatcher::Env;
+use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::*;
 use meshcore::packet::Packet;
@@ -157,7 +158,7 @@ impl MeshHandler for H {
     ) {
         self.got += 1;
         // echo back, attacker-controlled length
-        if let Some(h) = c.create_datagram(ty, &self.peer_id, secret, data) {
+        if let Some(h) = c.create_datagram(ty, &self.peer_id, secret, data, Envelope::V1) {
             c.send_flood(h, None, 10, 1);
         }
         if let Some(h) = c.create_ack(data.len() as u32) {
@@ -177,8 +178,15 @@ impl MeshHandler for H {
     ) -> bool {
         self.got += 1;
         assert!(path.len() == (usize::from(path_len & 63) * (usize::from(path_len >> 6) + 1)));
-        if let Some(h) = c.create_path_return(&[self.peer_hash], secret, path, path_len, et, extra)
-        {
+        if let Some(h) = c.create_path_return(
+            &[self.peer_hash],
+            secret,
+            path,
+            path_len,
+            et,
+            extra,
+            Envelope::V1,
+        ) {
             c.send_flood(h, None, 0, 1 + (path_len & 1));
         }
         true
@@ -192,7 +200,9 @@ impl MeshHandler for H {
         data: &[u8],
     ) {
         self.got += 1;
-        if let Some(h) = c.create_datagram(PAYLOAD_TYPE_RESPONSE, sender, secret, data) {
+        if let Some(h) =
+            c.create_datagram(PAYLOAD_TYPE_RESPONSE, sender, secret, data, Envelope::V1)
+        {
             c.send_direct(h, &[1, 2, 3], 3, 0);
         }
     }
@@ -205,7 +215,7 @@ impl MeshHandler for H {
         data: &[u8],
     ) {
         self.got += 1;
-        if let Some(h) = c.create_group_datagram(ty, ch, data) {
+        if let Some(h) = c.create_group_datagram(ty, ch, data, Envelope::V1) {
             c.send_flood(h, Some([1, 2]), 5, 2);
         }
     }

@@ -127,10 +127,23 @@ impl ContactInfo {
     }
 
     /// A copy without the cached secret, for handing to callbacks.
+    ///
+    /// The fields are copied one by one rather than through `clone()`, so the secret is never
+    /// copied (and then wiped on drop). That also lets the compiler drop a snapshot nobody reads.
     pub(crate) fn snapshot(&self) -> Self {
         Self {
+            id: self.id,
+            name: self.name,
+            adv_type: self.adv_type,
+            flags: self.flags,
+            out_path_len: self.out_path_len,
+            out_path: self.out_path,
+            last_advert_timestamp: self.last_advert_timestamp,
+            lastmod: self.lastmod,
+            gps_lat: self.gps_lat,
+            gps_lon: self.gps_lon,
+            sync_since: self.sync_since,
             secret: None,
-            ..self.clone()
         }
     }
 

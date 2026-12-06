@@ -41,7 +41,8 @@
 //!   [`MacFailThrottle::WINDOW_MS`], that hash is not decrypted until the window ends, so a
 //!   16-bit MAC cannot be searched quickly. A datagram whose MAC is good but whose content is
 //!   refused (a bad PATH) is no MAC failure and does not count (ZephCore counts it). Upstream has
-//!   no such budget.
+//!   no such budget. A good MAC whose envelope the handler refuses
+//!   ([`MeshHandler::accept_envelope`]) does not count either.
 //! - **A PATH return's extra type must be RESPONSE, ACK or the `0xFF` filler** (ZephCore
 //!   `Mesh.cpp`). The header is not covered by the MAC, so a text or request relabelled as a
 //!   PATH would otherwise inject a route. Upstream accepts any extra type.
@@ -54,12 +55,12 @@ use heapless::{Vec, VecView};
 use zeroize::Zeroizing;
 
 use crate::consts::*;
-use crate::crypto::{encrypt_then_mac, mac_then_decrypt};
 pub use crate::dispatcher::InboundFull;
 use crate::dispatcher::{
     AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle, Env,
     LbtRefusal, PoolOps, RecvAction, Wake, obtain_into, send_packet_into, upstream_rx_delay_ms,
 };
+use crate::envelope::{self, Envelope, KeyCtx, KeyRole};
 use crate::identity::{GroupChannel, Identity, LocalIdentity};
 use crate::packet::Packet;
 use crate::pool::PacketHandle;
@@ -308,15 +309,19 @@ impl<'a> MeshCtx<'a> {
         Some(h)
     }
 
-    /// An encrypted TXT_MSG, REQ or RESPONSE: `dest_hash ‖ src_hash ‖ MAC ‖ ciphertext`
-    /// (`createDatagram`). `None` for another type, data too long, or an empty pool.
+    /// An encrypted TXT_MSG, REQ or RESPONSE: `dest_hash ‖ src_hash ‖ envelope`
+    /// (`createDatagram`), sealed under `env`. `None` for another type, data too long, a failed
+    /// seal, or an empty pool.
     pub fn create_datagram(
         &mut self,
         ty: u8,
         dest: &Identity,
         secret: &[u8; 32],
         data: &[u8],
+        env: Envelope,
     ) -> Option<PacketHandle> {
+        // Upstream's limit. A V1 envelope always fits within it; an envelope that does not fit
+        // fails the seal, and the packet goes back to the pool.
         if !matches!(
             ty,
             PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE
@@ -329,20 +334,23 @@ impl<'a> MeshCtx<'a> {
         let p = self.pool.get_mut(&h);
         dest.copy_hash_to(&mut p.payload[..PATH_HASH_SIZE]);
         p.payload[1] = src;
-        let n = encrypt_then_mac(secret, &mut p.payload[2..], data);
-        p.payload_len = (2 + n) as u8;
-        Some(h)
+        let mut key = KeyCtx::new(secret, KeyRole::Peer);
+        self.seal_payload(h, env, &mut key, AdLayout::Peer, data)
     }
 
-    /// An ANON_REQ carrying this node's public key: `dest_hash ‖ pub ‖ MAC ‖ ciphertext`
-    /// (`createAnonDatagram`). `None` for another type, data too long, or an empty pool.
+    /// An ANON_REQ carrying this node's public key: `dest_hash ‖ pub ‖ envelope`
+    /// (`createAnonDatagram`), sealed under `env`. `None` for another type, data too long, a
+    /// failed seal, or an empty pool.
     pub fn create_anon_datagram(
         &mut self,
         ty: u8,
         dest: &Identity,
         secret: &[u8; 32],
         data: &[u8],
+        env: Envelope,
     ) -> Option<PacketHandle> {
+        // Upstream's limit (it does not count the MAC); as in `create_datagram`, the seal
+        // refuses an envelope that does not fit.
         if ty != PAYLOAD_TYPE_ANON_REQ
             || data.len() + 1 + PUB_KEY_SIZE + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD
         {
@@ -353,18 +361,21 @@ impl<'a> MeshCtx<'a> {
         let p = self.pool.get_mut(&h);
         dest.copy_hash_to(&mut p.payload[..PATH_HASH_SIZE]);
         p.payload[1..1 + PUB_KEY_SIZE].copy_from_slice(&id);
-        let n = encrypt_then_mac(secret, &mut p.payload[1 + PUB_KEY_SIZE..], data);
-        p.payload_len = (1 + PUB_KEY_SIZE + n) as u8;
-        Some(h)
+        let mut key = KeyCtx::new(secret, KeyRole::Anon);
+        self.seal_payload(h, env, &mut key, AdLayout::Anon, data)
     }
 
-    /// A GRP_TXT or GRP_DATA: `channel_hash ‖ MAC ‖ ciphertext` (`createGroupDatagram`).
+    /// A GRP_TXT or GRP_DATA: `channel_hash ‖ envelope` (`createGroupDatagram`), sealed under
+    /// `env`. `None` for another type, data too long, a failed seal, or an empty pool.
     pub fn create_group_datagram(
         &mut self,
         ty: u8,
         ch: &GroupChannel,
         data: &[u8],
+        env: Envelope,
     ) -> Option<PacketHandle> {
+        // Upstream's limit (it does not count the MAC); as in `create_datagram`, the seal
+        // refuses an envelope that does not fit.
         if !matches!(ty, PAYLOAD_TYPE_GRP_TXT | PAYLOAD_TYPE_GRP_DATA)
             || data.len() + 1 + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD
         {
@@ -373,9 +384,45 @@ impl<'a> MeshCtx<'a> {
         let h = self.new_packet(ty)?;
         let p = self.pool.get_mut(&h);
         p.payload[0] = ch.hash[0];
-        let n = encrypt_then_mac(&ch.secret, &mut p.payload[1..], data);
-        p.payload_len = (1 + n) as u8;
-        Some(h)
+        let mut key = KeyCtx::new(&ch.secret, KeyRole::Channel);
+        self.seal_payload(h, env, &mut key, AdLayout::Group, data)
+    }
+
+    /// Seals `data` into packet `h` after its cleartext fields (`layout`) and sets the payload
+    /// length. The associated data is the payload type and then each cleartext field (see
+    /// [`payload_ad`]). On a failed seal the packet goes back to the pool and the result is
+    /// `None`.
+    fn seal_payload(
+        &mut self,
+        h: PacketHandle,
+        env: Envelope,
+        key: &mut KeyCtx<'_>,
+        layout: AdLayout,
+        data: &[u8],
+    ) -> Option<PacketHandle> {
+        let p = self.pool.get_mut(&h);
+        let ty = [p.payload_type()];
+        let hdr = layout.header_len();
+        // Every header fits in the payload; the checked split shares the failure path.
+        let sealed = p
+            .payload
+            .split_at_mut_checked(hdr)
+            .and_then(|(head, body)| {
+                let mut parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
+                let ad = payload_ad(layout, &ty, head, &mut parts);
+                envelope::seal(env, key, ad, body, data).ok()
+            });
+        match sealed {
+            Some(n) => {
+                // The envelope fits in the rest of the payload, so `hdr + n` fits in a u8.
+                p.payload_len = (hdr + n) as u8;
+                Some(h)
+            }
+            None => {
+                self.pool.free(h);
+                None
+            }
+        }
     }
 
     /// An ACK carrying `ack` as 4 LE bytes (`createAck(uint32_t)`).
@@ -414,8 +461,10 @@ impl<'a> MeshCtx<'a> {
     /// A PATH packet returning `path` (encoded length `path_len`) to the node whose hash is
     /// `dest_hash[0]`, with optional extra data (`createPathReturn`). Without `extra`, a 0xFF
     /// marker and 4 random bytes make the hash unique. `None` if the combined data exceeds
-    /// [`MAX_COMBINED_PATH`], `path` is shorter than `path_len` says, `dest_hash` is empty, or
-    /// the pool is empty.
+    /// [`MAX_COMBINED_PATH`], `path` is shorter than `path_len` says, `dest_hash` is empty, the
+    /// seal under `env` fails, or the pool is empty.
+    // The arity mirrors upstream's `createPathReturn`, plus the envelope.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_path_return(
         &mut self,
         dest_hash: &[u8],
@@ -424,6 +473,7 @@ impl<'a> MeshCtx<'a> {
         path_len: u8,
         extra_type: u8,
         extra: &[u8],
+        env: Envelope,
     ) -> Option<PacketHandle> {
         let hs = usize::from(path_len >> PATH_SIZE_SHIFT) + 1;
         let bl = usize::from(path_len & PATH_COUNT_MASK) * hs;
@@ -449,9 +499,10 @@ impl<'a> MeshCtx<'a> {
         let p = self.pool.get_mut(&h);
         p.payload[0] = dest;
         p.payload[1] = src;
-        let enc = encrypt_then_mac(secret, &mut p.payload[2..], &data[..n]);
-        p.payload_len = (2 + enc) as u8;
-        Some(h)
+        // MAX_COMBINED_PATH leaves room for any V1 envelope; a scheme that does not fit fails
+        // the seal and the packet is freed.
+        let mut key = KeyCtx::new(secret, KeyRole::Peer);
+        self.seal_payload(h, env, &mut key, AdLayout::Peer, &data[..n])
     }
 
     /// A RAW_CUSTOM packet (`createRawData`); `None` over [`MAX_PACKET_PAYLOAD`].
@@ -615,6 +666,69 @@ fn read_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
+/// The cleartext fields in front of a sealed payload, which form its associated data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdLayout {
+    /// TXT_MSG, REQ, RESPONSE, PATH: dest hash, src hash.
+    Peer,
+    /// ANON_REQ: dest hash, sender public key.
+    Anon,
+    /// GRP_TXT, GRP_DATA: channel hash.
+    Group,
+}
+
+impl AdLayout {
+    /// Bytes of cleartext before the envelope.
+    const fn header_len(self) -> usize {
+        match self {
+            Self::Peer => 2,
+            Self::Anon => 1 + PUB_KEY_SIZE,
+            Self::Group => 1,
+        }
+    }
+}
+
+/// The payload type plus at most two cleartext fields.
+const AD_MAX_PARTS: usize = 3;
+
+/// Builds the associated data of a sealed payload in `out`: the payload type `ty`, then each
+/// cleartext field of `head` (the first [`AdLayout::header_len`] payload bytes). Returns the
+/// used part of `out`. V1 ignores associated data; a later scheme authenticates it.
+///
+/// The parts are not separate fields to the scheme: it concatenates them into ONE associated-data
+/// string (FluxCore v2: S2V `AD[0]` = the label `"MeshCore AEAD v2"`, added inside the scheme;
+/// `AD[1]` = this concatenation, type‖dest‖src, type‖dest‖pub32 or type‖chan).
+///
+/// It has no loop and never panics (a field out of range is empty; callers always pass a full
+/// header), so the compiler drops the whole computation when the envelope does not read it.
+#[inline(always)]
+fn payload_ad<'a, 'o>(
+    layout: AdLayout,
+    ty: &'a [u8; 1],
+    head: &'a [u8],
+    out: &'o mut [&'a [u8]; AD_MAX_PARTS],
+) -> &'o [&'a [u8]] {
+    let field = |a: usize, b: usize| head.get(a..b).unwrap_or(&[]);
+    let (parts, n) = match layout {
+        AdLayout::Peer => ([&ty[..], field(0, 1), field(1, 2)], 3),
+        AdLayout::Anon => ([&ty[..], field(0, 1), field(1, 1 + PUB_KEY_SIZE)], 3),
+        AdLayout::Group => ([&ty[..], field(0, 1), &[][..]], 2),
+    };
+    *out = parts;
+    &out[..n]
+}
+
+/// The peer a payload opened for, as given to [`MeshHandler::accept_envelope`].
+#[derive(Clone, Copy, Debug)]
+pub enum EnvelopePeer<'a> {
+    /// A peer by the id [`MeshHandler::search_peers_by_hash`] returned.
+    Contact(u16),
+    /// A channel [`MeshHandler::search_channels_by_hash`] returned.
+    Channel(&'a GroupChannel),
+    /// The sender of an ANON_REQ.
+    Anon(&'a Identity),
+}
+
 /// A role's view of the mesh (upstream `Mesh` and `Dispatcher` virtuals).
 ///
 /// Every method has a default; the defaults reproduce upstream. The dispatcher-policy hooks
@@ -746,6 +860,16 @@ pub trait MeshHandler {
         _hash: u8,
         _out: &mut Vec<GroupChannel, MAX_HASH_MATCHES>,
     ) {
+    }
+
+    /// Whether a payload that opened for `from` under envelope `env` is accepted. Called after
+    /// a successful open and before the matching `on_*_recv`.
+    ///
+    /// Returning false drops the payload for this candidate: the mesh tries the next matching
+    /// peer or channel, if any, and does not count it as a MAC failure. The default accepts
+    /// only [`Envelope::V1`].
+    fn accept_envelope(&mut self, _from: EnvelopePeer<'_>, env: Envelope) -> bool {
+        env == Envelope::V1
     }
 
     // ---- events (Mesh.h:95-167) --------------------------------------------------------------
@@ -1385,16 +1509,36 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
     }
     h.search_peers_by_hash(ctx.self_id, src_hash, &mut peers);
     let mut found = false;
-    // A good MAC whose content is refused (a bad PATH): no MAC failure.
+    // A good MAC whose content or envelope is refused (a bad PATH, a scheme the handler does
+    // not accept): no MAC failure.
     let mut mac_ok = false;
+    // Set by a failure that counts toward the budget (every V1 failure, not another scheme's).
+    let mut counted = false;
+    let ty_ad = [ty];
+    let mut ad_parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
+    // The dispatcher checked the length; a short payload is ignored, never a panic.
+    let Some((head, ct)) = pkt.payload[..pl].split_at_checked(AdLayout::Peer.header_len()) else {
+        return;
+    };
+    let ad = payload_ad(AdLayout::Peer, &ty_ad, head, &mut ad_parts);
     for &idx in &peers {
         let mut secret = Zeroizing::new([0u8; 32]);
         h.peer_shared_secret(ctx.self_id, idx, &mut secret);
         let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
-        let Some(len) = mac_then_decrypt(&secret, &mut data[..], &pkt.payload[2..pl]) else {
-            continue;
+        let mut key = KeyCtx::new(&secret, KeyRole::Peer);
+        let opened = match envelope::open(&key, ad, &mut data[..], ct) {
+            Ok(o) => o,
+            Err(e) => {
+                counted |= e.counts_as_mac_failure();
+                continue;
+            }
         };
         mac_ok = true;
+        if !h.accept_envelope(EnvelopePeer::Contact(idx), opened.env) {
+            continue;
+        }
+        envelope::commit(&mut key, &opened);
+        let len = opened.len;
         if ty == PAYLOAD_TYPE_PATH {
             let path_len = data[0];
             if !Packet::is_valid_path_len(path_len) {
@@ -1422,9 +1566,17 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
             {
                 // Send a reciprocal path back to the sender, directly.
                 let back = &p.path[..p.path_byte_len()];
-                if let Some(rp) =
-                    ctx.create_path_return(&[src_hash], &secret, back, p.path_len, 0, &[])
-                {
+                // Sealed under the received envelope on purpose: it echoes what this peer can
+                // do, and `accept_envelope` already filtered that envelope against the policy.
+                if let Some(rp) = ctx.create_path_return(
+                    &[src_hash],
+                    &secret,
+                    back,
+                    p.path_len,
+                    0,
+                    &[],
+                    opened.env,
+                ) {
                     ctx.send_direct(rp, path, path_len, PATH_RETURN_DELAY_MS);
                 }
             }
@@ -1436,7 +1588,7 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
     }
     if found {
         pkt.mark_do_not_retransmit(); // it was for this node
-    } else if throttle && !mac_ok && !peers.is_empty() {
+    } else if throttle && !mac_ok && counted {
         ctx.mac_fails.fail(src_hash, now);
     }
 }
@@ -1453,11 +1605,24 @@ fn recv_anon<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet)
         return; // off-curve or small-order key: never decrypt with a guessable secret
     };
     let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
-    let ct = &pkt.payload[1 + PUB_KEY_SIZE..pl];
-    if let Some(len) = mac_then_decrypt(secret.as_bytes(), &mut data[..], ct) {
-        h.on_anon_data_recv(ctx, pkt, secret.as_bytes(), &sender, &data[..len]);
-        pkt.mark_do_not_retransmit();
+    let ty_ad = [pkt.payload_type()];
+    let mut ad_parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
+    // The dispatcher checked the length; a short payload is ignored, never a panic.
+    let Some((head, ct)) = pkt.payload[..pl].split_at_checked(AdLayout::Anon.header_len()) else {
+        return;
+    };
+    let ad = payload_ad(AdLayout::Anon, &ty_ad, head, &mut ad_parts);
+    let mut env_key = KeyCtx::new(secret.as_bytes(), KeyRole::Anon);
+    let Ok(opened) = envelope::open(&env_key, ad, &mut data[..], ct) else {
+        return;
+    };
+    // One candidate only, so a refusal just drops the request.
+    if !h.accept_envelope(EnvelopePeer::Anon(&sender), opened.env) {
+        return;
     }
+    envelope::commit(&mut env_key, &opened);
+    h.on_anon_data_recv(ctx, pkt, secret.as_bytes(), &sender, &data[..opened.len]);
+    pkt.mark_do_not_retransmit();
 }
 
 fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
@@ -1465,12 +1630,25 @@ fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
     let pl = usize::from(pkt.payload_len);
     let mut channels = Vec::<GroupChannel, MAX_HASH_MATCHES>::new();
     h.search_channels_by_hash(pkt.payload[0], &mut channels);
+    let ty_ad = [ty];
+    let mut ad_parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
+    // The dispatcher checked the length; a short payload is ignored, never a panic.
+    let Some((head, ct)) = pkt.payload[..pl].split_at_checked(AdLayout::Group.header_len()) else {
+        return;
+    };
+    let ad = payload_ad(AdLayout::Group, &ty_ad, head, &mut ad_parts);
     for ch in &channels {
         let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
-        if let Some(len) = mac_then_decrypt(&ch.secret, &mut data[..], &pkt.payload[1..pl]) {
-            h.on_group_data_recv(ctx, pkt, ty, ch, &data[..len]);
-            break;
+        let mut key = KeyCtx::new(&ch.secret, KeyRole::Channel);
+        let Ok(opened) = envelope::open(&key, ad, &mut data[..], ct) else {
+            continue;
+        };
+        if !h.accept_envelope(EnvelopePeer::Channel(ch), opened.env) {
+            continue; // another channel with the same hash may still take it
         }
+        envelope::commit(&mut key, &opened);
+        h.on_group_data_recv(ctx, pkt, ty, ch, &data[..opened.len]);
+        break;
     }
 }
 
@@ -1498,6 +1676,7 @@ fn recv_advert<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{encrypt_then_mac, mac_then_decrypt};
     use crate::dispatcher::ERR_EVENT_FULL;
     use crate::dispatcher::test_support::*;
     use std::vec;
@@ -1560,6 +1739,10 @@ mod tests {
         consume_acks: StdVec<u32>,
         channels: StdVec<([u8; 1], [u8; 32])>,
         events: StdVec<Ev>,
+        /// `accept_envelope` refuses this many calls, then applies the default.
+        refuse_envelopes: usize,
+        /// Every `accept_envelope` call: peer kind (`c`, `g`, `a`), contact id, envelope.
+        envelope_calls: StdVec<(char, u16, Envelope)>,
     }
 
     impl H {
@@ -1590,6 +1773,19 @@ mod tests {
         }
         fn mac_fail_throttle(&self) -> bool {
             self.throttle
+        }
+        fn accept_envelope(&mut self, from: EnvelopePeer<'_>, env: Envelope) -> bool {
+            let call = match from {
+                EnvelopePeer::Contact(i) => ('c', i, env),
+                EnvelopePeer::Channel(_) => ('g', 0, env),
+                EnvelopePeer::Anon(_) => ('a', 0, env),
+            };
+            self.envelope_calls.push(call);
+            if self.refuse_envelopes > 0 {
+                self.refuse_envelopes -= 1;
+                return false;
+            }
+            env == Envelope::V1
         }
         fn on_flood_heard(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) {
             self.events.push(Ev::FloodHeard);
@@ -2068,7 +2264,7 @@ mod tests {
         let a_id = a.id();
         b.ctx(|_, c| {
             let h = c
-                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"hello")
+                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"hello", Envelope::V1)
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2093,7 +2289,7 @@ mod tests {
         let c_id = b.id();
         b.ctx(|_, c| {
             let h = c
-                .create_datagram(PAYLOAD_TYPE_REQ, &a_id, &s, b"second")
+                .create_datagram(PAYLOAD_TYPE_REQ, &a_id, &s, b"second", Envelope::V1)
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2115,7 +2311,7 @@ mod tests {
         let a_id = a.id();
         b.ctx(|_, c| {
             let h = c
-                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"lazy")
+                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"lazy", Envelope::V1)
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2131,7 +2327,7 @@ mod tests {
         // a 25th match is beyond MAX_SEARCH_RESULTS and never tried
         b.ctx(|_, c| {
             let h = c
-                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"again")
+                .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, b"again", Envelope::V1)
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2193,7 +2389,7 @@ mod tests {
         let a_hash = a.hash();
         b.ctx(|_, c| {
             let h = c
-                .create_path_return(&[a_hash], &s, &[0x11, 0x22], 2, 0, &[])
+                .create_path_return(&[a_hash], &s, &[0x11, 0x22], 2, 0, &[], Envelope::V1)
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2233,7 +2429,15 @@ mod tests {
         a.h.forward = true;
         b.ctx(|_, c| {
             let h = c
-                .create_path_return(&[a_hash], &s, &[0x33], 1, PAYLOAD_TYPE_ACK, b"xy")
+                .create_path_return(
+                    &[a_hash],
+                    &s,
+                    &[0x33],
+                    1,
+                    PAYLOAD_TYPE_ACK,
+                    b"xy",
+                    Envelope::V1,
+                )
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2290,7 +2494,7 @@ mod tests {
         ] {
             b.ctx(|_, c| {
                 let h = c
-                    .create_path_return(&[a_hash], &s, &[0x33], 1, extra, b"xy")
+                    .create_path_return(&[a_hash], &s, &[0x33], 1, extra, b"xy", Envelope::V1)
                     .unwrap();
                 c.send_flood(h, None, 0, 1);
             });
@@ -2317,7 +2521,7 @@ mod tests {
         let send = |b: &mut Node, text: &[u8]| {
             b.ctx(|_, c| {
                 let h = c
-                    .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, text)
+                    .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, text, Envelope::V1)
                     .unwrap();
                 c.send_flood(h, None, 0, 1);
             });
@@ -2341,7 +2545,15 @@ mod tests {
         for _ in 0..2 * MacFailThrottle::BUDGET {
             b.ctx(|_, c| {
                 let h = c
-                    .create_path_return(&[a_hash], &s, &[0x33], 1, PAYLOAD_TYPE_TXT_MSG, b"x")
+                    .create_path_return(
+                        &[a_hash],
+                        &s,
+                        &[0x33],
+                        1,
+                        PAYLOAD_TYPE_TXT_MSG,
+                        b"x",
+                        Envelope::V1,
+                    )
                     .unwrap();
                 c.send_flood(h, None, 0, 1);
             });
@@ -2391,13 +2603,147 @@ mod tests {
     }
 
     #[test]
+    fn default_accept_envelope_takes_only_v1() {
+        struct Plain;
+        impl MeshHandler for Plain {}
+        let ch = GroupChannel {
+            hash: [1],
+            secret: [2; 32],
+        };
+        let id = Identity::new([3; 32]);
+        for peer in [
+            EnvelopePeer::Contact(0),
+            EnvelopePeer::Channel(&ch),
+            EnvelopePeer::Anon(&id),
+        ] {
+            assert!(Plain.accept_envelope(peer, Envelope::V1), "{peer:?}");
+            assert!(!Plain.accept_envelope(peer, Envelope::TestOnly), "{peer:?}");
+        }
+    }
+
+    #[test]
+    fn payload_ad_splits_the_cleartext_fields() {
+        let mut head = [0u8; 1 + PUB_KEY_SIZE];
+        for (i, b) in head.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let ty = [PAYLOAD_TYPE_ANON_REQ];
+        let mut parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
+        let ad = payload_ad(AdLayout::Anon, &ty, &head, &mut parts);
+        assert_eq!(ad, [&ty[..], &head[..1], &head[1..]]);
+        let ty = [PAYLOAD_TYPE_TXT_MSG];
+        let ad = payload_ad(AdLayout::Peer, &ty, &head[..2], &mut parts);
+        assert_eq!(ad, [&ty[..], &[0u8][..], &[1u8][..]]);
+        let ty = [PAYLOAD_TYPE_GRP_TXT];
+        let ad = payload_ad(AdLayout::Group, &ty, &head[..1], &mut parts);
+        assert_eq!(ad, [&ty[..], &[0u8][..]]);
+        // A short header gives empty fields instead of a panic.
+        let ad = payload_ad(AdLayout::Anon, &ty, &head[..1], &mut parts);
+        assert_eq!(ad, [&ty[..], &[0u8][..], &[][..]]);
+        assert_eq!(AdLayout::Peer.header_len(), 2);
+        assert_eq!(AdLayout::Anon.header_len(), 33);
+        assert_eq!(AdLayout::Group.header_len(), 1);
+    }
+
+    #[test]
+    fn refused_envelope_tries_the_next_peer_and_spends_no_budget() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&a, &b);
+        let a_id = a.id();
+        let send = |b: &mut Node, text: &[u8]| {
+            b.ctx(|_, c| {
+                let h = c
+                    .create_datagram(PAYLOAD_TYPE_TXT_MSG, &a_id, &s, text, Envelope::V1)
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            b.flush_tx(1000).remove(0)
+        };
+        a.h.throttle = true;
+        a.h.peers = vec![(b.hash(), 7, s), (b.hash(), 9, s)];
+        a.h.refuse_envelopes = 1;
+        let f = send(&mut b, b"one");
+        a.rx(&f);
+        assert!(matches!(a.h.take_main()[..], [Ev::Peer { sender: 9, .. }]));
+        assert_eq!(
+            a.h.envelope_calls,
+            [('c', 7, Envelope::V1), ('c', 9, Envelope::V1)]
+        );
+        // Every candidate refused, many times over: dropped, but the hash is never blocked.
+        for n in 0..2 * MacFailThrottle::BUDGET {
+            a.h.refuse_envelopes = 2;
+            let f = send(&mut b, &[b'a' + n]);
+            a.rx(&f);
+            assert!(a.h.take_main().is_empty());
+        }
+        let f = send(&mut b, b"open");
+        a.rx(&f);
+        assert!(matches!(a.h.take_main()[..], [Ev::Peer { sender: 7, .. }]));
+        assert_eq!(a.mesh.mac_throttled(), 0);
+    }
+
+    #[test]
+    fn refused_anon_envelope_is_dropped_and_still_flooded() {
+        let (mut a, mut b, _) = nodes();
+        let s = secret(&b, &a);
+        let a_id = a.id();
+        b.ctx(|_, c| {
+            let h = c
+                .create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &a_id, &s, b"login", Envelope::V1)
+                .unwrap();
+            c.send_flood(h, None, 0, 1);
+        });
+        let f = b.flush_tx(1000).remove(0);
+        a.h.forward = true;
+        a.h.refuse_envelopes = 1;
+        a.rx(&f);
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.h.envelope_calls, [('a', 0, Envelope::V1)]);
+        // Not marked as for this node, so it is forwarded like a packet for someone else.
+        assert_eq!(a.flush_tx(1000).len(), 1);
+    }
+
+    #[test]
+    fn refused_group_envelope_tries_the_next_channel() {
+        let (mut a, mut b, _) = nodes();
+        let ch = GroupChannel {
+            hash: [0xAB],
+            secret: [5; 32],
+        };
+        let ch2 = ch.clone();
+        let send = |b: &mut Node, text: &[u8]| {
+            b.ctx(|_, c| {
+                let h = c
+                    .create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch2, text, Envelope::V1)
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            b.flush_tx(1000).remove(0)
+        };
+        a.h.channels = vec![([0xAB], [5; 32]), ([0xAB], [5; 32])];
+        a.h.refuse_envelopes = 1;
+        let f = send(&mut b, b"one");
+        a.rx(&f);
+        assert!(matches!(a.h.take_main()[..], [Ev::Group { .. }]));
+        assert_eq!(
+            a.h.envelope_calls,
+            [('g', 0, Envelope::V1), ('g', 0, Envelope::V1)]
+        );
+        a.h.refuse_envelopes = 2;
+        let f = send(&mut b, b"two");
+        a.rx(&f);
+        assert!(a.h.take_main().is_empty());
+        assert_eq!(a.h.envelope_calls.len(), 4); // both channels were tried again
+    }
+
+    #[test]
     fn anon_req_decrypts_and_off_curve_key_is_routed() {
         let (mut a, mut b, _) = nodes();
         let s = secret(&b, &a);
         let a_id = a.id();
         b.ctx(|_, c| {
             let h = c
-                .create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &a_id, &s, b"login")
+                .create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &a_id, &s, b"login", Envelope::V1)
                 .unwrap();
             c.send_flood(h, None, 0, 1);
         });
@@ -2454,7 +2800,7 @@ mod tests {
         let ch2 = ch.clone();
         b.ctx(|_, c| {
             let h = c
-                .create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch2, b"hi all")
+                .create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch2, b"hi all", Envelope::V1)
                 .unwrap();
             c.send_flood(h, Some([0x1234, 0xABCD]), 0, 1);
         });
@@ -2702,51 +3048,60 @@ mod tests {
             let s = [1u8; 32];
             let mut ok = StdVec::new();
             assert!(
-                c.create_datagram(PAYLOAD_TYPE_TXT_MSG, &d, &s, &[0; 168])
+                c.create_datagram(PAYLOAD_TYPE_TXT_MSG, &d, &s, &[0; 168], Envelope::V1)
                     .is_none()
             );
             ok.push(
-                c.create_datagram(PAYLOAD_TYPE_TXT_MSG, &d, &s, &[0; 167])
+                c.create_datagram(PAYLOAD_TYPE_TXT_MSG, &d, &s, &[0; 167], Envelope::V1)
                     .unwrap(),
             );
-            assert!(c.create_datagram(PAYLOAD_TYPE_ACK, &d, &s, &[]).is_none());
             assert!(
-                c.create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &d, &s, &[0; 137])
+                c.create_datagram(PAYLOAD_TYPE_ACK, &d, &s, &[], Envelope::V1)
+                    .is_none()
+            );
+            assert!(
+                c.create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &d, &s, &[0; 137], Envelope::V1)
                     .is_none()
             );
             ok.push(
-                c.create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &d, &s, &[0; 136])
+                c.create_anon_datagram(PAYLOAD_TYPE_ANON_REQ, &d, &s, &[0; 136], Envelope::V1)
                     .unwrap(),
             );
             assert!(
-                c.create_anon_datagram(PAYLOAD_TYPE_REQ, &d, &s, &[])
+                c.create_anon_datagram(PAYLOAD_TYPE_REQ, &d, &s, &[], Envelope::V1)
                     .is_none()
             );
             assert!(
-                c.create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch, &[0; 169])
+                c.create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch, &[0; 169], Envelope::V1)
                     .is_none()
             );
             ok.push(
-                c.create_group_datagram(PAYLOAD_TYPE_GRP_DATA, &ch, &[0; 168])
+                c.create_group_datagram(PAYLOAD_TYPE_GRP_DATA, &ch, &[0; 168], Envelope::V1)
                     .unwrap(),
             );
             assert!(
-                c.create_group_datagram(PAYLOAD_TYPE_TXT_MSG, &ch, &[])
+                c.create_group_datagram(PAYLOAD_TYPE_TXT_MSG, &ch, &[], Envelope::V1)
                     .is_none()
             );
             assert!(c.create_raw_data(&[0; 185]).is_none());
             ok.push(c.create_raw_data(&[0; 184]).unwrap());
             assert!(c.create_control_data(&[0; 185]).is_none());
             assert!(
-                c.create_path_return(&[1], &s, &[0; 64], 63, 1, &[0; 99])
+                c.create_path_return(&[1], &s, &[0; 64], 63, 1, &[0; 99], Envelope::V1)
                     .is_none()
             );
             ok.push(
-                c.create_path_return(&[1], &s, &[0; 64], 63, 1, &[0; 98])
+                c.create_path_return(&[1], &s, &[0; 64], 63, 1, &[0; 98], Envelope::V1)
                     .unwrap(),
             );
-            assert!(c.create_path_return(&[], &s, &[], 0, 0, &[]).is_none());
-            assert!(c.create_path_return(&[1], &s, &[0; 2], 3, 0, &[]).is_none());
+            assert!(
+                c.create_path_return(&[], &s, &[], 0, 0, &[], Envelope::V1)
+                    .is_none()
+            );
+            assert!(
+                c.create_path_return(&[1], &s, &[0; 2], 3, 0, &[], Envelope::V1)
+                    .is_none()
+            );
             for h in ok {
                 let p = c.packet(&h);
                 assert!(usize::from(p.payload_len) <= MAX_PACKET_PAYLOAD);
