@@ -16,6 +16,7 @@ fn main() {
     let meta = Meta {
         upstream_dir: root("MESHCORE_UPSTREAM", "meshcore"),
         zephcore_dir: root("ZEPHCORE_UPSTREAM", "zephcore"),
+        fluxcore_dir: root("FLUXCORE_UPSTREAM", "fluxcore"),
     };
     let mut check = false;
     let mut dir = ws.join("vectors");

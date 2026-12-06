@@ -14,8 +14,8 @@ reason follows where it is not obvious.
 - `vendor/curve25519-dalek/`: patched crate, see `vendor/VENDOR.md` and its `PATCHES.md`.
 - The firmware repo `embermesh` is checked out beside this one. It depends on `meshcore/` by path
   and replays the vectors (crate `em-conformance`). A change here can break it: see Gates.
-- Upstream MeshCore and ZephCore trees sit beside this repo as `../meshcore` and `../zephcore`
-  (override with `MESHCORE_UPSTREAM` and `ZEPHCORE_UPSTREAM`). They are read-only references. Never
+- Upstream MeshCore, ZephCore and FluxCore trees sit beside this repo as `../meshcore`, `../zephcore`
+  and `../fluxcore` (override with `MESHCORE_UPSTREAM`, `ZEPHCORE_UPSTREAM` and `FLUXCORE_UPSTREAM`). They are read-only references. Never
   edit them.
 
 ## Gates before every commit
@@ -30,7 +30,7 @@ cargo build --locked -p ember-meshcore --target thumbv7em-none-eabihf
 ```
 
 If you touch crypto, packet or codec code, or anything the oracle covers, also run (needs `g++`,
-and the two upstream trees):
+and the three upstream trees):
 
 ```sh
 cargo run --locked -p meshcore-conformance --features oracle --bin gen-vectors -- --check
@@ -60,7 +60,7 @@ python3 -I meshcore-conformance/tools/crosscheck.py
   Add `-- --check` to compare without writing (exit 1 on any difference). Output is deterministic,
   so regenerating from the same oracle sources must give byte-identical files.
 - Commit regenerated vectors together with the change that caused them, and say why in the message.
-- Oracle sources are pinned in `.github/workflows/conformance.yml` (`UPSTREAM_SHA`, `ZEPHCORE_SHA`).
+- Oracle sources are pinned in `.github/workflows/conformance.yml` (`UPSTREAM_SHA`, `ZEPHCORE_SHA`, `FLUXCORE_SHA`).
   Moving a pin is its own commit. Say in the message whether any vector changed.
 - Compile upstream and ZephCore sources unmodified. Only the Arduino and Zephyr surroundings may be
   shimmed (`meshcore-conformance/oracle/shim`, `zshim`). When you must transcribe a piece of C++

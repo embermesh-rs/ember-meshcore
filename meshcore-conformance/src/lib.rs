@@ -14,6 +14,8 @@ pub mod ffi;
 #[cfg(feature = "oracle")]
 pub mod ffi_bridge;
 #[cfg(feature = "oracle")]
+pub mod ffi_flux;
+#[cfg(feature = "oracle")]
 pub mod ffi_obs;
 #[cfg(feature = "oracle")]
 pub mod ffi_p2;
