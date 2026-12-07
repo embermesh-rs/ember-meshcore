@@ -62,6 +62,12 @@ pub const ERR_EVENT_FULL: u16 = 1 << 0;
 pub const ERR_EVENT_CAD_TIMEOUT: u16 = 1 << 1;
 /// `_err_flags` bit: the radio left receive mode for too long (`ERR_EVENT_STARTRX_TIMEOUT`).
 pub const ERR_EVENT_STARTRX_TIMEOUT: u16 = 1 << 2;
+/// `_err_flags` bit for the role's own diagnostics (`ERR_EVENT_DIAG1`, MeshCore 1.19): the
+/// servers set it when a known client sends a text that fails the text check. The dispatcher
+/// never sets it; a role raises it with an `add_err_flags` method
+/// ([`Dispatcher::add_err_flags`], [`crate::mesh::MeshCtx::add_err_flags`],
+/// [`crate::mesh::Mesh::add_err_flags`]).
+pub const ERR_EVENT_DIAG1: u16 = 1 << 8;
 
 /// Upper bound on the score-based RX delay (`MAX_RX_DELAY_MILLIS`).
 pub const MAX_RX_DELAY_MS: u32 = 32_000;
@@ -472,6 +478,12 @@ impl DispatchIo<'_> {
         obtain_into(self.pool, self.err_flags)
     }
 
+    /// Sets `bits` in the dispatcher's `ERR_EVENT_*` flags (`_err_flags |= bits`), e.g.
+    /// [`ERR_EVENT_DIAG1`]. They stay set until [`Dispatcher::reset_stats`].
+    pub fn add_err_flags(&mut self, bits: u16) {
+        *self.err_flags |= bits;
+    }
+
     /// Returns a packet to the pool.
     pub fn release(&mut self, h: PacketHandle) {
         self.pool.free(h);
@@ -731,6 +743,12 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     /// `ERR_EVENT_*` bits.
     pub fn err_flags(&self) -> u16 {
         self.err_flags
+    }
+
+    /// Sets `bits` in the `ERR_EVENT_*` flags (`_err_flags |= bits`), e.g. [`ERR_EVENT_DIAG1`].
+    /// They stay set until [`reset_stats`](Self::reset_stats).
+    pub fn add_err_flags(&mut self, bits: u16) {
+        self.err_flags |= bits;
     }
 
     /// Zeroes the packet counters and error flags, not the airtime totals (`resetStats`).

@@ -278,6 +278,13 @@ impl<'a> MeshCtx<'a> {
         obtain_into(self.pool, self.err_flags)
     }
 
+    /// Sets `bits` in the dispatcher's `ERR_EVENT_*` flags (`_err_flags |= bits`), e.g.
+    /// [`ERR_EVENT_DIAG1`](crate::dispatcher::ERR_EVENT_DIAG1) when a known client's text fails
+    /// the text check. They are reported in [`Mesh::stats`] until [`Mesh::reset_stats`].
+    pub fn add_err_flags(&mut self, bits: u16) {
+        *self.err_flags |= bits;
+    }
+
     fn new_packet(&mut self, ty: u8) -> Option<PacketHandle> {
         let h = self.obtain_new_packet()?;
         self.pool.get_mut(&h).header = ty << PH_TYPE_SHIFT;
@@ -1150,6 +1157,12 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
     /// Zeroes the dispatcher's packet counters and error flags (`resetStats`).
     pub fn reset_stats(&mut self) {
         self.dispatcher.reset_stats();
+    }
+
+    /// Sets `bits` in the dispatcher's `ERR_EVENT_*` flags (`_err_flags |= bits`), e.g.
+    /// [`ERR_EVENT_DIAG1`](crate::dispatcher::ERR_EVENT_DIAG1), from outside a hook.
+    pub fn add_err_flags(&mut self, bits: u16) {
+        self.dispatcher.add_err_flags(bits);
     }
 }
 
@@ -2975,6 +2988,20 @@ mod tests {
         assert_eq!(a.h.take_main().len(), 32);
         assert_eq!(a.free(), 32);
         assert_eq!(a.mesh.queue_inbound(&raw_pkt(&[1]), at), Ok(()));
+    }
+
+    #[test]
+    fn role_error_flag_is_reported_until_reset() {
+        use crate::dispatcher::ERR_EVENT_DIAG1;
+        let (mut a, _, _) = nodes();
+        assert_eq!(ERR_EVENT_DIAG1, 0x0100);
+        a.mesh.add_err_flags(ERR_EVENT_DIAG1);
+        a.mesh.add_err_flags(ERR_EVENT_DIAG1);
+        assert_eq!(a.mesh.stats().err_flags, ERR_EVENT_DIAG1);
+        a.mesh.add_err_flags(ERR_EVENT_FULL);
+        assert_eq!(a.mesh.stats().err_flags, ERR_EVENT_DIAG1 | ERR_EVENT_FULL);
+        a.mesh.reset_stats();
+        assert_eq!(a.mesh.stats().err_flags, 0);
     }
 
     #[test]
