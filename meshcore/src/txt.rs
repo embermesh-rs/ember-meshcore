@@ -75,6 +75,9 @@ pub const TXT_PADDING_HINT: u8 = 0x5A;
 ///
 /// A MAC forgery decrypts to random bytes, which this refuses before they can move a replay
 /// mark.
+///
+/// This is the pre-1.19 rule, kept for fields that are not message text (login passwords,
+/// for instance). Received text messages use [`is_valid_utf8_text_and_padding`].
 pub fn is_text_then_padding(text: &[u8], plain_tail: bool) -> bool {
     let len = text.len();
     let mut i = 0;
@@ -95,6 +98,61 @@ pub fn is_text_then_padding(text: &[u8], plain_tail: bool) -> bool {
         }
     }
     text.get(i..).is_none_or(is_zero_padding)
+}
+
+/// Whether a received text datagram's plaintext (from the text on) is valid UTF-8 text, then
+/// padding (MeshCore 1.19 `mesh::isValidUtf8TextAndPadding`, `UTF8Helpers.h`), with one
+/// deliberate addition for ZephCore senders (below). `plain` says the text is
+/// [`TXT_TYPE_PLAIN`].
+///
+/// Before the first NUL (or the end): UTF-8 by lead and continuation bytes only, as upstream,
+/// so overlong forms (`E0 80 80`) and surrogates (`ED A0 80`) pass; leads `0x80..=0xC1` and
+/// `0xF5..=0xFF`, a sequence cut short by the end or by a non-continuation byte, and C0
+/// controls other than TAB, LF and CR are refused. DEL (`0x7F`) passes.
+///
+/// After the NUL: zeros, except that the byte right after the NUL may be the extended attempt
+/// number (4 to 254), for every text type as upstream.
+///
+/// Deliberate difference from upstream 1.19: for a plain text the byte after the NUL (zero or
+/// the attempt number) may be followed by ZephCore's [`TXT_PADDING_HINT`], then zeros. Stock
+/// 1.19 drops such texts; EmberMesh accepted them before 1.19 and keeps doing so, so ZephCore
+/// senders are not dropped.
+///
+/// A MAC forgery decrypts to random bytes, which this refuses before they can move a replay
+/// mark. Login passwords and other non-text fields keep [`is_text_then_padding`].
+pub fn is_valid_utf8_text_and_padding(text: &[u8], plain: bool) -> bool {
+    let len = text.len();
+    let mut i = 0;
+    while i < len && text[i] != 0 {
+        let n = match text[i] {
+            b'\t' | b'\n' | b'\r' => 1,
+            0x01..=0x1F => return false, // a C0 control character
+            0x20..=0x7F => 1,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return false, // a continuation byte, an overlong 2-byte lead, or out of range
+        };
+        // Bytes 1.. of the sequence; `None` when the sequence runs past the end.
+        let Some(rest) = text.get(i + 1..i + n) else {
+            return false;
+        };
+        if !rest.iter().all(|&b| crate::utf8::is_utf8_continuation(b)) {
+            return false;
+        }
+        i += n;
+    }
+    // `text[i]` is the NUL, if any; what follows it is the tail.
+    let tail = text.get(i + 1..).unwrap_or(&[]);
+    let attempt_or_zero = |b: u8| b == 0 || (b >= 4 && b != 0xFF);
+    match tail {
+        [] => true,
+        [first, rest @ ..] if attempt_or_zero(*first) => match rest {
+            [TXT_PADDING_HINT, after @ ..] if plain => is_zero_padding(after),
+            _ => is_zero_padding(rest),
+        },
+        _ => false,
+    }
 }
 
 /// Whether every byte is zero: what follows a fixed-size field in a decrypted block is the
@@ -260,6 +318,102 @@ mod tests {
         // The tail at the very end of the block.
         assert!(is_text_then_padding(b"hi\0\x09", true));
         assert!(is_text_then_padding(b"hi\0\0\x5A", true));
+    }
+
+    /// Both text-type settings, for cases where `plain` must not matter.
+    fn utf8_ok(text: &[u8]) -> [bool; 2] {
+        [
+            is_valid_utf8_text_and_padding(text, false),
+            is_valid_utf8_text_and_padding(text, true),
+        ]
+    }
+
+    #[test]
+    fn utf8_text_accepts_valid_utf8_and_padding() {
+        for t in [
+            &b""[..],
+            b"hello",
+            b"\0",
+            b"\0\0\0\0",
+            "h\u{e9}llo \u{20ac} \u{1f600}\0\0".as_bytes(),
+            b"\x7F", // DEL is not a C0 control
+            b"\xDF\xBF\xEF\xBF\xBF\xF4\x8F\xBF\xBF",
+        ] {
+            assert_eq!(utf8_ok(t), [true; 2], "{t:x?}");
+        }
+    }
+
+    #[test]
+    fn utf8_text_allows_tab_lf_cr_but_no_other_control() {
+        assert_eq!(utf8_ok(b"a\tb\nc\rd\0\0"), [true; 2]);
+        for c in (0x01u8..0x20).filter(|c| !matches!(c, b'\t' | b'\n' | b'\r')) {
+            assert_eq!(utf8_ok(&[b'a', c, b'b']), [false; 2], "{c:#x}");
+        }
+    }
+
+    #[test]
+    fn utf8_text_refuses_bad_structure() {
+        for t in [
+            &b"\x80a"[..],       // lone continuation
+            b"a\xBF\0",          // lone continuation after text
+            b"\xC0\x80",         // overlong 2-byte lead
+            b"\xC1\xBF",         // overlong 2-byte lead
+            b"\xF5\x80\x80\x80", // above U+10FFFF
+            b"\xFF",
+            b"\xC3",         // truncated at the end of the block
+            b"\xE2\x82",     // truncated
+            b"\xF0\x9F\x98", // truncated
+            b"\xC3\0",       // cut by the NUL
+            b"\xE2\x82\0\0", // cut by the NUL
+            b"\xC3a",        // lead followed by ASCII
+        ] {
+            assert_eq!(utf8_ok(t), [false; 2], "{t:x?}");
+        }
+    }
+
+    /// Upstream checks only the lead/continuation pattern; a byte-exact port lets these pass.
+    #[test]
+    fn utf8_text_lets_overlong_and_surrogates_pass_as_upstream() {
+        assert_eq!(utf8_ok(b"\xE0\x80\x80"), [true; 2]); // overlong 3-byte
+        assert_eq!(utf8_ok(b"\xED\xA0\x80"), [true; 2]); // surrogate U+D800
+        assert_eq!(utf8_ok(b"\xF4\x90\x80\x80"), [true; 2]); // above U+10FFFF, F4 lead
+    }
+
+    #[test]
+    fn utf8_text_attempt_byte_for_every_type() {
+        // 4..=254 right after the NUL, for plain and non-plain texts alike.
+        for a in [4u8, 5, 0x5A, 0x80, 0xFE] {
+            assert_eq!(utf8_ok(&[b'h', b'i', 0, a, 0, 0]), [true; 2], "{a:#x}");
+            assert_eq!(utf8_ok(&[b'h', b'i', 0, a]), [true; 2], "{a:#x}");
+        }
+        for a in [1u8, 2, 3, 0xFF] {
+            assert_eq!(utf8_ok(&[b'h', b'i', 0, a, 0]), [false; 2], "{a:#x}");
+        }
+        // Only right after the NUL, and only one byte.
+        assert_eq!(utf8_ok(b"hi\0\0\x05"), [false; 2]);
+        assert_eq!(utf8_ok(b"hi\0\x05\x05"), [false; 2]);
+        assert_eq!(utf8_ok(b"hi\0\0\0x\0"), [false; 2]);
+    }
+
+    /// ZephCore's padding hint: a deliberate difference from stock 1.19 (which drops these),
+    /// for plain texts only.
+    #[test]
+    fn utf8_text_accepts_zephcore_hint_tails_for_plain_texts() {
+        for t in [
+            &b"hi\0\0\x5A"[..],
+            b"hi\0\0\x5A\0\0",
+            b"hi\0\x07\x5A",
+            b"hi\0\x07\x5A\0",
+            b"\0\0\x5A\0",
+        ] {
+            assert_eq!(utf8_ok(t), [false, true], "{t:x?}");
+        }
+        // The hint needs a zero or an attempt number before it, and zeros after it.
+        assert_eq!(utf8_ok(b"hi\0\x02\x5A\0"), [false; 2]);
+        assert_eq!(utf8_ok(b"hi\0\x07\x5A\x01"), [false; 2]);
+        assert_eq!(utf8_ok(b"hi\0\x07\x5A\x5A"), [false; 2]);
+        // 0x5A is also a valid attempt number, so attempt 0x5A then the hint passes.
+        assert_eq!(utf8_ok(b"hi\0\x5A\x5A"), [false, true]);
     }
 
     #[test]

@@ -1903,7 +1903,22 @@ fn malformed_peer_payloads_are_ignored() {
     // text, then anything but zero padding: dropped (a MAC forgery decrypts to such bytes)
     assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, b'a', 0, 0, 1, 0]).is_empty());
     assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, b'a', 0x01, 0]).is_empty());
-    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 1 << 2, b'a', 0, 7]).is_empty());
+    // MeshCore 1.19: the attempt number after the NUL is allowed for every text type, but
+    // 1..=3 is no attempt number, and the padding hint only follows a plain text
+    assert!(!go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 1 << 2, b'a', 0, 7]).is_empty());
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 1 << 2, b'a', 0, 3]).is_empty());
+    assert!(
+        go(
+            PAYLOAD_TYPE_TXT_MSG,
+            0,
+            &[9, 0, 0, 0, 1 << 2, b'a', 0, 7, 0x5A]
+        )
+        .is_empty()
+    );
+    // invalid UTF-8 or a C0 control in the text: dropped
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, 0x80, b'a', 0]).is_empty());
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, 0xC3, 0]).is_empty());
+    assert!(go(PAYLOAD_TYPE_TXT_MSG, 0, &[9, 0, 0, 0, 0, b'a', 0x1B, 0]).is_empty());
     // a plain text may carry its attempt number and the padding hint
     let ev = go(
         PAYLOAD_TYPE_TXT_MSG,
