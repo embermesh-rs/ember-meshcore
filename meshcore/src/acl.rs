@@ -397,30 +397,69 @@ impl ClientInfo {
 }
 
 /// How many evicted or removed entries keep their replay marks in RAM
-/// ([`ClientAcl::forgotten_timestamp`]).
-pub const FORGOTTEN_MARKS: usize = 8;
+/// ([`ClientAcl::forgotten_timestamp`]): room for every entry of a full table of
+/// [`MAX_CLIENTS`] (a reboot forgets them all at once, see [`ClientAcl::load_shared_marks`]) and
+/// 8 more.
+pub const FORGOTTEN_MARKS: usize = MAX_CLIENTS + 8;
+
+/// Size of one record of the shared marks file: public key, then the login, request and blank
+/// re-login marks (little-endian `u32` each).
+pub const ACL_SHARED_RECORD_SIZE: usize = PUB_KEY_SIZE + 12;
+/// Size of the largest shared marks file (magic, [`FORGOTTEN_MARKS`] records, checksum).
+pub const ACL_SHARED_FILE_MAX: usize = 4 + FORGOTTEN_MARKS * ACL_SHARED_RECORD_SIZE + 4;
+/// Magic of the shared marks file.
+const ACL_SHARED_MAGIC: [u8; 4] = *b"EMS1";
 
 /// The replay marks of an entry that left the table (RAM only). An all-zero key (never a
 /// client's: it is not a curve point) marks an empty slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ForgottenMarks {
     key: [u8; PUB_KEY_SIZE],
-    last_timestamp: u32,
-    last_req_timestamp: u32,
-    last_blank_timestamp: u32,
+    /// Login, request and blank re-login marks.
+    marks: [u32; 3],
+    /// The ring's count when the marks were kept: the further behind the current count, the
+    /// older the slot.
+    seq: u32,
+    /// The entry had role guest: such a slot is reused first and is not persisted.
+    guest: bool,
+}
+
+impl ForgottenMarks {
+    const EMPTY: Self = Self {
+        key: [0; PUB_KEY_SIZE],
+        marks: [0; 3],
+        seq: 0,
+        guest: false,
+    };
+
+    fn is_empty(&self) -> bool {
+        self.key == [0; PUB_KEY_SIZE]
+    }
 }
 
 /// Table of up to `N` clients.
 ///
 /// An entry that is evicted or removed leaves its replay marks (`last_timestamp`, the request
-/// and blank re-login marks) in a small ring of the last [`FORGOTTEN_MARKS`] such entries. A new
-/// entry for the same key starts from them instead of 0, so a recorded login of an evicted
-/// unsaved (shared) entry cannot be replayed to re-create it.
-#[derive(Clone, Debug, Default)]
+/// and blank re-login marks) in a ring of [`FORGOTTEN_MARKS`] slots. A new entry for the same key
+/// starts from them instead of 0, so a recorded login of an evicted unsaved (shared) entry cannot
+/// be replayed to re-create it.
+///
+/// A guest entry's marks take a free slot or the oldest guest slot, never a slot that holds
+/// another role's marks, so no number of guest logins (the guest password is blank by default)
+/// can push a read-only user's marks out. Other roles' marks take a free slot, else the oldest
+/// guest slot, else the oldest slot. The non-guest marks, with those of the live read-only
+/// shared entries, survive a reboot through [`save_shared_marks`](Self::save_shared_marks).
+#[derive(Clone, Debug)]
 pub struct ClientAcl<const N: usize = MAX_CLIENTS> {
     clients: Vec<ClientInfo, N>,
     forgotten: [ForgottenMarks; FORGOTTEN_MARKS],
-    forgotten_next: u8,
+    forgotten_seq: u32,
+}
+
+impl<const N: usize> Default for ClientAcl<N> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<const N: usize> ClientAcl<N> {
@@ -428,35 +467,68 @@ impl<const N: usize> ClientAcl<N> {
     pub const fn new() -> Self {
         Self {
             clients: Vec::new(),
-            forgotten: [ForgottenMarks {
-                key: [0; PUB_KEY_SIZE],
-                last_timestamp: 0,
-                last_req_timestamp: 0,
-                last_blank_timestamp: 0,
-            }; FORGOTTEN_MARKS],
-            forgotten_next: 0,
+            forgotten: [ForgottenMarks::EMPTY; FORGOTTEN_MARKS],
+            forgotten_seq: 0,
         }
     }
 
-    /// Keeps the replay marks of `c`, which leaves the table, in the ring (replacing an older
-    /// record of the same key, else the oldest record).
+    /// Keeps the replay marks of `c`, which leaves the table, in the ring.
     fn remember(&mut self, c: &ClientInfo) {
-        let m = ForgottenMarks {
-            key: c.id.pub_key,
-            last_timestamp: c.last_timestamp,
-            last_req_timestamp: c.last_req_timestamp,
-            last_blank_timestamp: c.last_blank_timestamp,
+        let marks = [
+            c.last_timestamp,
+            c.last_req_timestamp,
+            c.last_blank_timestamp,
+        ];
+        let guest = c.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST;
+        self.keep_marks(&c.id.pub_key, marks, guest);
+    }
+
+    /// Keeps `marks` (login, request, blank re-login) of `key` in the ring: in the slot that
+    /// already holds the key (the larger of each mark), else a free slot, else the oldest guest
+    /// slot, else, for a non-guest only, the oldest slot. A guest's marks are dropped when every
+    /// slot holds another role's.
+    fn keep_marks(&mut self, key: &[u8; PUB_KEY_SIZE], marks: [u32; 3], guest: bool) {
+        if *key == [0; PUB_KEY_SIZE] {
+            return; // the empty-slot key; never a client's
+        }
+        let seq = self.forgotten_seq;
+        let oldest = |only_guest: bool| {
+            self.forgotten
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !only_guest || f.guest)
+                .max_by_key(|(_, f)| seq.wrapping_sub(f.seq))
+                .map(|(i, _)| i)
         };
-        let i = self.forgotten_pos(&m.key).unwrap_or_else(|| {
-            let i = usize::from(self.forgotten_next) % FORGOTTEN_MARKS;
-            self.forgotten_next = ((i + 1) % FORGOTTEN_MARKS) as u8;
-            i
-        });
-        self.forgotten[i] = m;
+        let slot = self
+            .forgotten_pos(key)
+            .or_else(|| self.forgotten.iter().position(ForgottenMarks::is_empty))
+            .or_else(|| oldest(true))
+            .or_else(|| if guest { None } else { oldest(false) });
+        let Some(i) = slot else {
+            return;
+        };
+        let old = if self.forgotten[i].key == *key {
+            self.forgotten[i]
+        } else {
+            ForgottenMarks::EMPTY
+        };
+        let next = seq.wrapping_add(1);
+        self.forgotten_seq = next;
+        self.forgotten[i] = ForgottenMarks {
+            key: *key,
+            marks: [0, 1, 2].map(|k| marks[k].max(old.marks[k])),
+            seq: next,
+            // Marks a non-guest left keep their rank.
+            guest: guest && (old.is_empty() || old.guest),
+        };
     }
 
     /// The ring slot that holds the marks of `key`.
     fn forgotten_pos(&self, key: &[u8; PUB_KEY_SIZE]) -> Option<usize> {
+        if *key == [0; PUB_KEY_SIZE] {
+            return None;
+        }
         self.forgotten.iter().position(|f| f.key == *key)
     }
 
@@ -465,7 +537,7 @@ impl<const N: usize> ClientAcl<N> {
     /// (the new entry starts from it).
     pub fn forgotten_timestamp(&self, pub_key: &[u8; PUB_KEY_SIZE]) -> u32 {
         self.forgotten_pos(pub_key)
-            .map_or(0, |i| self.forgotten[i].last_timestamp)
+            .map_or(0, |i| self.forgotten[i].marks[0])
     }
 
     /// Removes the entry at `i`, keeping its replay marks.
@@ -727,10 +799,132 @@ impl<const N: usize> ClientAcl<N> {
         Some(trailer)
     }
 
+    /// Writes the shared marks file into `out` and returns its length: the magic `EMS1`, then a
+    /// record (32-byte public key, then the login, request and blank re-login marks as
+    /// little-endian `u32`) for each live non-guest entry that is not saved (a read-only shared
+    /// login), then for each non-guest slot of the ring of evicted entries, newest first, at
+    /// most [`FORGOTTEN_MARKS`] records, then the FNV-1a checksum of everything before it.
+    /// Records whose marks are all 0 are left out.
+    ///
+    /// These are the marks no other file holds: a reboot ends every shared login, so on the next
+    /// boot [`load_shared_marks`](Self::load_shared_marks) puts them all in the ring, as if the
+    /// entries had been evicted, and a recorded read-only login cannot re-create its entry.
+    /// Guest marks are not kept across a reboot. Returns 0, and writes nothing, when there is no
+    /// record to write, so a node without read-only logins needs no file.
+    ///
+    /// # Errors
+    ///
+    /// [`AclError::BufferTooSmall`] if `out` cannot hold the file.
+    pub fn save_shared_marks(&self, out: &mut [u8]) -> Result<usize, AclError> {
+        let live = self
+            .clients
+            .iter()
+            .filter(|c| c.permissions & PERM_ACL_ROLE_MASK != PERM_ACL_GUEST && !c.is_saved())
+            .map(|c| {
+                let marks = [
+                    c.last_timestamp,
+                    c.last_req_timestamp,
+                    c.last_blank_timestamp,
+                ];
+                (&c.id.pub_key, marks)
+            });
+        // The ring's non-guest slots, newest first: each step takes the youngest slot older
+        // than the last one taken (every slot's count differs). A scan per record, at most 40
+        // of 40 slots, is smaller code than a sort and runs only when the file is saved.
+        let seq = self.forgotten_seq;
+        let mut last_age: Option<u32> = None;
+        let ringed = core::iter::from_fn(|| {
+            let f = self
+                .forgotten
+                .iter()
+                .filter(|f| !f.is_empty() && !f.guest)
+                .filter(|f| last_age.is_none_or(|a| seq.wrapping_sub(f.seq) > a))
+                .min_by_key(|f| seq.wrapping_sub(f.seq))?;
+            last_age = Some(seq.wrapping_sub(f.seq));
+            Some((&f.key, f.marks))
+        });
+        let mut pos = 4;
+        for (key, marks) in live
+            .chain(ringed)
+            .filter(|(_, m)| m.iter().any(|&t| t != 0))
+            .take(FORGOTTEN_MARKS)
+        {
+            let dst = out
+                .get_mut(pos..pos + ACL_SHARED_RECORD_SIZE)
+                .ok_or(AclError::BufferTooSmall)?;
+            dst[..PUB_KEY_SIZE].copy_from_slice(key);
+            for (d, m) in dst[PUB_KEY_SIZE..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(marks)
+            {
+                d.copy_from_slice(&m.to_le_bytes());
+            }
+            pos += ACL_SHARED_RECORD_SIZE;
+        }
+        if pos == 4 {
+            return Ok(0);
+        }
+        out.get_mut(..4)
+            .ok_or(AclError::BufferTooSmall)?
+            .copy_from_slice(&ACL_SHARED_MAGIC);
+        let sum = fnv1a(&out[..pos]).to_le_bytes();
+        out.get_mut(pos..pos + 4)
+            .ok_or(AclError::BufferTooSmall)?
+            .copy_from_slice(&sum);
+        Ok(pos + 4)
+    }
+
+    /// Applies a shared marks file ([`save_shared_marks`](Self::save_shared_marks)): each
+    /// record's marks go into the ring as an evicted non-guest entry's (the first record the
+    /// newest), or, for a key that has an entry, raise that entry's marks. A file that is
+    /// damaged (wrong magic, length or checksum) is ignored whole. Returns the number of records
+    /// applied.
+    pub fn load_shared_marks(&mut self, data: &[u8]) -> usize {
+        let Some(body_len) = data.len().checked_sub(4) else {
+            return 0;
+        };
+        let (body, sum) = data.split_at(body_len);
+        if !body.starts_with(&ACL_SHARED_MAGIC)
+            || sum != fnv1a(body).to_le_bytes()
+            || !(body.len() - 4).is_multiple_of(ACL_SHARED_RECORD_SIZE)
+        {
+            return 0;
+        }
+        let mut applied = 0;
+        // Oldest first, so the first record ends up the newest slot.
+        for rec in body[4..]
+            .as_chunks::<ACL_SHARED_RECORD_SIZE>()
+            .0
+            .iter()
+            .rev()
+        {
+            let Some((key, m)) = rec.split_first_chunk::<PUB_KEY_SIZE>() else {
+                continue; // cannot happen: a record is longer than a key
+            };
+            let le = |i: usize| u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+            let marks = [le(0), le(4), le(8)];
+            if *key == [0; PUB_KEY_SIZE] {
+                continue;
+            }
+            if let Some(c) = self.clients.iter_mut().find(|c| c.id.pub_key == *key) {
+                c.advance_timestamp(marks[0]);
+                c.last_req_timestamp = c.last_req_timestamp.max(marks[1]);
+                c.last_blank_timestamp = c.last_blank_timestamp.max(marks[2]);
+            } else {
+                self.keep_marks(key, marks, false);
+            }
+            applied += 1;
+        }
+        applied
+    }
+
     /// Removes all clients, and the replay marks of evicted ones.
     pub fn clear(&mut self) {
         self.clients.clear();
-        self.forgotten = [ForgottenMarks::default(); FORGOTTEN_MARKS];
+        self.forgotten = [ForgottenMarks::EMPTY; FORGOTTEN_MARKS];
+        self.forgotten_seq = 0;
     }
 
     /// Number of clients.
@@ -859,10 +1053,17 @@ impl<const N: usize> ClientAcl<N> {
             ..ClientInfo::default()
         };
         if let Some(i) = self.forgotten_pos(&id.pub_key) {
-            let m = core::mem::take(&mut self.forgotten[i]);
-            fresh.last_timestamp = m.last_timestamp;
-            fresh.last_req_timestamp = m.last_req_timestamp;
-            fresh.last_blank_timestamp = m.last_blank_timestamp;
+            let m = self.forgotten[i];
+            [
+                fresh.last_timestamp,
+                fresh.last_req_timestamp,
+                fresh.last_blank_timestamp,
+            ] = m.marks;
+            // A guest entry for a key that left non-guest marks leaves them in the ring, so
+            // guests cannot push them out once it is evicted again (the slot is merged then).
+            if m.guest || init_perms & PERM_ACL_ROLE_MASK != PERM_ACL_GUEST {
+                self.forgotten[i] = ForgottenMarks::EMPTY;
+            }
         }
         match victim {
             Some(i) => {
@@ -1700,6 +1901,237 @@ mod tests {
         assert_eq!(big.forgotten_timestamp(&peer(11).pub_key), 11);
         big.clear();
         assert_eq!(big.forgotten_timestamp(&peer(11).pub_key), 0);
+    }
+
+    /// A key for ring tests that need more keys than `peer` (no curve point needed).
+    fn raw_key(n: u16) -> Identity {
+        let mut k = [0xA5u8; PUB_KEY_SIZE];
+        k[..2].copy_from_slice(&n.to_le_bytes());
+        Identity::new(k)
+    }
+
+    /// Adds `id` as a read-only shared login with all marks `ts`, then removes it, so its marks
+    /// go to the ring.
+    fn ring_read_only(acl: &mut ClientAcl<1>, id: &Identity, ts: u32) {
+        let c = acl.put_shared_client(id, PERM_ACL_READ_ONLY).expect("room");
+        c.last_timestamp = ts;
+        c.last_req_timestamp = ts;
+        c.last_blank_timestamp = ts;
+        assert_eq!(acl.remove_shared(PERM_ACL_READ_ONLY), 1);
+    }
+
+    /// Lets `n` guest logins from fresh keys `from..` evict one another in a one-entry table.
+    fn guest_churn(acl: &mut ClientAcl<1>, from: u16, n: u16) {
+        for k in from..from + n {
+            acl.put_shared_client(&raw_key(k), PERM_ACL_GUEST)
+                .expect("evicts the last guest")
+                .last_timestamp = u32::from(k);
+        }
+    }
+
+    #[test]
+    fn guest_churn_never_pushes_read_only_marks_out_of_the_ring() {
+        // One read-only key in the ring: guests take the free slots, then reuse their own.
+        let mut acl = ClientAcl::<1>::new();
+        ring_read_only(&mut acl, &raw_key(1), 100);
+        guest_churn(&mut acl, 1000, 5000);
+        assert_eq!(acl.forgotten_timestamp(&raw_key(1).pub_key), 100);
+        // The newest guests are still remembered; the oldest are not.
+        assert_eq!(acl.forgotten_timestamp(&raw_key(5998).pub_key), 5998);
+        assert_eq!(acl.forgotten_timestamp(&raw_key(1000).pub_key), 0);
+
+        // A ring full of read-only marks: guest marks find no slot and are dropped.
+        let mut full = ClientAcl::<1>::new();
+        for k in 0..FORGOTTEN_MARKS as u16 {
+            ring_read_only(&mut full, &raw_key(k + 1), u32::from(k) + 10);
+        }
+        guest_churn(&mut full, 1000, 3000);
+        for k in 0..FORGOTTEN_MARKS as u16 {
+            assert_eq!(
+                full.forgotten_timestamp(&raw_key(k + 1).pub_key),
+                u32::from(k) + 10,
+                "read-only key {k} pushed out by guests"
+            );
+        }
+        assert_eq!(full.forgotten_timestamp(&raw_key(3999).pub_key), 0);
+
+        // A read-only eviction takes the oldest guest slot before any read-only one, and only
+        // with no guest slot left the oldest read-only one.
+        let mut mixed = ClientAcl::<1>::new();
+        for k in 0..FORGOTTEN_MARKS as u16 - 1 {
+            ring_read_only(&mut mixed, &raw_key(k + 1), 50);
+        }
+        guest_churn(&mut mixed, 1000, 10); // one free slot: the evicted guests share it
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(1008).pub_key), 1008);
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(1007).pub_key), 0);
+        mixed.remove_shared(PERM_ACL_GUEST);
+        ring_read_only(&mut mixed, &raw_key(500), 60);
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(1009).pub_key), 0);
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(1).pub_key), 50);
+        ring_read_only(&mut mixed, &raw_key(501), 70);
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(1).pub_key), 0, "oldest");
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(2).pub_key), 50);
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(500).pub_key), 60);
+        assert_eq!(mixed.forgotten_timestamp(&raw_key(501).pub_key), 70);
+    }
+
+    #[test]
+    fn a_guest_slot_that_held_read_only_marks_keeps_their_rank() {
+        let mut acl = ClientAcl::<1>::new();
+        ring_read_only(&mut acl, &raw_key(1), 100);
+        // The same key later logs in as a guest and is evicted: the slot keeps the higher marks
+        // and stays a read-only slot.
+        acl.put_shared_client(&raw_key(1), PERM_ACL_GUEST)
+            .expect("room");
+        assert_eq!(
+            acl.get_client(&raw_key(1).pub_key)
+                .expect("c")
+                .last_timestamp,
+            100
+        );
+        acl.remove_shared(PERM_ACL_GUEST);
+        guest_churn(&mut acl, 1000, 2000);
+        assert_eq!(acl.forgotten_timestamp(&raw_key(1).pub_key), 100);
+    }
+
+    #[test]
+    fn shared_marks_file_round_trips_the_read_only_marks() {
+        let me = me();
+        let mut acl = ClientAcl::<4>::new();
+        // A saved admin (its marks have their own files), a live read-only login, a live guest.
+        assert!(acl.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
+        acl.get_by_idx_mut(0).expect("c").last_timestamp = 5;
+        let r = acl
+            .put_shared_client(&peer(2), PERM_ACL_READ_ONLY)
+            .expect("room");
+        (
+            r.last_timestamp,
+            r.last_req_timestamp,
+            r.last_blank_timestamp,
+        ) = (20, 25, 21);
+        acl.put_shared_client(&peer(3), PERM_ACL_GUEST)
+            .expect("room")
+            .last_timestamp = 30;
+        // An evicted read-only login and an evicted guest in the ring.
+        let e = acl
+            .put_shared_client(&peer(4), PERM_ACL_READ_ONLY)
+            .expect("room");
+        e.last_timestamp = 40;
+        assert!(acl.apply_permissions(&me, &peer(4).pub_key, PERM_ACL_GUEST));
+        acl.put_shared_client(&peer(5), PERM_ACL_GUEST)
+            .expect("room")
+            .last_timestamp = 50;
+        assert!(acl.apply_permissions(&me, &peer(5).pub_key, PERM_ACL_GUEST));
+
+        let mut buf = [0u8; ACL_SHARED_FILE_MAX];
+        let n = acl.save_shared_marks(&mut buf).expect("fits");
+        assert_eq!(n, 4 + 2 * ACL_SHARED_RECORD_SIZE + 4);
+        assert_eq!(&buf[..4], b"EMS1");
+        assert_eq!(&buf[4..36], &peer(2).pub_key, "live entries first");
+        assert_eq!(
+            acl.save_shared_marks(&mut buf[..n - 1]),
+            Err(AclError::BufferTooSmall)
+        );
+        let n = acl.save_shared_marks(&mut buf).expect("fits");
+
+        // A reboot: the shared logins are gone, their marks are in the ring.
+        let mut back = ClientAcl::<4>::new();
+        assert_eq!(back.load_shared_marks(&buf[..n]), 2);
+        assert_eq!(back.forgotten_timestamp(&peer(2).pub_key), 20);
+        assert_eq!(back.forgotten_timestamp(&peer(4).pub_key), 40);
+        assert_eq!(
+            back.forgotten_timestamp(&peer(3).pub_key),
+            0,
+            "guests not kept"
+        );
+        assert_eq!(
+            back.forgotten_timestamp(&peer(5).pub_key),
+            0,
+            "guests not kept"
+        );
+        assert_eq!(
+            back.forgotten_timestamp(&peer(1).pub_key),
+            0,
+            "saved, not here"
+        );
+        let c = back
+            .put_shared_client(&peer(2), PERM_ACL_READ_ONLY)
+            .expect("room");
+        assert_eq!(
+            (
+                c.last_timestamp,
+                c.last_req_timestamp,
+                c.last_blank_timestamp
+            ),
+            (20, 25, 21)
+        );
+        // Saved again, the restored ring marks are written as they were.
+        let mut again = [0u8; ACL_SHARED_FILE_MAX];
+        let m = back.save_shared_marks(&mut again).expect("fits");
+        assert_eq!(m, n);
+
+        // A key with an entry has its marks raised, not ringed.
+        let mut live = ClientAcl::<4>::new();
+        live.put_shared_client(&peer(2), PERM_ACL_READ_ONLY)
+            .expect("room")
+            .last_timestamp = 3;
+        assert_eq!(live.load_shared_marks(&buf[..n]), 2);
+        let c = live.get_client(&peer(2).pub_key).expect("c");
+        assert_eq!((c.last_timestamp, c.last_req_timestamp), (20, 25));
+        assert_eq!(live.forgotten_timestamp(&peer(2).pub_key), 0);
+
+        // Damaged files are ignored whole.
+        let mut bad = buf;
+        bad[40] ^= 1;
+        for d in [&bad[..n], &buf[..n - 1], &buf[..3], &[][..]] {
+            let mut a = ClientAcl::<4>::new();
+            assert_eq!(a.load_shared_marks(d), 0);
+            assert_eq!(a.forgotten_timestamp(&peer(2).pub_key), 0);
+        }
+
+        // Nothing to keep: no file.
+        let mut none = ClientAcl::<4>::new();
+        none.put_shared_client(&peer(3), PERM_ACL_GUEST)
+            .expect("room");
+        assert_eq!(none.save_shared_marks(&mut buf), Ok(0));
+        assert_eq!(ClientAcl::<4>::new().save_shared_marks(&mut []), Ok(0));
+    }
+
+    #[test]
+    fn shared_marks_file_keeps_the_newest_records_and_a_reboot_loses_none() {
+        // A full table of live read-only logins and more evicted ones than the file holds.
+        let mut acl = ClientAcl::<MAX_CLIENTS>::new();
+        for k in 0..12u16 {
+            acl.put_shared_client(&raw_key(k + 1), PERM_ACL_READ_ONLY)
+                .expect("room")
+                .last_timestamp = 100 + u32::from(k);
+            acl.remove_shared(PERM_ACL_READ_ONLY);
+        }
+        for k in 0..MAX_CLIENTS as u16 {
+            acl.put_shared_client(&raw_key(k + 200), PERM_ACL_READ_ONLY)
+                .expect("room")
+                .last_timestamp = 500 + u32::from(k);
+        }
+        let mut buf = [0u8; ACL_SHARED_FILE_MAX];
+        let n = acl.save_shared_marks(&mut buf).expect("fits");
+        assert_eq!(n, ACL_SHARED_FILE_MAX);
+        let mut back = ClientAcl::<MAX_CLIENTS>::new();
+        assert_eq!(back.load_shared_marks(&buf[..n]), FORGOTTEN_MARKS);
+        // Every live login, and the 8 newest evicted ones.
+        for k in 0..MAX_CLIENTS as u16 {
+            assert_eq!(
+                back.forgotten_timestamp(&raw_key(k + 200).pub_key),
+                500 + u32::from(k)
+            );
+        }
+        for k in 0..12u16 {
+            let want = if k >= 4 { 100 + u32::from(k) } else { 0 };
+            assert_eq!(
+                back.forgotten_timestamp(&raw_key(k + 1).pub_key),
+                want,
+                "{k}"
+            );
+        }
     }
 
     #[test]
