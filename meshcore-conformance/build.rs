@@ -356,6 +356,8 @@ mod oracle {
             "DynamicConfigSerializer.cpp",
             "CommonRadioPrefs.cpp",
             "CommonCLI.cpp",
+            // MeshCore 1.19 moved the `gps` commands and the GPS prefs out of CommonCLI.cpp.
+            "CommonGpsPrefs.cpp",
             "IdentityStore.cpp",
             "StaticPoolPacketManager.cpp",
             "TransportKeyStore.cpp",
