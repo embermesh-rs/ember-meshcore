@@ -2202,7 +2202,7 @@ mod tests {
             ble_pin: 123_456,
             build_date: strzcpy(b"15 Oct 2026"),
             manufacturer: strzcpy(b"Heltec"),
-            version: strzcpy(b"v1.18.0"),
+            version: strzcpy(b"v1.19.0"),
             repeat_enabled: 1,
             path_hash_mode: 2,
         };
