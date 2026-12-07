@@ -12,3 +12,5 @@ constexpr auto min(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; 
 template <class T, class U>
 constexpr auto max(T a, U b) -> decltype(a < b ? b : a) { return a < b ? b : a; }
 #define constrain(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+// Arduino core constant (Arduino.h); GPSLocHelper.h uses it for the GPS movement alerts.
+#define PI 3.1415926535897932384626433832795

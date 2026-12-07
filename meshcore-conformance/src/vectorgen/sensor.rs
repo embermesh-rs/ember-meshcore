@@ -25,6 +25,8 @@ pub const SOURCES: Sources = Sources {
         "examples/simple_sensor/TimeSeriesData.h",
         "examples/simple_sensor/main.cpp",
         "src/helpers/CommonCLI.cpp",
+        "src/helpers/CommonGpsPrefs.cpp",
+        "src/helpers/GPSLocHelper.h",
         "src/helpers/ClientACL.cpp",
     ],
     zephcore: &[],
