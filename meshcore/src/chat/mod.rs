@@ -85,7 +85,7 @@ use crate::rng::Rng;
 use crate::time::{TimeSource, UniqueTime};
 use crate::txt::{
     TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN, c_str,
-    is_text_then_padding, strncpy,
+    is_valid_utf8_text_and_padding, strncpy,
 };
 
 pub use channel::ChannelDetails;
@@ -1752,12 +1752,13 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
     if ty == PAYLOAD_TYPE_TXT_MSG && data.len() > 5 {
         let sender_timestamp = ts_at(0);
         let flags = data[4] >> 2; // message attempt number, and other flags
-        // ZephCore: a text is characters, then zero padding (a plain one may carry its attempt
-        // number and padding hint); anything else, such as the random bytes of a MAC forgery,
-        // is dropped. A signed text starts 4 bytes later.
+        // MeshCore 1.19: a text is valid UTF-8, then zero padding (its attempt number may follow
+        // the NUL; a plain one may also carry ZephCore's padding hint, which stock 1.19 drops);
+        // anything else, such as the random bytes of a MAC forgery, is dropped. A signed text
+        // starts 4 bytes later.
         let text_ofs = if flags == TXT_TYPE_SIGNED_PLAIN { 9 } else { 5 };
         if data.len() < text_ofs
-            || !is_text_then_padding(&data[text_ofs..], flags == TXT_TYPE_PLAIN)
+            || !is_valid_utf8_text_and_padding(&data[text_ofs..], flags == TXT_TYPE_PLAIN)
         {
             return;
         }
