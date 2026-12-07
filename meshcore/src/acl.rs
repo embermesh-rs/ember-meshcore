@@ -15,6 +15,11 @@
 //! in the bytes the room server uses for `sync_since` (record bytes 33..37), so the 136-byte
 //! record is unchanged ([`ClientInfo::sensor_expiry`]). The sensor's alert permission bits are
 //! [`PERM_RECV_ALERTS_LO`] and [`PERM_RECV_ALERTS_HI`].
+//!
+//! As in MeshCore 1.19, a login with a shared password (guest, or the read-only role
+//! [`PERM_ACL_READ_ONLY`]) is a RAM-only entry ([`ClientInfo::shared_login`]): it is never
+//! saved, it is evicted before saved entries, and it never evicts a saved entry
+//! ([`ClientAcl::put_shared_client`]).
 
 use core::fmt;
 
@@ -201,6 +206,11 @@ pub struct ClientInfo {
     /// one of them is that reply sent back, even once the role's own memory of replies has moved
     /// on.
     pub replies: [ReplyMark; REPLY_MARKS],
+    /// Logged in with a shared (guest or read-only) password (transient, upstream
+    /// `shared_login`). Such an entry is never saved, is evicted before saved entries, and a
+    /// shared login never changes the role of a saved entry. An admin login or
+    /// [`ClientAcl::apply_permissions`] clears it. See [`is_saved`](Self::is_saved).
+    pub shared_login: bool,
     /// Role-specific state.
     pub extra: ClientExtra,
 }
@@ -233,6 +243,7 @@ impl Default for ClientInfo {
             last_req_timestamp: 0,
             last_blank_timestamp: 0,
             replies: [ReplyMark::default(); REPLY_MARKS],
+            shared_login: false,
             extra: ClientExtra::default(),
         }
     }
@@ -244,6 +255,7 @@ impl fmt::Debug for ClientInfo {
             .field("id", &self.id)
             .field("permissions", &self.permissions)
             .field("out_path_len", &self.out_path_len)
+            .field("shared_login", &self.shared_login)
             .field("shared_secret", &"..")
             .finish_non_exhaustive()
     }
@@ -259,6 +271,12 @@ impl ClientInfo {
     /// Whether the role is admin.
     pub const fn is_admin(&self) -> bool {
         self.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_ADMIN
+    }
+
+    /// Whether [`ClientAcl::save`] writes this entry: non-zero permissions and not a
+    /// [`shared_login`](Self::shared_login). Unsaved entries are the first to be evicted.
+    pub const fn is_saved(&self) -> bool {
+        self.permissions != 0 && !self.shared_login
     }
 
     /// Raises [`last_timestamp`](Self::last_timestamp) to `ts` (never lowers it) and forgets the
@@ -412,8 +430,9 @@ impl<const N: usize> ClientAcl<N> {
         self.clients.len()
     }
 
-    /// Writes records for the entries with non-zero permissions that `filter` accepts into `out`
-    /// and returns the number of bytes written. On `Err`, `out` holds a partial image.
+    /// Writes records for the saved entries ([`ClientInfo::is_saved`]: non-zero permissions and
+    /// not a shared login) that `filter` accepts into `out` and returns the number of bytes
+    /// written. On `Err`, `out` holds a partial image.
     pub fn save(
         &self,
         out: &mut [u8],
@@ -421,7 +440,7 @@ impl<const N: usize> ClientAcl<N> {
     ) -> Result<usize, AclError> {
         let mut pos = 0;
         for c in &self.clients {
-            if c.permissions == 0 || !filter(c) {
+            if !c.is_saved() || !filter(c) {
                 continue;
             }
             let dst = out
@@ -435,8 +454,8 @@ impl<const N: usize> ClientAcl<N> {
     }
 
     /// Writes the timestamp sidecar into `out` and returns its length: the magic `EMT1`, then a
-    /// record (32-byte public key, little-endian `u32` last timestamp) for each entry with
-    /// non-zero permissions that `filter` accepts and whose timestamp is non-zero, then the
+    /// record (32-byte public key, little-endian `u32` last timestamp) for each saved entry
+    /// ([`ClientInfo::is_saved`]) that `filter` accepts and whose timestamp is non-zero, then the
     /// FNV-1a checksum of everything before it. The ACL file itself is unchanged, so a
     /// downgrade ignores the sidecar. The other marks are in the marks file
     /// ([`save_marks`](Self::save_marks)), so an older image still reads this one.
@@ -454,7 +473,7 @@ impl<const N: usize> ClientAcl<N> {
             .copy_from_slice(&ACL_TS_MAGIC);
         let mut pos = 4;
         for c in &self.clients {
-            if c.permissions == 0 || c.last_timestamp == 0 || !filter(c) {
+            if !c.is_saved() || c.last_timestamp == 0 || !filter(c) {
                 continue;
             }
             let dst = out
@@ -505,7 +524,7 @@ impl<const N: usize> ClientAcl<N> {
     /// [`ACL_MARKS_TRAILER_MAX`] bytes), then a record (32-byte public key, request and blank
     /// re-login marks, then the [`REPLY_MARKS`] reply marks as timestamp and hash, the hash's top
     /// bit the [`REPLY_COMMAND_BIT`]) for each entry
-    /// with non-zero permissions that `filter` accepts and any non-zero mark, then the FNV-1a
+    /// that is saved ([`ClientInfo::is_saved`]), that `filter` accepts and has any non-zero mark, then the FNV-1a
     /// checksum of everything before it.
     ///
     /// An image that knows only `EMM1` ignores this file whole (its magic differs): it keeps the
@@ -537,7 +556,7 @@ impl<const N: usize> ClientAcl<N> {
             for (d, m) in marks[2..].as_chunks_mut::<2>().0.iter_mut().zip(&c.replies) {
                 *d = [m.ts, m.hash];
             }
-            if c.permissions == 0 || marks.iter().all(|&m| m == 0) || !filter(c) {
+            if !c.is_saved() || marks.iter().all(|&m| m == 0) || !filter(c) {
                 continue;
             }
             let dst = out
@@ -674,62 +693,76 @@ impl<const N: usize> ClientAcl<N> {
         Some(&mut self.clients[i])
     }
 
-    /// Returns the entry for `id`, adding it with `init_perms` if unknown.
+    /// Returns the entry for `id`, adding it with `init_perms` if unknown (`putClient` with
+    /// `shared_login = false`, for an admin login or `setperm`).
     ///
-    /// A full table evicts the non-admin entry with the oldest `last_activity`; an admin is never
-    /// evicted, so `None` when the table is full of admins (upstream would replace the last
-    /// entry) or when `N` is 0.
+    /// A full table evicts, of the non-admin entries, the unsaved one (see
+    /// [`ClientInfo::is_saved`]) with the oldest `last_activity`, and only when there is none the
+    /// saved one with the oldest `last_activity`. An admin is never evicted, so `None` when the
+    /// table is full of admins (upstream 1.18 would replace the last entry) or when `N` is 0.
+    /// A known client is returned as is.
     pub fn put_client(&mut self, id: &Identity, init_perms: u8) -> Option<&mut ClientInfo> {
+        self.put(id, init_perms, false, |c| !c.is_admin())
+    }
+
+    /// [`put_client`](Self::put_client) for a login with a shared (guest or read-only) password
+    /// (`putClient` with `shared_login = true`). A new entry has
+    /// [`shared_login`](ClientInfo::shared_login) set, so it is never saved.
+    ///
+    /// A full table makes room only by evicting an unsaved non-admin entry, the one with the
+    /// oldest `last_activity`: a shared login never evicts a saved entry. `None` when there is
+    /// none (the login is refused) or `N` is 0. A known client is returned as is, its role and
+    /// flag unchanged: the caller decides whether the login may change them (upstream changes
+    /// neither on a saved entry).
+    pub fn put_shared_client(&mut self, id: &Identity, init_perms: u8) -> Option<&mut ClientInfo> {
+        self.put(id, init_perms, true, |c| !c.is_admin() && !c.is_saved())
+    }
+
+    /// [`put_client`](Self::put_client) for a guest login that is not a shared login (the room
+    /// server): a full table makes room only by evicting a guest (permission role 0) entry, the
+    /// one with the oldest `last_activity`; admins, read-only and read-write entries are never
+    /// evicted. `None` when the table is full of non-guests (the login is refused) or `N` is 0. A
+    /// known client is returned as is. A role with read-only logins uses
+    /// [`put_shared_client`](Self::put_shared_client) instead.
+    pub fn put_guest_client(&mut self, id: &Identity) -> Option<&mut ClientInfo> {
+        self.put(id, PERM_ACL_GUEST, false, |c| {
+            c.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST
+        })
+    }
+
+    /// Finds `id`, or adds it with `init_perms` and `shared`. A full table evicts the entry
+    /// `evictable` accepts that is unsaved and least active, else the one that is least active;
+    /// ties go to the first entry, as upstream.
+    fn put(
+        &mut self,
+        id: &Identity,
+        init_perms: u8,
+        shared: bool,
+        evictable: impl Fn(&ClientInfo) -> bool,
+    ) -> Option<&mut ClientInfo> {
         if let Some(i) = self.clients.iter().position(|c| c.id == *id) {
             return Some(&mut self.clients[i]);
         }
         let fresh = ClientInfo {
             id: *id,
             permissions: init_perms,
+            shared_login: shared,
             ..ClientInfo::default()
         };
         if !self.clients.is_full() {
             self.clients.push(fresh).ok()?;
             return self.clients.last_mut();
         }
-        // Never an admin: a table full of admins refuses the newcomer.
-        let oldest = self
-            .clients
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.is_admin())
-            .min_by_key(|(_, c)| c.last_activity)
-            .map(|(i, _)| i)?;
-        let slot = &mut self.clients[oldest];
-        *slot = fresh;
-        Some(slot)
-    }
-
-    /// [`put_client`](Self::put_client) for a guest login: a full table makes room only by
-    /// evicting a guest (permission role 0) entry, the one with the oldest `last_activity`;
-    /// admins, read-only and read-write entries are never evicted. `None` when the table is full
-    /// of non-guests (the login is refused) or `N` is 0. A known client is returned as is.
-    pub fn put_guest_client(&mut self, id: &Identity) -> Option<&mut ClientInfo> {
-        if let Some(i) = self.clients.iter().position(|c| c.id == *id) {
-            return Some(&mut self.clients[i]);
-        }
-        let fresh = ClientInfo {
-            id: *id,
-            permissions: PERM_ACL_GUEST,
-            ..ClientInfo::default()
+        let oldest = |unsaved_only: bool| {
+            self.clients
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| evictable(c) && (!unsaved_only || !c.is_saved()))
+                .min_by_key(|(_, c)| c.last_activity)
+                .map(|(i, _)| i)
         };
-        if !self.clients.is_full() {
-            self.clients.push(fresh).ok()?;
-            return self.clients.last_mut();
-        }
-        let oldest = self
-            .clients
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST)
-            .min_by_key(|(_, c)| c.last_activity)
-            .map(|(i, _)| i)?;
-        let slot = &mut self.clients[oldest];
+        let i = oldest(true).or_else(|| oldest(false))?;
+        let slot = &mut self.clients[i];
         *slot = fresh;
         Some(slot)
     }
@@ -738,8 +771,9 @@ impl<const N: usize> ClientAcl<N> {
     ///
     /// Role guest removes the client found by `pubkey` (a prefix is enough); false if absent.
     /// Any other role needs the full 32-byte key (extra bytes are ignored): the client is added
-    /// if new, given `perms`, and its shared secret computed. False if the key is short or not a
-    /// valid curve point.
+    /// if new (evicting as [`put_client`](Self::put_client)), given `perms`, made a saved entry
+    /// (its [`shared_login`](ClientInfo::shared_login) cleared), and its shared secret computed.
+    /// False if the key is short or not a valid curve point, or the table is full of admins.
     pub fn apply_permissions(&mut self, self_id: &LocalIdentity, pubkey: &[u8], perms: u8) -> bool {
         if perms & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST {
             let Some(i) = self.position(pubkey) else {
@@ -758,6 +792,7 @@ impl<const N: usize> ClientAcl<N> {
             return false;
         };
         c.permissions = perms;
+        c.shared_login = false; // an explicit role is saved, even over a shared login
         c.shared_secret = *secret.as_bytes();
         true
     }
@@ -1373,6 +1408,146 @@ mod tests {
         assert!(full.get_client(&peer(1).pub_key).is_some());
         assert!(full.get_client(&peer(2).pub_key).is_some());
         assert!(ClientAcl::<0>::new().put_guest_client(&peer(1)).is_none());
+    }
+
+    /// Fills a table: (role, shared, last_activity) per entry, keys `peer(1..)`.
+    fn table<const N: usize>(entries: &[(u8, bool, u32)]) -> ClientAcl<N> {
+        let mut acl = ClientAcl::<N>::new();
+        for (n, &(perm, shared, act)) in entries.iter().enumerate() {
+            let c = acl.put_client(&peer(n as u8 + 1), perm).expect("room");
+            c.shared_login = shared;
+            c.last_activity = act;
+        }
+        acl
+    }
+
+    #[test]
+    fn is_saved_needs_permissions_and_no_shared_login() {
+        let mut c = ClientInfo::default();
+        assert!(!c.is_saved());
+        c.permissions = PERM_ACL_READ_ONLY;
+        assert!(c.is_saved());
+        c.shared_login = true;
+        assert!(!c.is_saved());
+        c.permissions = PERM_RECV_ALERTS_HI; // role guest, other bits set: still written
+        c.shared_login = false;
+        assert!(c.is_saved());
+    }
+
+    /// 1.19 `putClient`: an unsaved entry goes first, even when a saved one is less active.
+    #[test]
+    fn put_client_evicts_unsaved_entries_first() {
+        let mut acl = table::<4>(&[
+            (PERM_ACL_READ_WRITE, false, 5),
+            (PERM_ACL_GUEST, false, 40),
+            (PERM_ACL_READ_ONLY, true, 30),
+            (PERM_ACL_ADMIN, false, 1),
+        ]);
+        let c = acl.put_client(&peer(9), PERM_ACL_ADMIN).expect("evicts");
+        assert!(!c.shared_login);
+        assert!(acl.get_client(&peer(3).pub_key).is_none(), "oldest unsaved");
+        let c = acl.put_client(&peer(10), PERM_ACL_ADMIN).expect("evicts");
+        assert_eq!(c.permissions, PERM_ACL_ADMIN);
+        assert!(
+            acl.get_client(&peer(2).pub_key).is_none(),
+            "the other unsaved"
+        );
+        // Only one saved non-admin left (peer 1): it goes.
+        acl.put_client(&peer(11), PERM_ACL_ADMIN).expect("evicts");
+        assert!(acl.get_client(&peer(1).pub_key).is_none());
+        // Now admins only: refused, nothing changes.
+        assert!(acl.iter().all(ClientInfo::is_admin));
+        assert!(acl.put_client(&peer(12), PERM_ACL_READ_WRITE).is_none());
+        assert_eq!(acl.len(), 4);
+    }
+
+    #[test]
+    fn put_shared_client_never_evicts_a_saved_entry() {
+        // Room left: a new shared entry is flagged.
+        let mut acl = table::<3>(&[(PERM_ACL_READ_WRITE, false, 1)]);
+        let c = acl
+            .put_shared_client(&peer(8), PERM_ACL_READ_ONLY)
+            .expect("room");
+        assert!(c.shared_login && !c.is_saved());
+        assert_eq!(c.permissions, PERM_ACL_READ_ONLY);
+        // A known saved entry is returned unchanged: the caller keeps its role.
+        let c = acl
+            .put_shared_client(&peer(1), PERM_ACL_GUEST)
+            .expect("known");
+        assert_eq!(
+            (c.permissions, c.shared_login),
+            (PERM_ACL_READ_WRITE, false)
+        );
+
+        // Full: the least active unsaved entry goes (a guest or a shared login alike).
+        let mut acl = table::<4>(&[
+            (PERM_ACL_READ_WRITE, false, 1),
+            (PERM_ACL_GUEST, true, 50),
+            (PERM_ACL_READ_ONLY, true, 20),
+            (PERM_ACL_ADMIN, false, 0),
+        ]);
+        acl.put_shared_client(&peer(9), PERM_ACL_GUEST)
+            .expect("evicts")
+            .last_activity = 60;
+        assert!(acl.get_client(&peer(3).pub_key).is_none());
+        acl.put_shared_client(&peer(10), PERM_ACL_GUEST)
+            .expect("evicts");
+        assert!(acl.get_client(&peer(2).pub_key).is_none());
+        // Make the two new entries saved: no unsaved entry is left, so refused.
+        for k in [9u8, 10] {
+            let c = acl.get_client_mut(&peer(k).pub_key).expect("c");
+            c.shared_login = false;
+            c.permissions = PERM_ACL_READ_ONLY;
+        }
+        assert!(
+            acl.put_shared_client(&peer(11), PERM_ACL_READ_ONLY)
+                .is_none()
+        );
+        assert_eq!(acl.len(), 4);
+        assert!(acl.get_client(&peer(1).pub_key).is_some());
+        assert!(
+            ClientAcl::<0>::new()
+                .put_shared_client(&peer(1), 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_logins_are_not_saved() {
+        let me = me();
+        let mut acl = ClientAcl::<4>::new();
+        assert!(acl.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_READ_WRITE));
+        acl.put_shared_client(&peer(2), PERM_ACL_READ_ONLY)
+            .expect("room");
+        for i in [0usize, 1] {
+            let e = acl.get_by_idx_mut(i).expect("c");
+            e.last_timestamp = 9;
+            e.last_req_timestamp = 9;
+        }
+        let mut buf = [0u8; ACL_MARKS_FILE_MAX];
+        assert_eq!(acl.save(&mut buf, |_| true), Ok(ACL_RECORD_SIZE));
+        assert_eq!(&buf[..32], &peer(1).pub_key);
+        assert_eq!(
+            acl.save_timestamps(&mut buf, |_| true),
+            Ok(4 + ACL_TS_RECORD_SIZE + 4)
+        );
+        assert_eq!(
+            acl.save_marks(&mut buf, &[], |_| true),
+            Ok(6 + ACL_MARKS_RECORD_SIZE + 4)
+        );
+        // `setperm` makes it a saved entry.
+        assert!(acl.apply_permissions(&me, &peer(2).pub_key, PERM_ACL_READ_ONLY));
+        assert!(!acl.get_client(&peer(2).pub_key).expect("c").shared_login);
+        assert_eq!(acl.save(&mut buf, |_| true), Ok(2 * ACL_RECORD_SIZE));
+    }
+
+    #[test]
+    fn apply_permissions_fails_on_a_table_of_admins() {
+        let me = me();
+        let mut acl = ClientAcl::<1>::new();
+        assert!(acl.apply_permissions(&me, &peer(1).pub_key, PERM_ACL_ADMIN));
+        assert!(!acl.apply_permissions(&me, &peer(2).pub_key, PERM_ACL_READ_ONLY));
+        assert_eq!(acl.len(), 1);
     }
 
     #[test]
