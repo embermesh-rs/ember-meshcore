@@ -19,7 +19,9 @@
 //! As in MeshCore 1.19, a login with a shared password (guest, or the read-only role
 //! [`PERM_ACL_READ_ONLY`]) is a RAM-only entry ([`ClientInfo::shared_login`]): it is never
 //! saved, it is evicted before saved entries, and it never evicts a saved entry
-//! ([`ClientAcl::put_shared_client`]).
+//! ([`ClientAcl::put_shared_client`]). Unlike upstream, a guest login evicts only a guest entry,
+//! and an entry that leaves the table keeps its replay marks for a while
+//! ([`ClientAcl::forgotten_timestamp`]).
 
 use core::fmt;
 
@@ -394,10 +396,31 @@ impl ClientInfo {
     }
 }
 
+/// How many evicted or removed entries keep their replay marks in RAM
+/// ([`ClientAcl::forgotten_timestamp`]).
+pub const FORGOTTEN_MARKS: usize = 8;
+
+/// The replay marks of an entry that left the table (RAM only). An all-zero key (never a
+/// client's: it is not a curve point) marks an empty slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ForgottenMarks {
+    key: [u8; PUB_KEY_SIZE],
+    last_timestamp: u32,
+    last_req_timestamp: u32,
+    last_blank_timestamp: u32,
+}
+
 /// Table of up to `N` clients.
+///
+/// An entry that is evicted or removed leaves its replay marks (`last_timestamp`, the request
+/// and blank re-login marks) in a small ring of the last [`FORGOTTEN_MARKS`] such entries. A new
+/// entry for the same key starts from them instead of 0, so a recorded login of an evicted
+/// unsaved (shared) entry cannot be replayed to re-create it.
 #[derive(Clone, Debug, Default)]
 pub struct ClientAcl<const N: usize = MAX_CLIENTS> {
     clients: Vec<ClientInfo, N>,
+    forgotten: [ForgottenMarks; FORGOTTEN_MARKS],
+    forgotten_next: u8,
 }
 
 impl<const N: usize> ClientAcl<N> {
@@ -405,7 +428,69 @@ impl<const N: usize> ClientAcl<N> {
     pub const fn new() -> Self {
         Self {
             clients: Vec::new(),
+            forgotten: [ForgottenMarks {
+                key: [0; PUB_KEY_SIZE],
+                last_timestamp: 0,
+                last_req_timestamp: 0,
+                last_blank_timestamp: 0,
+            }; FORGOTTEN_MARKS],
+            forgotten_next: 0,
         }
+    }
+
+    /// Keeps the replay marks of `c`, which leaves the table, in the ring (replacing an older
+    /// record of the same key, else the oldest record).
+    fn remember(&mut self, c: &ClientInfo) {
+        let m = ForgottenMarks {
+            key: c.id.pub_key,
+            last_timestamp: c.last_timestamp,
+            last_req_timestamp: c.last_req_timestamp,
+            last_blank_timestamp: c.last_blank_timestamp,
+        };
+        let i = self.forgotten_pos(&m.key).unwrap_or_else(|| {
+            let i = usize::from(self.forgotten_next) % FORGOTTEN_MARKS;
+            self.forgotten_next = ((i + 1) % FORGOTTEN_MARKS) as u8;
+            i
+        });
+        self.forgotten[i] = m;
+    }
+
+    /// The ring slot that holds the marks of `key`.
+    fn forgotten_pos(&self, key: &[u8; PUB_KEY_SIZE]) -> Option<usize> {
+        self.forgotten.iter().position(|f| f.key == *key)
+    }
+
+    /// The `last_timestamp` an entry for `pub_key` had when it was last evicted or removed, if
+    /// the ring still holds it; else 0. A login for a key with no entry must be newer than this
+    /// (the new entry starts from it).
+    pub fn forgotten_timestamp(&self, pub_key: &[u8; PUB_KEY_SIZE]) -> u32 {
+        self.forgotten_pos(pub_key)
+            .map_or(0, |i| self.forgotten[i].last_timestamp)
+    }
+
+    /// Removes the entry at `i`, keeping its replay marks.
+    fn remove_at(&mut self, i: usize) {
+        let c = self.clients.remove(i);
+        self.remember(&c);
+    }
+
+    /// Removes every shared login ([`ClientInfo::shared_login`]) whose role is `role`, for
+    /// example when that role's shared password changes, so the sessions it opened end; returns
+    /// how many went. Saved entries stay. The replay marks are kept as for an eviction.
+    pub fn remove_shared(&mut self, role: u8) -> usize {
+        let role = role & PERM_ACL_ROLE_MASK;
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.clients.len() {
+            let c = &self.clients[i];
+            if c.shared_login && c.permissions & PERM_ACL_ROLE_MASK == role {
+                self.remove_at(i);
+                n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        n
     }
 
     /// Replaces the table with the records in `data` and returns how many entries were loaded.
@@ -642,9 +727,10 @@ impl<const N: usize> ClientAcl<N> {
         Some(trailer)
     }
 
-    /// Removes all clients.
+    /// Removes all clients, and the replay marks of evicted ones.
     pub fn clear(&mut self) {
         self.clients.clear();
+        self.forgotten = [ForgottenMarks::default(); FORGOTTEN_MARKS];
     }
 
     /// Number of clients.
@@ -702,7 +788,7 @@ impl<const N: usize> ClientAcl<N> {
     /// table is full of admins (upstream 1.18 would replace the last entry) or when `N` is 0.
     /// A known client is returned as is.
     pub fn put_client(&mut self, id: &Identity, init_perms: u8) -> Option<&mut ClientInfo> {
-        self.put(id, init_perms, false, |c| !c.is_admin())
+        self.put(id, init_perms, false, &|c| !c.is_admin())
     }
 
     /// [`put_client`](Self::put_client) for a login with a shared (guest or read-only) password
@@ -710,12 +796,20 @@ impl<const N: usize> ClientAcl<N> {
     /// [`shared_login`](ClientInfo::shared_login) set, so it is never saved.
     ///
     /// A full table makes room only by evicting an unsaved non-admin entry, the one with the
-    /// oldest `last_activity`: a shared login never evicts a saved entry. `None` when there is
+    /// oldest `last_activity`: a shared login never evicts a saved entry. A guest login
+    /// (`init_perms` of role [`PERM_ACL_GUEST`]) evicts only an unsaved guest entry, never a
+    /// read-only one, so whoever knows the guest password (blank by default) cannot push the
+    /// read-only sessions out; upstream lets it evict any unsaved entry. `None` when there is
     /// none (the login is refused) or `N` is 0. A known client is returned as is, its role and
     /// flag unchanged: the caller decides whether the login may change them (upstream changes
     /// neither on a saved entry).
     pub fn put_shared_client(&mut self, id: &Identity, init_perms: u8) -> Option<&mut ClientInfo> {
-        self.put(id, init_perms, true, |c| !c.is_admin() && !c.is_saved())
+        let guest = init_perms & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST;
+        self.put(id, init_perms, true, &move |c| {
+            !c.is_admin()
+                && !c.is_saved()
+                && (!guest || c.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST)
+        })
     }
 
     /// [`put_client`](Self::put_client) for a guest login that is not a shared login (the room
@@ -725,46 +819,62 @@ impl<const N: usize> ClientAcl<N> {
     /// known client is returned as is. A role with read-only logins uses
     /// [`put_shared_client`](Self::put_shared_client) instead.
     pub fn put_guest_client(&mut self, id: &Identity) -> Option<&mut ClientInfo> {
-        self.put(id, PERM_ACL_GUEST, false, |c| {
+        self.put(id, PERM_ACL_GUEST, false, &|c| {
             c.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST
         })
     }
 
     /// Finds `id`, or adds it with `init_perms` and `shared`. A full table evicts the entry
     /// `evictable` accepts that is unsaved and least active, else the one that is least active;
-    /// ties go to the first entry, as upstream.
+    /// ties go to the first entry, as upstream. The evicted entry's replay marks are kept
+    /// ([`forgotten_timestamp`](Self::forgotten_timestamp)), and a new entry starts from the
+    /// marks kept for its key.
     fn put(
         &mut self,
         id: &Identity,
         init_perms: u8,
         shared: bool,
-        evictable: impl Fn(&ClientInfo) -> bool,
+        evictable: &dyn Fn(&ClientInfo) -> bool,
     ) -> Option<&mut ClientInfo> {
         if let Some(i) = self.clients.iter().position(|c| c.id == *id) {
             return Some(&mut self.clients[i]);
         }
-        let fresh = ClientInfo {
+        let victim = if self.clients.is_full() {
+            let oldest = |unsaved_only: bool| {
+                self.clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| evictable(c) && (!unsaved_only || !c.is_saved()))
+                    .min_by_key(|(_, c)| c.last_activity)
+                    .map(|(i, _)| i)
+            };
+            Some(oldest(true).or_else(|| oldest(false))?)
+        } else {
+            None
+        };
+        let mut fresh = ClientInfo {
             id: *id,
             permissions: init_perms,
             shared_login: shared,
             ..ClientInfo::default()
         };
-        if !self.clients.is_full() {
-            self.clients.push(fresh).ok()?;
-            return self.clients.last_mut();
+        if let Some(i) = self.forgotten_pos(&id.pub_key) {
+            let m = core::mem::take(&mut self.forgotten[i]);
+            fresh.last_timestamp = m.last_timestamp;
+            fresh.last_req_timestamp = m.last_req_timestamp;
+            fresh.last_blank_timestamp = m.last_blank_timestamp;
         }
-        let oldest = |unsaved_only: bool| {
-            self.clients
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| evictable(c) && (!unsaved_only || !c.is_saved()))
-                .min_by_key(|(_, c)| c.last_activity)
-                .map(|(i, _)| i)
-        };
-        let i = oldest(true).or_else(|| oldest(false))?;
-        let slot = &mut self.clients[i];
-        *slot = fresh;
-        Some(slot)
+        match victim {
+            Some(i) => {
+                let old = core::mem::replace(&mut self.clients[i], fresh);
+                self.remember(&old);
+                Some(&mut self.clients[i])
+            }
+            None => {
+                self.clients.push(fresh).ok()?;
+                self.clients.last_mut()
+            }
+        }
     }
 
     /// Sets a client's role (`applyPermissions`).
@@ -779,7 +889,7 @@ impl<const N: usize> ClientAcl<N> {
             let Some(i) = self.position(pubkey) else {
                 return false;
             };
-            self.clients.remove(i);
+            self.remove_at(i);
             return true;
         }
         let Some(key) = pubkey.first_chunk::<PUB_KEY_SIZE>() else {
@@ -1479,18 +1589,19 @@ mod tests {
             (PERM_ACL_READ_WRITE, false)
         );
 
-        // Full: the least active unsaved entry goes (a guest or a shared login alike).
+        // Full: a read-only login evicts the least active unsaved entry (a guest or a shared
+        // login alike).
         let mut acl = table::<4>(&[
             (PERM_ACL_READ_WRITE, false, 1),
             (PERM_ACL_GUEST, true, 50),
             (PERM_ACL_READ_ONLY, true, 20),
             (PERM_ACL_ADMIN, false, 0),
         ]);
-        acl.put_shared_client(&peer(9), PERM_ACL_GUEST)
+        acl.put_shared_client(&peer(9), PERM_ACL_READ_ONLY)
             .expect("evicts")
             .last_activity = 60;
         assert!(acl.get_client(&peer(3).pub_key).is_none());
-        acl.put_shared_client(&peer(10), PERM_ACL_GUEST)
+        acl.put_shared_client(&peer(10), PERM_ACL_READ_ONLY)
             .expect("evicts");
         assert!(acl.get_client(&peer(2).pub_key).is_none());
         // Make the two new entries saved: no unsaved entry is left, so refused.
@@ -1510,6 +1621,107 @@ mod tests {
                 .put_shared_client(&peer(1), 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_guest_login_never_evicts_a_read_only_shared_entry() {
+        let mut acl = table::<3>(&[
+            (PERM_ACL_READ_ONLY, true, 1),
+            (PERM_ACL_GUEST, true, 50),
+            (PERM_ACL_ADMIN, false, 0),
+        ]);
+        // The guest entry goes, although the read-only one is less active.
+        acl.put_shared_client(&peer(9), PERM_ACL_GUEST)
+            .expect("evicts the guest");
+        assert!(acl.get_client(&peer(2).pub_key).is_none());
+        assert!(acl.get_client(&peer(1).pub_key).is_some());
+        // Mark the new guest saved: no unsaved guest is left, so a guest login is refused...
+        acl.get_client_mut(&peer(9).pub_key)
+            .expect("c")
+            .shared_login = false;
+        acl.get_client_mut(&peer(9).pub_key).expect("c").permissions = PERM_ACL_READ_WRITE;
+        assert!(acl.put_shared_client(&peer(10), PERM_ACL_GUEST).is_none());
+        assert!(acl.get_client(&peer(1).pub_key).is_some());
+        // ...while a read-only login still evicts the read-only shared entry.
+        acl.put_shared_client(&peer(10), PERM_ACL_READ_ONLY)
+            .expect("evicts");
+        assert!(acl.get_client(&peer(1).pub_key).is_none());
+    }
+
+    #[test]
+    fn evicted_and_removed_entries_keep_their_replay_marks() {
+        let mut acl = table::<2>(&[(PERM_ACL_READ_ONLY, true, 1), (PERM_ACL_ADMIN, false, 0)]);
+        {
+            let c = acl.get_client_mut(&peer(1).pub_key).expect("c");
+            c.last_timestamp = 100;
+            c.last_req_timestamp = 120;
+            c.last_blank_timestamp = 110;
+        }
+        assert_eq!(acl.forgotten_timestamp(&peer(1).pub_key), 0);
+        // Evicted by another read-only login: its marks stay.
+        acl.put_shared_client(&peer(3), PERM_ACL_READ_ONLY)
+            .expect("evicts");
+        assert!(acl.get_client(&peer(1).pub_key).is_none());
+        assert_eq!(acl.forgotten_timestamp(&peer(1).pub_key), 100);
+        // Re-created, it starts from them (and the ring forgets them).
+        let c = acl
+            .put_shared_client(&peer(1), PERM_ACL_READ_ONLY)
+            .expect("evicts peer 3");
+        assert_eq!(
+            (
+                c.last_timestamp,
+                c.last_req_timestamp,
+                c.last_blank_timestamp
+            ),
+            (100, 120, 110)
+        );
+        assert_eq!(acl.forgotten_timestamp(&peer(1).pub_key), 0);
+        // A refused put keeps them.
+        acl.get_client_mut(&peer(1).pub_key)
+            .expect("c")
+            .shared_login = false;
+        assert!(
+            acl.put_shared_client(&peer(3), PERM_ACL_READ_ONLY)
+                .is_none()
+        );
+        assert!(acl.get_client(&peer(3).pub_key).is_none());
+        // `setperm` to guest removes and remembers.
+        assert!(acl.apply_permissions(&me(), &peer(1).pub_key, PERM_ACL_GUEST));
+        assert_eq!(acl.forgotten_timestamp(&peer(1).pub_key), 100);
+        // The ring holds the last FORGOTTEN_MARKS keys (one more stays in the table).
+        let mut big = ClientAcl::<1>::new();
+        for k in 10..10 + FORGOTTEN_MARKS as u8 + 2 {
+            let c = big
+                .put_shared_client(&peer(k), PERM_ACL_GUEST)
+                .expect("put");
+            c.last_timestamp = u32::from(k);
+        }
+        assert_eq!(big.forgotten_timestamp(&peer(10).pub_key), 0, "pushed out");
+        assert_eq!(big.forgotten_timestamp(&peer(11).pub_key), 11);
+        big.clear();
+        assert_eq!(big.forgotten_timestamp(&peer(11).pub_key), 0);
+    }
+
+    #[test]
+    fn remove_shared_removes_only_shared_logins_of_the_role() {
+        let mut acl = table::<5>(&[
+            (PERM_ACL_READ_ONLY, true, 1),
+            (PERM_ACL_GUEST, true, 1),
+            (PERM_ACL_READ_ONLY, false, 1),
+            (PERM_ACL_READ_ONLY, true, 1),
+            (PERM_ACL_ADMIN, false, 1),
+        ]);
+        acl.get_client_mut(&peer(4).pub_key)
+            .expect("c")
+            .last_timestamp = 7;
+        assert_eq!(acl.remove_shared(PERM_ACL_READ_ONLY), 2);
+        assert_eq!(acl.len(), 3);
+        assert!(acl.get_client(&peer(2).pub_key).is_some());
+        assert!(acl.get_client(&peer(3).pub_key).is_some(), "saved stays");
+        assert_eq!(acl.forgotten_timestamp(&peer(4).pub_key), 7);
+        assert_eq!(acl.remove_shared(PERM_ACL_GUEST), 1);
+        assert_eq!(acl.remove_shared(PERM_ACL_GUEST), 0);
+        assert_eq!(acl.len(), 2);
     }
 
     #[test]
