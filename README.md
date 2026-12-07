@@ -15,6 +15,10 @@ The MeshCore library behind [EmberMesh](https://github.com/embermesh-rs/embermes
 Rust port of [MeshCore](https://github.com/meshcore-dev/MeshCore), the LoRa mesh
 firmware protocol stack.
 
+> [!NOTE]
+> This library is written mostly by AI (Claude, from Anthropic) and heavily directed by a human, who
+> decides what gets built, reviews the result and tests it on real radios.
+
 - `meshcore/`: the `ember-meshcore` package (library name `meshcore`): `no_std`, no-alloc,
   synchronous protocol core (packets, crypto, routing, codecs).
 - `meshcore-conformance/`: std-only, unpublished test harness (C++ oracle,
