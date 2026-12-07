@@ -45,7 +45,37 @@ pub const DEFAULT_PERSISTENCE: u8 = 63;
 /// Default slot time.
 pub const DEFAULT_SLOTTIME: u8 = 10;
 /// Firmware version reported by `GetVersion`.
+///
+/// Still 1, as the pinned oracle (MeshCore 1.18) and its KISS vectors. MeshCore 1.19 reports
+/// [`KISS_PROTOCOL_V2`] together with the sub-commands `0x1B..=0x21`; this becomes 2 when the
+/// oracle moves to 1.19 and the modem answers those sub-commands.
 pub const KISS_FIRMWARE_VERSION: u8 = 1;
+/// The KISS protocol version of MeshCore 1.19 (`KISS_FIRMWARE_VERSION 2`), which added the
+/// capability, AGC reset, FEM and RX boosted gain sub-commands (`0x1B..=0x21`).
+pub const KISS_PROTOCOL_V2: u8 = 2;
+
+/// AGC reset interval at power-on, seconds (`KISS_AGC_RESET_DEFAULT_SEC`; a multiple of
+/// [`KISS_AGC_RESET_STEP_SEC`], so a host can set it back).
+pub const KISS_AGC_RESET_DEFAULT_SEC: u16 = 32;
+/// Largest AGC reset interval a host may set, seconds (`KISS_AGC_RESET_MAX_SEC`).
+pub const KISS_AGC_RESET_MAX_SEC: u16 = 1020;
+/// Resolution of the AGC reset interval, seconds (`KISS_AGC_RESET_STEP_SEC`).
+pub const KISS_AGC_RESET_STEP_SEC: u16 = 4;
+/// FEM requests that may wait behind a transmission before the modem answers
+/// [`HW_ERR_TX_BUSY`] (`KISS_FEM_OP_QUEUE_DEPTH`).
+pub const KISS_FEM_OP_QUEUE_DEPTH: usize = 4;
+
+/// The effective AGC reset interval for a `SetAgcResetInterval` request of `secs`
+/// (`KissModem::handleSetAgcResetInterval`): rounded down to a multiple of
+/// [`KISS_AGC_RESET_STEP_SEC`] (so 1 to 3 disable the reset, like 0), or `None` above
+/// [`KISS_AGC_RESET_MAX_SEC`], which the modem answers with [`HW_ERR_INVALID_PARAM`].
+pub const fn agc_reset_interval(secs: u16) -> Option<u16> {
+    if secs > KISS_AGC_RESET_MAX_SEC {
+        None
+    } else {
+        Some(secs - secs % KISS_AGC_RESET_STEP_SEC)
+    }
+}
 
 /// `GetIdentity`.
 pub const HW_CMD_GET_IDENTITY: u8 = 0x01;
@@ -99,6 +129,39 @@ pub const HW_CMD_REBOOT: u8 = 0x18;
 pub const HW_CMD_SET_SIGNAL_REPORT: u8 = 0x19;
 /// `GetSignalReport`.
 pub const HW_CMD_GET_SIGNAL_REPORT: u8 = 0x1A;
+/// `GetCapabilities` (v2): answered with `hw_resp(0x1B)` and the `HW_CAP_*` bits as a
+/// little-endian `u32`.
+pub const HW_CMD_GET_CAPABILITIES: u8 = 0x1B;
+/// `SetAgcResetInterval` (v2): seconds as a little-endian `u16`; answered with the
+/// `GetAgcResetInterval` response (see [`agc_reset_interval`]).
+pub const HW_CMD_SET_AGC_RESET_INTERVAL: u8 = 0x1C;
+/// `GetAgcResetInterval` (v2): answered with `hw_resp(0x1D)` and the effective seconds as a
+/// little-endian `u16`.
+pub const HW_CMD_GET_AGC_RESET_INTERVAL: u8 = 0x1D;
+/// `SetFemState` (v2): apply mask and value mask (`HW_FEM_*` bits); answered with the
+/// `GetFemState` response, or [`HW_ERR_UNSUPPORTED`] for a bit the board cannot control.
+pub const HW_CMD_SET_FEM_STATE: u8 = 0x1E;
+/// `GetFemState` (v2): answered with `hw_resp(0x1F)`, the capability mask and the value mask.
+pub const HW_CMD_GET_FEM_STATE: u8 = 0x1F;
+/// `SetRxBoostedGain` (v2): one byte, 0 disables and anything else enables; answered with the
+/// `GetRxBoostedGain` response.
+pub const HW_CMD_SET_RX_BOOSTED_GAIN: u8 = 0x20;
+/// `GetRxBoostedGain` (v2): answered with `hw_resp(0x21)` and 0 (power saving) or 1 (boosted).
+pub const HW_CMD_GET_RX_BOOSTED_GAIN: u8 = 0x21;
+
+/// `GetCapabilities` bit: the AGC reset interval can be set (always set in v2).
+pub const HW_CAP_AGC_RESET: u32 = 1 << 0;
+/// `GetCapabilities` bit: the external FEM RX (LNA) gain can be controlled.
+pub const HW_CAP_FEM_RX_GAIN: u32 = 1 << 1;
+/// `GetCapabilities` bit: the external FEM TX (PA) gain can be controlled.
+pub const HW_CAP_FEM_TX_GAIN: u32 = 1 << 2;
+/// `GetCapabilities` bit: the radio's boosted RX gain can be controlled.
+pub const HW_CAP_RX_BOOSTED_GAIN: u32 = 1 << 3;
+
+/// `SetFemState` / `GetFemState` mask bit: FEM RX gain.
+pub const HW_FEM_RX_GAIN: u8 = 1 << 0;
+/// `SetFemState` / `GetFemState` mask bit: FEM TX gain.
+pub const HW_FEM_TX_GAIN: u8 = 1 << 1;
 
 /// Response code for request `cmd` (`HW_RESP(cmd)`: `cmd | 0x80`).
 pub const fn hw_resp(cmd: u8) -> u8 {
@@ -128,6 +191,8 @@ pub const HW_ERR_UNKNOWN_CMD: u8 = 0x05;
 pub const HW_ERR_ENCRYPT_FAILED: u8 = 0x06;
 /// Radio TX busy, or host output queue full.
 pub const HW_ERR_TX_BUSY: u8 = 0x07;
+/// The command is known, but this board does not support it (v2).
+pub const HW_ERR_UNSUPPORTED: u8 = 0x08;
 
 /// A complete, unescaped KISS frame as `KissModem::processFrame` receives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,6 +536,41 @@ mod tests {
         assert_eq!(encode(0, &[FEND, 1], &mut five), 0);
         let mut six = [0u8; 6];
         assert_eq!(encode(0, &[FEND, 1], &mut six), 6);
+    }
+
+    /// Protocol v2 response codes (`docs/kiss_modem_protocol.md`): the Set commands answer
+    /// with the Get response, so 0x9C, 0x9E and 0xA0 are never sent.
+    #[test]
+    fn v2_response_codes() {
+        assert_eq!(KISS_PROTOCOL_V2, 2);
+        assert_eq!(hw_resp(HW_CMD_GET_CAPABILITIES), 0x9B);
+        assert_eq!(hw_resp(HW_CMD_GET_AGC_RESET_INTERVAL), 0x9D);
+        assert_eq!(hw_resp(HW_CMD_GET_FEM_STATE), 0x9F);
+        assert_eq!(hw_resp(HW_CMD_GET_RX_BOOSTED_GAIN), 0xA1);
+        assert_eq!(
+            HW_CAP_AGC_RESET | HW_CAP_FEM_RX_GAIN | HW_CAP_FEM_TX_GAIN | HW_CAP_RX_BOOSTED_GAIN,
+            0x0F
+        );
+        assert_eq!(HW_FEM_RX_GAIN | HW_FEM_TX_GAIN, 0x03);
+        assert_eq!(HW_ERR_UNSUPPORTED, 0x08);
+    }
+
+    #[test]
+    fn agc_reset_interval_rounds_down_and_caps() {
+        assert_eq!(agc_reset_interval(0), Some(0));
+        for s in 1..4 {
+            assert_eq!(agc_reset_interval(s), Some(0), "{s} disables");
+        }
+        assert_eq!(agc_reset_interval(4), Some(4));
+        assert_eq!(agc_reset_interval(31), Some(28));
+        assert_eq!(
+            agc_reset_interval(KISS_AGC_RESET_DEFAULT_SEC),
+            Some(KISS_AGC_RESET_DEFAULT_SEC)
+        );
+        assert_eq!(agc_reset_interval(1019), Some(1016));
+        assert_eq!(agc_reset_interval(1020), Some(1020));
+        assert_eq!(agc_reset_interval(1021), None);
+        assert_eq!(agc_reset_interval(u16::MAX), None);
     }
 
     #[test]
