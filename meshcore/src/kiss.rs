@@ -44,12 +44,10 @@ pub const DEFAULT_TXDELAY: u8 = 50;
 pub const DEFAULT_PERSISTENCE: u8 = 63;
 /// Default slot time.
 pub const DEFAULT_SLOTTIME: u8 = 10;
-/// Firmware version reported by `GetVersion`.
-///
-/// Still 1, as the pinned oracle (MeshCore 1.18) and its KISS vectors. MeshCore 1.19 reports
-/// [`KISS_PROTOCOL_V2`] together with the sub-commands `0x1B..=0x21`; this becomes 2 when the
-/// oracle moves to 1.19 and the modem answers those sub-commands.
-pub const KISS_FIRMWARE_VERSION: u8 = 1;
+/// Firmware version reported by `GetVersion`: [`KISS_PROTOCOL_V2`], as MeshCore 1.19 and
+/// ZephCore 1.18.3, since the modem answers the sub-commands `0x1B..=0x21`. The pinned MeshCore
+/// 1.18 oracle's KISS vectors still record 1.
+pub const KISS_FIRMWARE_VERSION: u8 = KISS_PROTOCOL_V2;
 /// The KISS protocol version of MeshCore 1.19 (`KISS_FIRMWARE_VERSION 2`), which added the
 /// capability, AGC reset, FEM and RX boosted gain sub-commands (`0x1B..=0x21`).
 pub const KISS_PROTOCOL_V2: u8 = 2;
@@ -543,6 +541,7 @@ mod tests {
     #[test]
     fn v2_response_codes() {
         assert_eq!(KISS_PROTOCOL_V2, 2);
+        assert_eq!(KISS_FIRMWARE_VERSION, KISS_PROTOCOL_V2);
         assert_eq!(hw_resp(HW_CMD_GET_CAPABILITIES), 0x9B);
         assert_eq!(hw_resp(HW_CMD_GET_AGC_RESET_INTERVAL), 0x9D);
         assert_eq!(hw_resp(HW_CMD_GET_FEM_STATE), 0x9F);
