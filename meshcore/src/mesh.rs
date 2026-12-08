@@ -1378,7 +1378,11 @@ fn route_trace<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packe
             .self_id
             .identity()
             .is_hash_match(&pkt.payload[start..end]);
-    if is_next && h.allow_packet_forward(ctx, pkt) && !ctx.tables.was_seen(pkt) {
+    if is_next
+        && h.allow_packet_forward(ctx, pkt)
+        && trace_visits_ok(ctx, &pkt.payload[9..pl], 1usize << path_sz)
+        && !ctx.tables.was_seen(pkt)
+    {
         ctx.tables.mark_seen(pkt);
         pkt.path[usize::from(pkt.path_len)] = pkt.snr_q4 as u8; // SNR, not a hash
         pkt.path_len += 1;
@@ -1389,6 +1393,20 @@ fn route_trace<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packe
         };
     }
     RecvAction::Release
+}
+
+/// ZephCore `TRACE_MAX_VISITS`: a TRACE naming this node more often than this is not forwarded.
+const TRACE_MAX_VISITS: usize = 4;
+
+/// ZephCore `traceVisitsOk`: counts every whole hash entry in the TRACE hash list (past and
+/// future hops alike) that matches this node, and refuses once the count exceeds
+/// [`TRACE_MAX_VISITS`].
+fn trace_visits_ok(ctx: &MeshCtx<'_>, list: &[u8], entry: usize) -> bool {
+    let id = ctx.self_id.identity();
+    list.chunks_exact(entry)
+        .filter(|e| id.is_hash_match(e))
+        .count()
+        <= TRACE_MAX_VISITS
 }
 
 fn route_direct<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) -> RecvAction {
@@ -1458,11 +1476,15 @@ fn route_recv<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet
         pkt.path_len = (pkt.path_len & !PATH_COUNT_MASK) | (n + 1);
         h.on_forward_queued(ctx, pkt);
         let delay_ms = h.retransmit_delay_ms(ctx, pkt);
-        // Closer sources first: priority grows with the hop count.
-        return RecvAction::Retransmit {
-            priority: n + 1,
-            delay_ms,
+        // ZephCore 1.19.0: a flooded ACK or PATH goes before other queued floods, as direct
+        // traffic does. Everything else: closer sources first, so priority grows with hops.
+        let ty = pkt.payload_type();
+        let priority = if ty == PAYLOAD_TYPE_ACK || ty == PAYLOAD_TYPE_PATH {
+            0
+        } else {
+            n + 1
         };
+        return RecvAction::Retransmit { priority, delay_ms };
     }
     RecvAction::Release
 }
@@ -2179,6 +2201,76 @@ mod tests {
         let pl = [0x55, 0x66, 9, 9, 9];
         a.rx(&frame(0x09, 0x40, &[], &pl));
         assert_eq!(a.flush_tx(1000), vec![frame(0x09, 0x41, &id[..2], &pl)]);
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn flooded_ack_and_path_forward_at_priority_zero() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let x = other(&[a.hash()]);
+        // ZephCore 1.19.0: a re-flooded ACK or PATH jumps the queue whatever its hop count.
+        let ack = [1, 2, 3, 4];
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD),
+            2,
+            &[x, x],
+            &ack,
+        ));
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(0));
+        a.flush_tx(1000);
+        let path = [0x55, 0x66, 1, 2, 3, 4, 5, 6];
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_PATH, ROUTE_TYPE_FLOOD),
+            2,
+            &[x, x],
+            &path,
+        ));
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(0));
+        a.flush_tx(1000);
+        // other flooded types keep priority hop count + 1
+        let txt = [0x55, 0x66, 1, 2, 3, 4, 5];
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_FLOOD),
+            2,
+            &[x, x],
+            &txt,
+        ));
+        assert_eq!(a.mesh.dispatcher().pool().outbound_priority(0), Some(3));
+        a.flush_tx(1000);
+        assert_eq!(a.free(), 32);
+    }
+
+    /// A TRACE payload (hash size 1) whose hash list is `list`.
+    fn trace_payload(list: &[u8]) -> StdVec<u8> {
+        let mut payload = StdVec::new();
+        payload.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        payload.extend_from_slice(&0x5566_7788u32.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(list);
+        payload
+    }
+
+    #[test]
+    fn trace_visit_cap_counts_whole_list() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        let x = other(&[a.hash()]);
+        let me = a.hash();
+        let h = hdr(PAYLOAD_TYPE_TRACE, ROUTE_TYPE_DIRECT);
+        // four visits (one past, ours now, two ahead): still forwarded
+        let ok = trace_payload(&[me, x, me, x, me, me, x]);
+        a.rx(&frame(h, 0, &[], &ok));
+        assert_eq!(a.queued(), 1);
+        a.flush_tx(1000);
+        // five visits anywhere in the list: not forwarded
+        let bad = trace_payload(&[me, x, me, x, me, me, x, me]);
+        a.rx(&frame(h, 0, &[], &bad));
+        assert_eq!(a.queued(), 0);
+        // the count includes entries already passed
+        a.rx(&frame(h, 4, &[1, 2, 3, 4], &bad));
+        assert_eq!(a.queued(), 0);
+        // a trace that has ended is still reported, not capped
         assert_eq!(a.free(), 32);
     }
 
