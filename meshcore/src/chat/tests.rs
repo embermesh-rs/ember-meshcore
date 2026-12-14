@@ -87,6 +87,10 @@ struct TH {
     forward: bool,
     /// `accept_envelope` also takes envelopes other than V1.
     accept_v2: bool,
+    /// What `is_repeated_text` answers.
+    repeated: bool,
+    /// `is_repeated_text` calls: sender hash and timestamp.
+    repeat_calls: StdVec<(u8, u32)>,
 }
 
 impl TH {
@@ -106,6 +110,8 @@ impl TH {
             scoped: StdVec::new(),
             forward: false,
             accept_v2: false,
+            repeated: false,
+            repeat_calls: StdVec::new(),
         }
     }
     fn take(&mut self) -> StdVec<Ev> {
@@ -300,6 +306,11 @@ impl ChatHandler for TH {
     }
     fn on_advert_time_sample(&mut self, _: &Identity, ts: u32, hops: u8) {
         self.ev.push(Ev::TimeSample { ts, hops });
+    }
+    fn is_repeated_text(&mut self, from: &ContactInfo, sender_timestamp: u32) -> bool {
+        self.repeat_calls
+            .push((from.id.pub_key[0], sender_timestamp));
+        self.repeated
     }
     fn get_blob_by_key(&mut self, key: &[u8], dest: &mut [u8]) -> usize {
         match self.blobs.iter().find(|b| b.0 == key) {
@@ -903,6 +914,139 @@ fn reset_path_floods_again() {
         SendRoute::Flood
     );
     assert!(!a.run(|_, c| c.reset_path(&[9; 32])));
+}
+
+// ---- repeated texts (ZephCore isRepeatedText) ------------------------------------------------
+
+/// `a` sends `b` a plain text over their direct path; `b` answers it with `repeated` from the
+/// hook. Returns what `b` sent back.
+fn direct_text_answer(repeated: bool, extra_acks: u8) -> (Node, Node, StdVec<StdVec<u8>>, u32) {
+    let (mut a, mut b) = linked_pair();
+    b.h().repeated = repeated;
+    b.h().extra_acks = extra_acks;
+    let kb = b.key();
+    let sent = a
+        .run(|h, c| c.send_message(h, &kb, 4321, 1, b"again?"))
+        .unwrap();
+    assert_eq!(sent.route, SendRoute::Direct);
+    let f = a.flush_tx(1000);
+    b.rx(&f[0]);
+    assert_eq!(b.h().take().len(), 1); // reported to the role either way
+    let back = b.flush_tx(2000);
+    (a, b, back, sent.token)
+}
+
+#[test]
+fn direct_text_not_repeated_is_acked_over_the_path() {
+    let (a, b, back, token) = direct_text_answer(false, 0);
+    assert_eq!(b.chat.handler().repeat_calls, vec![(a.hash(), 4321)]);
+    assert_eq!(back.len(), 1);
+    assert_eq!(ty(&back[0]), PAYLOAD_TYPE_ACK);
+    assert!(parse(&back[0]).is_route_direct());
+    assert_eq!(&payload(&back[0])[..4], &token.to_le_bytes());
+    assert!(b.chat.handler().scoped.is_empty()); // nothing flooded
+}
+
+#[test]
+fn direct_text_repeated_floods_one_ack() {
+    let (mut a, b, back, token) = direct_text_answer(true, 0);
+    assert_eq!(b.chat.handler().repeat_calls, vec![(a.hash(), 4321)]);
+    assert_eq!(back.len(), 1);
+    assert_eq!(ty(&back[0]), PAYLOAD_TYPE_ACK);
+    assert!(parse(&back[0]).is_route_flood());
+    // the 6-byte ACK of a plain text, through the role's flood scope, after the ACK delay
+    let pl = payload(&back[0]);
+    assert_eq!(pl.len(), 6);
+    assert_eq!(&pl[..4], &token.to_le_bytes());
+    assert_eq!(pl[4], 0); // attempt 1 lives in the flags byte, not the tail
+    assert_eq!(b.chat.handler().scoped, vec![(a.hash(), TXT_ACK_DELAY_MS)]);
+    // the sender takes it like any ACK
+    let kb = b.key();
+    a.h().expect.push((token, kb));
+    a.rx(&back[0]);
+    assert!(a.h().expect.is_empty());
+}
+
+#[test]
+fn repeated_text_ack_floods_without_a_multipart_ack() {
+    // multi_acks adds a MULTIPART ACK to a direct ACK, never to the flooded one (ZephCore
+    // floods a single createAck)
+    let (_, _, back, _) = direct_text_answer(false, 1);
+    assert_eq!(back.len(), 2);
+    assert_eq!(ty(&back[0]), PAYLOAD_TYPE_MULTIPART);
+    let (_, _, back, _) = direct_text_answer(true, 1);
+    assert_eq!(back.len(), 1);
+    assert_eq!(ty(&back[0]), PAYLOAD_TYPE_ACK);
+    assert!(parse(&back[0]).is_route_flood());
+}
+
+#[test]
+fn flooded_text_repeated_still_gets_a_path_return() {
+    let (mut a, mut b) = pair();
+    b.h().repeated = true;
+    let kb = b.key();
+    a.run(|h, c| c.send_message(h, &kb, 77, 0, b"flood"))
+        .unwrap();
+    let f = a.flush_tx(1000);
+    assert!(parse(&f[0]).is_route_flood());
+    b.rx(&f[0]);
+    // asked, so the role can record the text, but a flood is answered by a path return
+    assert_eq!(b.h().repeat_calls, vec![(a.hash(), 77)]);
+    let back = b.flush_tx(2000);
+    assert_eq!(back.len(), 1);
+    assert_eq!(ty(&back[0]), PAYLOAD_TYPE_PATH);
+}
+
+#[test]
+fn repeated_text_without_a_path_floods_as_before() {
+    // a direct text from a contact whose path we do not know: the ACK floods either way
+    for repeated in [false, true] {
+        let (mut a, mut b) = linked_pair();
+        b.h().repeated = repeated;
+        assert!(b.run(|_, c| c.reset_path(&a.key())));
+        let kb = b.key();
+        a.run(|h, c| c.send_message(h, &kb, 5, 0, b"x")).unwrap();
+        let f = a.flush_tx(1000);
+        b.rx(&f[0]);
+        let back = b.flush_tx(2000);
+        assert_eq!(back.len(), 1);
+        assert_eq!(ty(&back[0]), PAYLOAD_TYPE_ACK);
+        assert!(parse(&back[0]).is_route_flood());
+        assert_eq!(b.h().scoped, vec![(a.hash(), TXT_ACK_DELAY_MS)]);
+    }
+}
+
+#[test]
+fn signed_text_repeated_floods_its_four_byte_ack() {
+    let (mut a, mut b) = linked_pair();
+    b.h().repeated = true;
+    let kb = b.key();
+    let text = [0x11, 0x22, 0x33, 0x44, b'h', b'i'];
+    a.run(|h, c| c.send_command_data(h, &kb, 777, 0, TXT_TYPE_SIGNED_PLAIN, &text))
+        .unwrap();
+    let f = a.flush_tx(1000);
+    b.rx(&f[0]);
+    assert_eq!(b.h().repeat_calls, vec![(a.hash(), 777)]);
+    let back = b.flush_tx(2000);
+    assert_eq!(back.len(), 1);
+    assert_eq!(ty(&back[0]), PAYLOAD_TYPE_ACK);
+    assert!(parse(&back[0]).is_route_flood());
+    assert_eq!(payload(&back[0]).len(), 4);
+}
+
+#[test]
+fn cli_texts_never_ask_the_repeat_hook() {
+    let (mut a, mut b) = linked_pair();
+    b.h().repeated = true;
+    let kb = b.key();
+    for t in [TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA] {
+        a.run(|h, c| c.send_command_data(h, &kb, 9, 0, t, b"x"))
+            .unwrap();
+        let f = a.flush_tx(1000);
+        b.rx(&f[0]);
+    }
+    assert!(b.h().repeat_calls.is_empty());
+    assert!(b.flush_tx(2000).is_empty()); // no ACK, flooded or not
 }
 
 // ---- CLI and signed messages -----------------------------------------------------------------
