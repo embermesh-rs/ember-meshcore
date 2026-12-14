@@ -1745,6 +1745,25 @@ fn peer_path(
     zc_peer_packet(&r)
 }
 
+/// As [`peer_path`], with the path's encoded length given (hash size in the top two bits).
+fn peer_path_encoded(
+    p: &Peer,
+    dest: &[u8; 32],
+    path: &[u8],
+    path_len: u8,
+    ty: u8,
+    extra: &[u8],
+    flood: Option<u8>,
+) -> Vec<u8> {
+    let mut r = base_req(PeerKind::Path, p, dest);
+    r.path = path.to_vec();
+    r.path_len = path_len;
+    r.ty = ty;
+    r.data = extra.to_vec();
+    r.flood_hops = flood;
+    zc_peer_packet(&r)
+}
+
 fn s_inbound() -> Session {
     let mut s = Session::new(
         "inbound",
@@ -2152,6 +2171,81 @@ fn s_route_hold() -> Session {
     s
 }
 
+fn s_route_hold_hash_size() -> Session {
+    let mut s = Session::new(
+        "route_hold_hash_size",
+        "ZephCore 1.19.0 route hold with multi-byte path hashes: the route fingerprint covers the encoded length byte, so one 2-byte hop [31 32] (length 0x41) and two 1-byte hops [31][32] (length 0x02) are different routes",
+    );
+    let [a, ..] = peers();
+    let me = pub_of(&identity());
+    s.app(vec![CMD_DEVICE_QUERY, 3]);
+    // Alice is one hop away through a repeater with the 2-byte hash 31 32.
+    s.app(add_contact(
+        &a.pk(),
+        1,
+        0,
+        0x41,
+        &[0x31, 0x32],
+        "Alice",
+        RTC_BASE - 500,
+        None,
+        None,
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // A direct text over it, ACKed: the route is held.
+    let i = s.app(send_txt(0, 0, RTC_BASE + 1, &a.pk(), b"two-byte hop"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_ack(&a, u32::from_le_bytes(ack)));
+    // The same bytes as two 1-byte hops: another route, so the held one stays.
+    s.rx(peer_path_encoded(
+        &a,
+        &me,
+        &[0x31, 0x32],
+        0x02,
+        PAYLOAD_TYPE_ACK,
+        &[0xD1, 0xEE, 0xEE, 0xEE],
+        Some(2),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // The same bytes at length 0x41: the held route itself, which goes through.
+    s.rx(peer_path_encoded(
+        &a,
+        &me,
+        &[0x31, 0x32],
+        0x41,
+        PAYLOAD_TYPE_ACK,
+        &[0xD2, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // Reset, then the two 1-byte hops are stored and proven; the 2-byte hop is now the other
+    // route and is kept out.
+    s.app(cmd(CMD_RESET_PATH, &a.pk()));
+    s.rx(peer_path_encoded(
+        &a,
+        &me,
+        &[0x31, 0x32],
+        0x02,
+        PAYLOAD_TYPE_ACK,
+        &[0xD3, 0xEE, 0xEE, 0xEE],
+        Some(2),
+    ));
+    let i = s.app(send_txt(0, 0, RTC_BASE + 2, &a.pk(), b"two one-byte hops"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_ack(&a, u32::from_le_bytes(ack)));
+    s.rx(peer_path_encoded(
+        &a,
+        &me,
+        &[0x31, 0x32],
+        0x41,
+        PAYLOAD_TYPE_ACK,
+        &[0xD4, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    s
+}
+
 fn s_route_hold_lru() -> Session {
     let mut s = Session::new(
         "route_hold_lru",
@@ -2402,6 +2496,7 @@ pub fn cases() -> Vec<Value> {
         s_route_hold(),
         s_route_hold_lru(),
         s_repeat_ack(),
+        s_route_hold_hash_size(),
     ] {
         s.case(&mut out);
     }
