@@ -56,6 +56,9 @@
 //! - `on_ack_recv` returns true for a matched ACK (as upstream's `markDoNotRetransmit`).
 //! - ZephCore's `out_hash` of `sendGroupMessage` (contention pre-registration) is not here: the
 //!   handler sees the packet in [`ChatHandler::send_flood_scoped_channel`] and can do it.
+//! - A direct text that repeats one already received (ZephCore `isRepeatedText`,
+//!   [`ChatHandler::is_repeated_text`]) has its ACK flooded instead of sent back over the
+//!   contact's path. The default hook says no, which is upstream's behaviour.
 
 pub mod base64;
 pub mod channel;
@@ -351,6 +354,14 @@ pub trait ChatHandler: MeshHandler {
         delay_ms: u32,
     ) {
         ctx.send_flood(pkt, None, delay_ms, 1);
+    }
+    /// ZephCore `isRepeatedText`: called for every plain and signed text received from `from`
+    /// (flooded or direct), after it was reported. True means it repeats a text already
+    /// received (same sender timestamp), so the ACK of that one was lost: the ACK of a direct
+    /// repeat is then flooded instead of sent back over the contact's path. A flooded text is
+    /// answered with a path return either way. The default is false (upstream).
+    fn is_repeated_text(&mut self, _from: &ContactInfo, _sender_timestamp: u32) -> bool {
+        false
     }
     /// ZephCore `onAdvertTimeSample`: every verified advert, before filtering and dedup, except
     /// share rebroadcasts.
@@ -1702,6 +1713,19 @@ fn send_ack_to<H: ChatHandler + ?Sized>(
     }
 }
 
+/// ZephCore's ACK of a repeated text: one plain ACK, flooded to `dest` whatever its path (no
+/// extra multipart ACK, as ZephCore's `createAck` and `sendFloodScoped`).
+fn flood_ack_to<H: ChatHandler + ?Sized>(
+    h: &mut H,
+    ctx: &mut ChatCtx<'_, '_>,
+    dest: &ContactInfo,
+    ack: &[u8],
+) {
+    if let Some(a) = make_ack(ctx, ack) {
+        h.send_flood_scoped_contact(ctx.mesh, dest, a, TXT_ACK_DELAY_MS);
+    }
+}
+
 /// Floods a PATH back to `from` that carries `extra` (an ACK or a response).
 fn send_path_return<H: ChatHandler + ?Sized>(
     h: &mut H,
@@ -1778,6 +1802,7 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
                 // the (potential) extended attempt byte, to make the packet hash unique
                 ack[4] = data.get(5 + text_len + 1).copied().unwrap_or(0);
                 ctx.mesh.rng().fill_bytes(&mut ack[5..]); // 6th byte is random
+                let repeated = h.is_repeated_text(&from, sender_timestamp);
 
                 refresh(ctx, idx, &mut from);
                 if p.is_route_flood() {
@@ -1791,6 +1816,10 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
                         (PAYLOAD_TYPE_ACK, &ack),
                         TXT_ACK_DELAY_MS,
                     );
+                } else if repeated {
+                    // ZephCore: our ACK of the first copy was lost on the way back, so this
+                    // one floods
+                    flood_ack_to(h, ctx, &from, &ack);
                 } else {
                     send_ack_to(h, ctx, &from, &ack);
                 }
@@ -1855,6 +1884,7 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
                 // hash of timestamp + prefix + text + OUR pub_key
                 let signed = data.get(..9 + text.len()).unwrap_or(data);
                 let ack = sha256_4(&[signed, &ctx.mesh.self_id().identity().pub_key]);
+                let repeated = h.is_repeated_text(&from, sender_timestamp);
                 refresh(ctx, idx, &mut from);
                 if p.is_route_flood() {
                     send_path_return(
@@ -1866,6 +1896,9 @@ fn peer_data_recv<H: ChatHandler + ?Sized>(
                         (PAYLOAD_TYPE_ACK, &ack),
                         TXT_ACK_DELAY_MS,
                     );
+                } else if repeated {
+                    // ZephCore: as for a plain text
+                    flood_ack_to(h, ctx, &from, &ack);
                 } else {
                     send_ack_to(h, ctx, &from, &ack);
                 }

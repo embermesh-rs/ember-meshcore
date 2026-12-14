@@ -1984,6 +1984,393 @@ fn s_reboot() -> Session {
     s
 }
 
+/// A TXT_MSG datagram sent direct (zero hop) with attempt number `attempt` (0..=3, in the flags).
+fn peer_txt_attempt(
+    p: &Peer,
+    dest: &[u8; 32],
+    ts: u32,
+    txt_type: u8,
+    attempt: u8,
+    text: &str,
+) -> Vec<u8> {
+    peer_txt_routed(p, dest, ts, txt_type, attempt, text, None)
+}
+
+/// As [`peer_txt_attempt`], flooded with `flood` hops taken when given.
+fn peer_txt_routed(
+    p: &Peer,
+    dest: &[u8; 32],
+    ts: u32,
+    txt_type: u8,
+    attempt: u8,
+    text: &str,
+    flood: Option<u8>,
+) -> Vec<u8> {
+    let mut pl = le32(ts).to_vec();
+    pl.push((txt_type << 2) | (attempt & 3));
+    pl.extend_from_slice(text.as_bytes());
+    peer_datagram(p, dest, PAYLOAD_TYPE_TXT_MSG, &pl, flood)
+}
+
+/// The expected ACK of the `SENT` frame app step `i` wrote (run through the oracle).
+fn sent_ack(s: &mut Session, i: usize) -> [u8; 4] {
+    let sent = s.frame(i, 0x06);
+    sent[2..6].try_into().unwrap()
+}
+
+/// Path type ACK, for `peer_path`.
+const PAYLOAD_TYPE_ACK: u8 = 0x03;
+
+/// Milliseconds that outlast the wait ZephCore gives a direct text over a short route.
+const PAST_DIRECT_WAIT: u32 = 20_000;
+
+fn s_route_hold() -> Session {
+    let mut s = Session::new(
+        "route_hold",
+        "ZephCore 1.19.0 route hold: a direct text ACKed over the stored route keeps that route when a path return brings another (its ACK still confirmed); one unanswered direct text keeps it, two in a row let it go; RESET_PATH lets it go",
+    );
+    let [a, ..] = peers();
+    let me = pub_of(&identity());
+    s.app(vec![CMD_DEVICE_QUERY, 3]);
+    s.app(add_contact(
+        &a.pk(),
+        1,
+        0,
+        1,
+        &[0x31],
+        "Alice",
+        RTC_BASE - 500,
+        None,
+        None,
+    ));
+    // Direct text over [31], ACKed: the route is held.
+    let i = s.app(send_txt(0, 0, RTC_BASE + 1, &a.pk(), b"one"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_ack(&a, u32::from_le_bytes(ack)));
+    // A flooded path return with another route ([55 56]) carrying the next text's ACK: the ACK is
+    // confirmed, the route stays [31] (no PATH_UPDATED), the reciprocal path is still sent.
+    let i = s.app(send_txt(0, 0, RTC_BASE + 2, &a.pk(), b"two"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x55, 0x56],
+        PAYLOAD_TYPE_ACK,
+        &ack,
+        Some(2),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // A path return naming the held route itself goes through as before.
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x31],
+        PAYLOAD_TYPE_ACK,
+        &[0xE1, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // One direct text that gets no ACK: still held.
+    s.app(send_txt(0, 0, RTC_BASE + 3, &a.pk(), b"lost one"));
+    s.wait(PAST_DIRECT_WAIT);
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x57],
+        PAYLOAD_TYPE_ACK,
+        &[0xE2, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // A second one in a row: the hold ends, the next path return replaces the route.
+    s.app(send_txt(0, 0, RTC_BASE + 4, &a.pk(), b"lost two"));
+    s.wait(PAST_DIRECT_WAIT);
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x58],
+        PAYLOAD_TYPE_ACK,
+        &[0xE3, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // A miss, then a delivery, then a miss: never two in a row, so still held.
+    s.app(send_txt(0, 0, RTC_BASE + 5, &a.pk(), b"miss"));
+    s.wait(PAST_DIRECT_WAIT);
+    let i = s.app(send_txt(0, 0, RTC_BASE + 6, &a.pk(), b"hit"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_ack(&a, u32::from_le_bytes(ack)));
+    s.app(send_txt(0, 0, RTC_BASE + 7, &a.pk(), b"miss again"));
+    s.wait(PAST_DIRECT_WAIT);
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x59],
+        PAYLOAD_TYPE_ACK,
+        &[0xE4, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // A late ACK of a text whose wait ran out is still confirmed (and proves the route).
+    let i = s.app(send_txt(0, 0, RTC_BASE + 8, &a.pk(), b"slow"));
+    let ack = sent_ack(&mut s, i);
+    s.wait(PAST_DIRECT_WAIT);
+    s.rx(peer_ack(&a, u32::from_le_bytes(ack)));
+    // RESET_PATH lets it go: the held route comes back by a path return, then another replaces it.
+    s.app(cmd(CMD_RESET_PATH, &a.pk()));
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x58],
+        PAYLOAD_TYPE_ACK,
+        &[0xE5, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x5A, 0x5B, 0x5C],
+        PAYLOAD_TYPE_ACK,
+        &[0xE6, 0xEE, 0xEE, 0xEE],
+        Some(3),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // A flooded text (path unknown) proves no route: its ACK does not hold one.
+    s.app(cmd(CMD_RESET_PATH, &a.pk()));
+    let i = s.app(send_txt(0, 0, RTC_BASE + 9, &a.pk(), b"flood"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_path(&a, &me, &[0x61], PAYLOAD_TYPE_ACK, &ack, Some(1)));
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x62],
+        PAYLOAD_TYPE_ACK,
+        &[0xE7, 0xEE, 0xEE, 0xEE],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    s
+}
+
+fn s_route_hold_lru() -> Session {
+    let mut s = Session::new(
+        "route_hold_lru",
+        "ZephCore 1.19.0 route hold covers eight contacts: a ninth delivery replaces the route proven longest ago",
+    );
+    let me = pub_of(&identity());
+    s.app(vec![CMD_DEVICE_QUERY, 3]);
+    let names = ["H0", "H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"];
+    let ps: Vec<Peer> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| Peer {
+            id: keypair(0xA0 + k as u8),
+            name: n,
+            kind: 1,
+        })
+        .collect();
+    for (k, p) in ps.iter().enumerate() {
+        s.app(add_contact(
+            &p.pk(),
+            1,
+            0,
+            1,
+            &[0x20 + k as u8],
+            p.name,
+            RTC_BASE - 500,
+            None,
+            None,
+        ));
+    }
+    // Each in turn proves its route; the ninth replaces the first.
+    for (k, p) in ps.iter().enumerate() {
+        let i = s.app(send_txt(0, 0, RTC_BASE + 1 + k as u32, &p.pk(), b"prove"));
+        let ack = sent_ack(&mut s, i);
+        s.rx(peer_ack(p, u32::from_le_bytes(ack)));
+    }
+    // A path return with another route to each: the first is replaced, the other eight stay.
+    for (k, p) in ps.iter().enumerate() {
+        s.rx(peer_path(
+            p,
+            &me,
+            &[0x70 + k as u8],
+            PAYLOAD_TYPE_ACK,
+            &[0xEE; 4],
+            Some(1),
+        ));
+    }
+    s.app(vec![CMD_GET_CONTACTS]);
+    s
+}
+
+fn s_repeat_ack() -> Session {
+    let mut s = Session::new(
+        "repeat_ack",
+        "ZephCore 1.19.0 flood ACK for a repeated DM: a new direct text is ACKed direct; its first repeat (same timestamp, next attempt) gets a flooded ACK and lets a held route go; later repeats are ACKed direct again; a flooded repeat gets a path return; signed texts likewise",
+    );
+    let [a, _r, _c, d] = peers();
+    let me = pub_of(&identity());
+    s.app(vec![CMD_DEVICE_QUERY, 3]);
+    s.app(add_contact(
+        &a.pk(),
+        1,
+        0,
+        1,
+        &[0x31],
+        "Alice",
+        RTC_BASE - 500,
+        None,
+        None,
+    ));
+    s.app(add_contact(
+        &d.pk(),
+        1,
+        0,
+        0,
+        &[],
+        "Dave",
+        RTC_BASE - 500,
+        None,
+        None,
+    ));
+    // Alice's route is proven.
+    let i = s.app(send_txt(0, 0, RTC_BASE + 1, &a.pk(), b"hello"));
+    let ack = sent_ack(&mut s, i);
+    s.rx(peer_ack(&a, u32::from_le_bytes(ack)));
+    // A text from Alice, ACKed over [31].
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 50,
+        TXT_TYPE_PLAIN,
+        0,
+        "did you get it",
+    ));
+    // Her app never saw the ACK and sends it again: this ACK floods, and the route is let go.
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 50,
+        TXT_TYPE_PLAIN,
+        1,
+        "did you get it",
+    ));
+    // Later repeats of the same text: ACKed direct again, once per text.
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 50,
+        TXT_TYPE_PLAIN,
+        2,
+        "did you get it",
+    ));
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 50,
+        TXT_TYPE_PLAIN,
+        3,
+        "did you get it",
+    ));
+    // The route was let go: a path return with another one replaces it.
+    s.rx(peer_path(
+        &a,
+        &me,
+        &[0x44],
+        PAYLOAD_TYPE_ACK,
+        &[0xEE; 4],
+        Some(1),
+    ));
+    s.app(cmd(CMD_GET_CONTACT_BY_KEY, &a.pk()));
+    // Another text: ACKed direct over the new route.
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 40,
+        TXT_TYPE_PLAIN,
+        0,
+        "new text",
+    ));
+    // A repeat that arrives by flood is answered with a path return, as any flood.
+    s.rx(peer_txt_routed(
+        &a,
+        &me,
+        RTC_BASE - 40,
+        TXT_TYPE_PLAIN,
+        1,
+        "new text",
+        Some(2),
+    ));
+    // Dave (zero-hop route, never proven): the first repeat still floods its ACK.
+    s.rx(peer_txt_attempt(
+        &d,
+        &me,
+        RTC_BASE - 30,
+        TXT_TYPE_PLAIN,
+        0,
+        "hi",
+    ));
+    s.rx(peer_txt_attempt(
+        &d,
+        &me,
+        RTC_BASE - 30,
+        TXT_TYPE_PLAIN,
+        1,
+        "hi",
+    ));
+    // The same timestamp from another sender is another text.
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 30,
+        TXT_TYPE_PLAIN,
+        0,
+        "hi",
+    ));
+    // A signed text and its repeat.
+    let mut sig = le32(RTC_BASE - 20).to_vec();
+    sig.push(TXT_TYPE_SIGNED_PLAIN << 2);
+    sig.extend_from_slice(&a.pk()[..4]);
+    sig.extend_from_slice(b"signed");
+    s.rx(peer_datagram(&a, &me, PAYLOAD_TYPE_TXT_MSG, &sig, None));
+    let mut sig1 = sig.clone();
+    sig1.extend_from_slice(&[0, 0]); // more padding: another packet, the same text
+    s.rx(peer_datagram(&a, &me, PAYLOAD_TYPE_TXT_MSG, &sig1, None));
+    // Eight newer texts push the first out of the ring: its next copy counts as new.
+    for k in 0..8u32 {
+        s.rx(peer_txt_attempt(
+            &d,
+            &me,
+            RTC_BASE - 10 + k,
+            TXT_TYPE_PLAIN,
+            0,
+            "fill",
+        ));
+    }
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 50,
+        TXT_TYPE_PLAIN,
+        0,
+        "did you get it?",
+    ));
+    s.rx(peer_txt_attempt(
+        &a,
+        &me,
+        RTC_BASE - 50,
+        TXT_TYPE_PLAIN,
+        1,
+        "did you get it?",
+    ));
+    // (The last two carry other text under the same timestamp, so they are not duplicates of
+    // the first copies.)
+    for _ in 0..12 {
+        s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    }
+    s
+}
+
 /// Generates the cases.
 pub fn cases() -> Vec<Value> {
     let mut out = Vec::new();
@@ -2012,6 +2399,9 @@ pub fn cases() -> Vec<Value> {
         s_vcontact_off(),
         s_vcontact_dump(),
         s_vcontact_clock(),
+        s_route_hold(),
+        s_route_hold_lru(),
+        s_repeat_ack(),
     ] {
         s.case(&mut out);
     }
