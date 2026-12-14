@@ -405,7 +405,7 @@ from `addChannel`. Covers optional/extra padding, whitespace, interior `=`, NUL,
 non-ASCII, the URL-safe alphabet (`-`/`_` end the input), 15/16/17/24/32/33/48-byte keys. For decoded
 lengths over 32 upstream writes past its 32-byte secret; `decoded` records the full decoder output.
 
-### `companion.json` (27 sessions, 1786 steps)
+### `companion.json` (28 sessions, 1801 steps)
 ZephCore companion (the MeshCore app protocol): the real `app/CompanionMesh.cpp`, `app/VContact.cpp`,
 `helpers/BaseChatMesh.cpp`, `helpers/MeshTimeSync.cpp` and the companion build of `helpers/CommonCLI.cpp`
 (`ZEPHCORE_COMPANION`), over the ZephCore Mesh/Dispatcher/Packet/Identity of the `zephcore` oracle and
@@ -462,7 +462,7 @@ the note says otherwise, and never exactly 300 ms after a PACKET_SENT (see the t
 | `vcontact_dump` | the dump with the v-contact as the virtual tail: count = table + 1, `CONTACT_END` lastmod; `since` = lastmod excludes it, one less includes it; lastmod re-stamped by `APP_START`; `SET_ADVERT_NAME` pushes an advert |
 | `vcontact_clock` | clock before the build epoch: not activated (absent from the dump, lastmod 0, advert-path answers the current time), chat works; `SET_DEVICE_TIME` to a valid time activates it with a `NEW_ADVERT` push |
 
-**Route sessions (three, appended after the v-contact ones; ZephCore `helpers/RouteHold.h` and the
+**Route sessions (four, appended after the v-contact ones; ZephCore `helpers/RouteHold.h` and the
 `isRepeatedText` hook of `helpers/BaseChatMesh.cpp`, 1.19.0 pin `0076c92`, ZephCore only).** Run with the
 v-contact off. The inputs that must be distinct packets (path returns naming the same route, repeats of a text)
 differ in their extra bytes, attempt number or text, so the mesh's duplicate check does not drop them.
@@ -473,6 +473,7 @@ Waits of 20 s outlast the direct-send timeout the app is given.
 | `route_hold` | a direct text ACKed over the stored route holds it: a flooded path return with another route (carrying the next text's ACK) confirms the ACK but leaves the route (no `PATH_UPDATED`, reciprocal path still sent); a path return naming the held route goes through; one unanswered direct text keeps the hold, a second in a row ends it; miss, delivery, miss keeps it; a late ACK is still confirmed; `RESET_PATH` ends it; the ACK of a flooded text holds nothing |
 | `route_hold_lru` | nine contacts each prove their route; the first (proven longest ago) is replaced, so a path return replaces its route while the other eight are kept |
 | `repeat_ack` | a direct text is ACKed direct; its first repeat (same timestamp, next attempt) gets a flooded ACK and ends the hold on the sender's route; later repeats are ACKed direct; a flooded repeat gets a path return; an unproven zero-hop route floods the first repeat too; the same timestamp from another sender is another text; a signed text and its repeat; a text pushed out of the 8-slot ring by newer ones counts as new again |
+| `route_hold_hash_size` | the fingerprint covers the encoded length byte: with one 2-byte hop `31 32` (length `0x41`) held, a path return with the same bytes as two 1-byte hops (length `0x02`) is another route and is kept out, and the same bytes at `0x41` go through; after `RESET_PATH` and a delivery over `0x02`, the `0x41` form is kept out |
 
 **The 300 ms confirm (timer).** ZephCore sends `SEND_CONFIRMED` from a `k_work_delayable`. The oracle's Zephyr shim
 (`oracle/cshim/zephyr/kernel.h`) only marks the work scheduled and calls `mcx_k_work_record`; before these sessions
