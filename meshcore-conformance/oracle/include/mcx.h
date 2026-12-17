@@ -119,7 +119,7 @@ int mcx_zc_storage_recover(const uint8_t *src, size_t len, uint8_t prv[64], uint
 
 /* ---- airtime (ZephCore LoRaRadio::getEstAirtimeFor, copied verbatim, see airtime.cpp) ---- */
 
-/* sx127x != 0 selects the loramac_node (SX127x) ops table. Returns milliseconds (uint32 truncation). */
+/* sx127x != 0 selects the SX127x ops table (LoRaRadioOps::sx127x). Returns milliseconds (uint32 truncation). */
 uint32_t mcx_zc_airtime_ms(uint8_t sf, float bw_khz, uint8_t cr, int len_bytes, int sx127x);
 /* preambleLengthForSF as used by the function above. */
 uint16_t mcx_zc_preamble_for_sf(uint8_t sf);

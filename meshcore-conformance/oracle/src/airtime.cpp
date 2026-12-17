@@ -17,7 +17,7 @@ enum lora_signal_bandwidth {
 namespace mesh {
 #include "zc_preamble.inc"
 
-struct Ops { bool loramac_node; };
+struct Ops { bool sx127x; };  // ZephCore 1.19.1 name (1.19.0 called it loramac_node)
 struct Prefs { float bw; };
 class LoRaRadio {
  public:
@@ -35,7 +35,7 @@ class LoRaRadio {
 
 extern "C" uint32_t mcx_zc_airtime_ms(uint8_t sf, float bw_khz, uint8_t cr, int len_bytes, int sx127x) {
   mesh::LoRaRadio r;
-  r._ops.loramac_node = sx127x != 0;
+  r._ops.sx127x = sx127x != 0;
   r._override_sf = sf;
   r._override_bw = bw_khz;
   r._override_cr = cr;

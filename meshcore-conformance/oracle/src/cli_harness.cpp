@@ -230,6 +230,7 @@ class RepeaterMesh : public CommonCLICallbacks {
   bool _tag_neighbour_side = false;
   uint32_t _replay_floor = 0;
   void saveFilter() { effect("save_filter"); }
+  static uint16_t filterNow();  // ZephCore 1.19.1: defined from app/RepeaterMesh.cpp (build.rs)
 
   RepeaterMesh()
       : _cli(board, rtc, sensors, &region_map, &acl, &_prefs, this) {

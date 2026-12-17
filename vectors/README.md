@@ -27,7 +27,7 @@ Ed25519 keys/signatures (scalars < 2^255), advert messages, packet wire bytes an
 | Tag | What | Pinned at |
 |---|---|---|
 | `upstream` | MeshCore `src/Packet.cpp`, `Identity.cpp`, `Utils.cpp`, `lib/ed25519` (orlp: keygen, sign, ECDH), verify = rweather `Ed25519::verify` | git `a2921870ce519bc05db29e1a8aa6d717ba19624c` (tag `companion-v1.19.0`), the commit CI checks out. Moving from `companion-v1.18.0` (`81dbae59`) changed every source digest (`src/Identity.cpp` gained a CC310-only mutex workaround) and one case: upstream KISS reports protocol version 2, so `framing/kiss/10-info` is one `both` case instead of a diverging pair. The sensor oracle also compiles `src/helpers/CommonGpsPrefs.cpp` (the `gps` commands moved there from `CommonCLI.cpp`), and its Arduino shim defines `PI` for `GPSLocHelper.h`. |
-| `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `0076c9213a4357e5e413382ec64faf12863ef4e5` (1.19.0-zephcore) |
+| `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `e6da09fa619fb4dcc12b84a7ca6d89b840e9c42d` (1.19.1-zephcore), the commit CI checks out. Moving from `0076c9213a4357e5e413382ec64faf12863ef4e5` (1.19.0-zephcore) changed the zephcore source digests of every suite and, in the case data, only the saved `prefs.json` text: `PrefsJson.cpp` appends `fwd_filter`, `rad` and `rad_int` after `twin` (88 `prefs` cases, and the `prefs` step of every `cli` command). The oracle shims follow three 1.19.1 renames and additions: `LoRaRadioOps::loramac_node` is now `sx127x` (the airtime stand-in), `ZephyrBoard.h` includes `<zephyr/devicetree.h>` and tests `DT_HAS_COMPAT_STATUS_OKAY(zephcore_user_io)` (host stand-in: no such node), and `RepeaterMesh::filterNow()`, which `filter ...` reads, is extracted from `app/RepeaterMesh.cpp` for the CLI harness. |
 | `fluxcore` | FluxCore (beala/MeshCore) `src/AesSiv.cpp` and `src/CryptoV2.cpp` (crypto v2, AES-SIV); suite `crypto_v2_flux` only | git `a5546886b64a2c949abfb13c30a0a1af58c51467` (`FLUXCORE_SHA` in `conformance.yml`) |
 | (library) | real rweather Crypto 0.4.0 (SHA256, SHA512, AES128, Ed25519) | vendored, commit `61e84b22...`; see `meshcore-conformance/oracle/third_party/README.md` |
 
@@ -444,7 +444,7 @@ the 0xFF dummy type of a PATH return without extra); a consumer with another RNG
 lengths 1 and 2), `contacts`, `messages`, `send`, `channels`, `sign`, `cli`, `boot_store`,
 `vcontact_default`, `inbound`, `autoadd`, `queue_full`, `table_full`, `reboot`.
 
-**V-contact sessions (nine, appended after `reboot`; ZephCore `app/VContact.cpp`, 1.19.0 pin `0076c92`).** All run with
+**V-contact sessions (nine, appended after `reboot`; ZephCore `app/VContact.cpp`, 1.19.1 pin `e6da09f`).** All run with
 `vcontact: true` and the clock valid unless noted. The contact's key is derived by `deriveVContactKey`
 (SHA-256 of `"zc-vcontact" || prv[64] || counter`, then Ed25519 from that seed; counter 0 here) and read by the
 generator from the oracle's own dump (`vkey()`); nothing in the generator computes it. Steps are 400 ms apart unless
@@ -463,7 +463,7 @@ the note says otherwise, and never exactly 300 ms after a PACKET_SENT (see the t
 | `vcontact_clock` | clock before the build epoch: not activated (absent from the dump, lastmod 0, advert-path answers the current time), chat works; `SET_DEVICE_TIME` to a valid time activates it with a `NEW_ADVERT` push |
 
 **Route sessions (four, appended after the v-contact ones; ZephCore `helpers/RouteHold.h` and the
-`isRepeatedText` hook of `helpers/BaseChatMesh.cpp`, 1.19.0 pin `0076c92`, ZephCore only).** Run with the
+`isRepeatedText` hook of `helpers/BaseChatMesh.cpp`, 1.19.1 pin `e6da09f`, ZephCore only).** Run with the
 v-contact off. The inputs that must be distinct packets (path returns naming the same route, repeats of a text)
 differ in their extra bytes, attempt number or text, so the mesh's duplicate check does not drop them.
 Waits of 20 s outlast the direct-send timeout the app is given.
