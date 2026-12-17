@@ -413,6 +413,8 @@ mod oracle {
             "void RepeaterMesh::onDefaultRegionChanged(const RegionEntry* r) {",
             "void RepeaterMesh::formatNeighborsReply(char* reply) {",
             "void RepeaterMesh::removeNeighbor(const uint8_t* pubkey, int key_len) {",
+            // ZephCore 1.19.1: the dead-pair filter's minute clock, read by `filter ...`.
+            "uint16_t RepeaterMesh::filterNow() {",
         ]
         .iter()
         .map(|m| extract(&rep_cpp, m))
