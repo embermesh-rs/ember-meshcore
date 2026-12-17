@@ -59,14 +59,23 @@ unsafe extern "C" {
         out: *mut std::ffi::c_char,
         cap: usize,
     ) -> usize;
-    fn mcx_zc_cli_ext(dc_restarts: u32, shutdown_reason: u8, cad_text: *const std::ffi::c_char);
+    fn mcx_zc_cli_ext(
+        dc_restarts: u32,
+        shutdown_reason: u8,
+        cad_text: *const std::ffi::c_char,
+        bootloader: *const std::ffi::c_char,
+    );
 }
+
+/// What the harness board's `getBootloaderVersion` returns unless a session says otherwise.
+pub const DEFAULT_BOOTLOADER: &str = "UF2 Bootloader 0.9.2";
 
 /// Serialises sessions that set the process-wide `mcx_zc_cli_ext` state.
 static CLI_EXT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// As [`zc_cli_session`], with the board/radio state the CLI reads set first: duty-cycle restarts,
-/// the shutdown-reason code, and the text the radio's `formatCadStatus` returns (`None`: unavailable).
+/// the shutdown-reason code, the text the radio's `formatCadStatus` returns (`None`: unavailable)
+/// and what the board's `getBootloaderVersion` returns (`None`: it returns false).
 pub fn zc_cli_session_ext(
     self_prv_pub: &[u8; 96],
     neighbours: &[CliNeighbour],
@@ -75,20 +84,24 @@ pub fn zc_cli_session_ext(
     dc_restarts: u32,
     shutdown_reason: u8,
     cad_text: Option<&str>,
+    bootloader: Option<&str>,
 ) -> Vec<serde_json::Value> {
     let _g = CLI_EXT.lock().unwrap_or_else(|e| e.into_inner());
     let cad = cad_text.map(|t| std::ffi::CString::new(t).expect("no NUL"));
+    let bl = bootloader.map(|t| std::ffi::CString::new(t).expect("no NUL"));
     // SAFETY: the pointer is NUL-terminated or null and only read during the call.
     unsafe {
         mcx_zc_cli_ext(
             dc_restarts,
             shutdown_reason,
             cad.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            bl.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         );
     }
     let r = zc_cli_session(self_prv_pub, neighbours, uptime_ms, cmds);
-    // SAFETY: restores the defaults.
-    unsafe { mcx_zc_cli_ext(0, 0, std::ptr::null()) };
+    let default_bl = std::ffi::CString::new(DEFAULT_BOOTLOADER).expect("no NUL");
+    // SAFETY: restores the defaults; the pointer is NUL-terminated and only read during the call.
+    unsafe { mcx_zc_cli_ext(0, 0, std::ptr::null(), default_bl.as_ptr()) };
     r
 }
 

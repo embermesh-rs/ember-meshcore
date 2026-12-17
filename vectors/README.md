@@ -378,7 +378,7 @@ defaults (`RepeaterMesh`, `RoomServerMesh`, `main_companion.cpp`) are **transcri
   `srv-backoff` loads `disc_ts:4294967295`: **64-bit-`long` dependent** (host atol; a 32-bit `long`
   saturates at 2147483647, as on the ARM target).
 
-### `cli.json` (12 sessions, 378 commands)
+### `cli.json` (19 sessions, 555 commands)
 ZephCore repeater CLI: the real `helpers/CommonCLI.cpp` plus `RepeaterMesh::handleCommand`,
 `handleRegionLoadLine`, `startRegionsLoad`, `onDefaultRegionChanged`, `formatNeighborsReply`,
 `removeNeighbor` (text extracted from `app/RepeaterMesh.cpp` at build time) through
@@ -389,8 +389,8 @@ after step i: reply text, console output (`get acl`), server `prefs.json`, and t
 harness recorded (`effects`, informational).
 Board model (harness, not ZephCore code): XIAO nRF52840 build (`CONFIG_SOC_SERIES_NRF52`,
 `ZEPHCORE_REPEATER`), lora-tx-led and led0 present, battery 3987 mV, USB/external power yes, boot
-4012 mV, reset "Reset pin", bootloader "UF2 Bootloader 0.9.2", manufacturer "Seeed XIAO nRF52840",
-RTC 1800000000 (settable), uptime 3723456 ms, version `1.18.2-zephcore`, build date `2026 Nov 24`,
+4012 mV, reset "Reset pin", bootloader "UF2 Bootloader 0.9.2" by default (`input.ext.bootloader` sets the string `getBootloaderVersion` returns, null: it returns false; the `ota-*` sessions use `gdfu-1.0.0`, `GDFU-1.0.0` and null; the real board returns only the token after "UF2 Bootloader ", the harness default keeps the long form), manufacturer "Seeed XIAO nRF52840",
+FICR DEVICEADDR[0] 0xC0FFEE01 (shim; the `start ota` reply of a `gdfu-` bootloader), RTC 1800000000 (settable), uptime 3723456 ms, version `1.18.2-zephcore`, build date `2026 Nov 24`,
 stats (noise -112, RSSI -97, SNR 6.25, air 61.5/254.3 s, packets 1234/567/11/22/333/44/89, queue 2),
 SX1262 RX boost and FEM gain accepted, no side detectors, two neighbours. Out of scope here and configured
 **compiled out**: display, Wi-Fi / BLE OTA, mem / power / loop-wake stats, MeshTimeSync, GPS module

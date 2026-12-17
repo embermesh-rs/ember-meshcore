@@ -8,7 +8,7 @@
 
 use super::{Sources, emit, hex};
 use crate::ffi::Oracle;
-use crate::ffi_p3::{CliNeighbour, zc_cli_session, zc_cli_session_ext};
+use crate::ffi_p3::{CliNeighbour, DEFAULT_BOOTLOADER, zc_cli_session, zc_cli_session_ext};
 use serde_json::{Value, json};
 
 /// Suite description.
@@ -601,7 +601,16 @@ pub fn cases() -> Vec<Value> {
         ("p5c-unknown", 0, 0x01, None),
         ("p5c-none", 1, 0, Some("cad n/a")),
     ] {
-        let res = zc_cli_session_ext(&id, &nb, UPTIME_MS, &ext_cmds, dc, shut, cad);
+        let res = zc_cli_session_ext(
+            &id,
+            &nb,
+            UPTIME_MS,
+            &ext_cmds,
+            dc,
+            shut,
+            cad,
+            Some(DEFAULT_BOOTLOADER),
+        );
         let steps: Vec<Value> = ext_cmds
             .iter()
             .map(|(c, ts)| json!({"cmd": hex(c.as_bytes()), "sender_ts": ts}))
@@ -621,6 +630,42 @@ pub fn cases() -> Vec<Value> {
             Some(json!({"results": res})),
             Some(
                 "as the other sessions, with input.ext = the board/radio state: duty-cycle restarts, shutdown-reason code (what getShutdownReason returns), the text formatCadStatus returns (null: returns 0)",
+            ),
+        );
+    }
+    // The nRF52 `start ota` branch that depends on the bootloader: a version token starting with
+    // "gdfu-" replies with FICR DEVICEADDR[0] (the shim's 0xC0FFEE01); anything else, or no version,
+    // the BLE text. Run locally and as a remote admin.
+    let boot_cmds: Vec<(&str, u32)> = vec![
+        ("get bootloader.ver", 0),
+        ("start ota", 0),
+        ("start ota", RTC - 10),
+    ];
+    for (label, boot) in [
+        ("ota-gdfu", Some("gdfu-1.0.0")),
+        ("ota-gdfu-upper", Some("GDFU-1.0.0")),
+        ("ota-no-bootloader", None),
+    ] {
+        let res = zc_cli_session_ext(&id, &nb, UPTIME_MS, &boot_cmds, 0, 0, None, boot);
+        let steps: Vec<Value> = boot_cmds
+            .iter()
+            .map(|(c, ts)| json!({"cmd": hex(c.as_bytes()), "sender_ts": ts}))
+            .collect();
+        emit(
+            &mut out,
+            &format!("cli/repeater/{label}"),
+            "cli_session",
+            json!({
+                "self_prv": hex(&id[..64]), "self_pub": hex(&id[64..]),
+                "uptime_ms": UPTIME_MS, "rtc": RTC,
+                "neighbours": nb.iter().map(|n| json!({"pub": hex(&n.pub_key), "advert_ts": n.advert_ts, "heard_ts": n.heard_ts, "snr": n.snr})).collect::<Vec<_>>(),
+                "ext": {"dc_restarts": 0, "shutdown_reason": 0, "cad_text": Value::Null, "bootloader": boot},
+                "steps": steps,
+            }),
+            None,
+            Some(json!({"results": res})),
+            Some(
+                "as the other sessions, with input.ext.bootloader = what the board's getBootloaderVersion returns (null: returns false); the other ext fields are zero/null. The shim's FICR DEVICEADDR[0] is 0xC0FFEE01",
             ),
         );
     }
