@@ -95,6 +95,10 @@ static bool g_input_flipped = false;
 // Board/radio state the CLI reads (defaults = the original fixture: restarts 0, shutdown None, no cad.stats).
 static uint32_t g_dc_restarts = 0;
 static uint8_t g_shutdown_reason = 0;
+// What the board's getBootloaderVersion returns (ok = false: it returns false). The default is the
+// harness's long-standing "UF2 Bootloader 0.9.2"; a session sets it with mcx_zc_cli_ext.
+static std::string g_bootloader_ver = "UF2 Bootloader 0.9.2";
+static bool g_bootloader_ok = true;
 static std::string g_cad_text;  // empty: formatCadStatus returns 0 ("not available")
 
 void zephcore_input_set_flipped(bool f) { g_input_flipped = f; }
@@ -127,7 +131,8 @@ struct McxBoard : public mesh::MainBoard {
   void powerOff() override { effect("board_poweroff"); }
   uint8_t getStartupReason() const override { return 0; }
   bool getBootloaderVersion(char *v, size_t n) override {
-    snprintf(v, n, "UF2 Bootloader 0.9.2");
+    if (!g_bootloader_ok) return false;
+    snprintf(v, n, "%s", g_bootloader_ver.c_str());
     return true;
   }
   bool isExternalPowered() override { return true; }
@@ -382,8 +387,12 @@ extern "C" size_t mcx_zc_cli_session(const uint8_t self_prv_pub[96], const uint8
 }
 
 // Sets the board/radio state of the sessions that follow (restarts, shutdown code, cad.stats text;
-// NULL/"" = unavailable). `mcx_zc_cli_ext(0, 0, NULL)` restores the defaults.
-extern "C" void mcx_zc_cli_ext(uint32_t dc_restarts, uint8_t shutdown_reason, const char *cad_text) {
+// NULL/"" = unavailable) and what getBootloaderVersion returns (NULL = it returns false).
+// `mcx_zc_cli_ext(0, 0, NULL, "UF2 Bootloader 0.9.2")` restores the defaults.
+extern "C" void mcx_zc_cli_ext(uint32_t dc_restarts, uint8_t shutdown_reason, const char *cad_text,
+                               const char *bootloader) {
+  g_bootloader_ok = bootloader != nullptr;
+  g_bootloader_ver = bootloader ? bootloader : "";
   g_dc_restarts = dc_restarts;
   g_shutdown_reason = shutdown_reason;
   g_cad_text = cad_text ? cad_text : "";
