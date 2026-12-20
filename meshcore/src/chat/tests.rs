@@ -1642,6 +1642,26 @@ fn advert_without_a_name_or_with_cut_fields_is_ignored() {
 }
 
 #[test]
+fn advert_of_type_none_is_ignored_but_still_time_sampled() {
+    // ZephCore 1.19.1 BaseChatMesh.cpp onAdvertRecv: type nibble 0 returns after the name check.
+    let (_, mut b) = (Node::new(1), Node::new(2));
+    let id = ident(9);
+    let mut p = Packet::new();
+    p.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_ADVERT << PH_TYPE_SHIFT);
+    b.raw(|chat, m| chat.on_advert_recv(m, &p, &id, 5, &[0x80, b'a']));
+    assert_eq!(b.chat.tables().num_contacts(), 0);
+    let evs = b.h().take();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Ev::TimeSample { ts: 5, .. }))
+    );
+    assert!(!evs.iter().any(|e| matches!(e, Ev::Discovered { .. })));
+    // no replay state was kept: a chat advert with an older timestamp is added
+    b.raw(|chat, m| chat.on_advert_recv(m, &p, &id, 4, &[ADV_TYPE_CHAT | 0x80, b'a']));
+    assert_eq!(b.chat.tables().num_contacts(), 1);
+}
+
+#[test]
 fn time_sample_skips_share_rebroadcasts() {
     let (_, mut b) = (Node::new(1), Node::new(2));
     let id = ident(9);

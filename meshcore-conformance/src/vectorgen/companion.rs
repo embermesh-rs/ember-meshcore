@@ -1883,6 +1883,33 @@ fn s_autoadd() -> Session {
     s
 }
 
+fn s_advert_type_none() -> Session {
+    let mut s = Session::new(
+        "advert_type_none",
+        "ZephCore 1.19.1: a signed advert whose type nibble is 0 (ADV_TYPE_NONE) is ignored after the name check: no contact, no push, no replay state; a known contact is left unchanged",
+    );
+    let mk = |seed: u8, name: &'static str, kind: u8| Peer {
+        id: keypair(seed),
+        name,
+        kind,
+    };
+    s.app(vec![CMD_DEVICE_QUERY, 3]);
+    // Type NONE, new key: repeats must not create a contact or a NEW_ADVERT push.
+    s.rx(peer_advert(&mk(0x91, "NoneA", 0), RTC_BASE - 50, 0));
+    s.rx(peer_advert(&mk(0x91, "NoneA", 0), RTC_BASE - 49, 1));
+    s.app(vec![CMD_GET_CONTACTS]);
+    // The same key as a chat node (a newer timestamp) is added: no replay state was kept.
+    s.rx(peer_advert(&mk(0x91, "NoneA", 1), RTC_BASE - 48, 0));
+    s.app(vec![CMD_GET_CONTACTS]);
+    // The known chat contact adverts as type NONE with a newer timestamp and a new name: ignored (no ADVERT push, type and name kept).
+    s.rx(peer_advert(&mk(0x91, "NoneB", 0), RTC_BASE - 47, 0));
+    s.app(vec![CMD_GET_CONTACTS]);
+    // A chat re-advert is accepted: the NONE advert did not move the replay timestamp, and the name is still NoneA.
+    s.rx(peer_advert(&mk(0x91, "NoneA", 1), RTC_BASE - 46, 0));
+    s.app(vec![CMD_GET_CONTACTS]);
+    s
+}
+
 fn s_queue_full() -> Session {
     let mut s = Session::new(
         "queue_full",
@@ -2481,6 +2508,7 @@ pub fn cases() -> Vec<Value> {
         s_vcontact(),
         s_inbound(),
         s_autoadd(),
+        s_advert_type_none(),
         s_queue_full(),
         s_table_full(),
         s_reboot(),
