@@ -1904,7 +1904,11 @@ fn s_advert_type_none() -> Session {
     // The known chat contact adverts as type NONE with a newer timestamp and a new name: ignored (no ADVERT push, type and name kept).
     s.rx(peer_advert(&mk(0x91, "NoneB", 0), RTC_BASE - 47, 0));
     s.app(vec![CMD_GET_CONTACTS]);
-    // A chat re-advert is accepted: the NONE advert did not move the replay timestamp, and the name is still NoneA.
+    // A chat advert at the NONE advert's own timestamp is accepted: the last accepted one is RTC_BASE - 48,
+    // so a NONE advert that moved the replay state to RTC_BASE - 47 would make this a replay and drop it.
+    s.rx(peer_advert(&mk(0x91, "NoneA", 1), RTC_BASE - 47, 0));
+    s.app(vec![CMD_GET_CONTACTS]);
+    // A later chat re-advert is accepted too, and the name is still NoneA.
     s.rx(peer_advert(&mk(0x91, "NoneA", 1), RTC_BASE - 46, 0));
     s.app(vec![CMD_GET_CONTACTS]);
     s
