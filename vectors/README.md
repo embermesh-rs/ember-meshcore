@@ -405,7 +405,7 @@ from `addChannel`. Covers optional/extra padding, whitespace, interior `=`, NUL,
 non-ASCII, the URL-safe alphabet (`-`/`_` end the input), 15/16/17/24/32/33/48-byte keys. For decoded
 lengths over 32 upstream writes past its 32-byte secret; `decoded` records the full decoder output.
 
-### `companion.json` (29 sessions, 1811 steps)
+### `companion.json` (29 sessions, 1813 steps)
 ZephCore companion (the MeshCore app protocol): the real `app/CompanionMesh.cpp`, `app/VContact.cpp`,
 `helpers/BaseChatMesh.cpp`, `helpers/MeshTimeSync.cpp` and the companion build of `helpers/CommonCLI.cpp`
 (`ZEPHCORE_COMPANION`), over the ZephCore Mesh/Dispatcher/Packet/Identity of the `zephcore` oracle and
