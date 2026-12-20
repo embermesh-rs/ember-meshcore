@@ -1594,6 +1594,12 @@ fn advert_recv<H: ChatHandler + ?Sized>(
     if !parser.has_name() {
         return;
     }
+    // ZephCore 1.19.1 (BaseChatMesh.cpp onAdvertRecv): `ADV_TYPE_NONE` marks this node's own
+    // temporary (anon request) slots, so an advert of that type is dropped here: no contact, no
+    // path update, no discovered-contact push and no replay state. The time sample above is kept.
+    if parser.adv_type() == ADV_TYPE_NONE {
+        return;
+    }
 
     let mut from = None;
     for (i, c) in ctx.tables.contacts.iter().enumerate() {

@@ -405,7 +405,7 @@ from `addChannel`. Covers optional/extra padding, whitespace, interior `=`, NUL,
 non-ASCII, the URL-safe alphabet (`-`/`_` end the input), 15/16/17/24/32/33/48-byte keys. For decoded
 lengths over 32 upstream writes past its 32-byte secret; `decoded` records the full decoder output.
 
-### `companion.json` (28 sessions, 1801 steps)
+### `companion.json` (29 sessions, 1811 steps)
 ZephCore companion (the MeshCore app protocol): the real `app/CompanionMesh.cpp`, `app/VContact.cpp`,
 `helpers/BaseChatMesh.cpp`, `helpers/MeshTimeSync.cpp` and the companion build of `helpers/CommonCLI.cpp`
 (`ZEPHCORE_COMPANION`), over the ZephCore Mesh/Dispatcher/Packet/Identity of the `zephcore` oracle and
@@ -442,7 +442,7 @@ concatenation), and the harness effects. Radio frames carry ZephCore's RNG bytes
 the 0xFF dummy type of a PATH return without extra); a consumer with another RNG masks exactly those
 (`em-conformance/tests/p3_companion.rs` in the `embermesh` repository, `canon`). Sessions: `info`, `short` (every opcode at
 lengths 1 and 2), `contacts`, `messages`, `send`, `channels`, `sign`, `cli`, `boot_store`,
-`vcontact_default`, `inbound`, `autoadd`, `queue_full`, `table_full`, `reboot`.
+`vcontact_default`, `inbound`, `autoadd`, `advert_type_none`, `queue_full`, `table_full`, `reboot`.
 
 **V-contact sessions (nine, appended after `reboot`; ZephCore `app/VContact.cpp`, 1.19.1 pin `e6da09f`).** All run with
 `vcontact: true` and the clock valid unless noted. The contact's key is derived by `deriveVContactKey`
