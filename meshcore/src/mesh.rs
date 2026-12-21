@@ -58,8 +58,8 @@ use crate::consts::*;
 pub use crate::dispatcher::InboundFull;
 use crate::dispatcher::{
     AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle, Env,
-    LbtRefusal, LbtStats, PoolOps, RecvAction, Wake, ms_since_rx_end, obtain_into,
-    send_packet_into, upstream_rx_delay_ms,
+    ForwardLimits, LbtRefusal, LbtStats, PoolOps, RecvAction, Wake, ms_since_rx_end, obtain_into,
+    queue_forward_into, send_packet_into, upstream_rx_delay_ms,
 };
 use crate::envelope::{self, Envelope, KeyCtx, KeyRole};
 use crate::identity::{GroupChannel, Identity, LocalIdentity};
@@ -561,11 +561,21 @@ impl<'a> MeshCtx<'a> {
         Some(h)
     }
 
-    /// Queues a packet with an explicit priority (`Dispatcher::sendPacket`). An invalid
-    /// `path_len` or `payload_len` releases it.
+    /// Queues a packet this node originated with an explicit priority (`Dispatcher::sendPacket`).
+    /// An invalid `path_len` or `payload_len` releases it. A packet repeated for another node goes
+    /// through [`send_forward`](Self::send_forward) instead.
     pub fn send_packet(&mut self, h: PacketHandle, priority: u8, delay_ms: u32) {
         let now = self.ms.millis();
         send_packet_into(self.pool, h, priority, delay_ms, now);
+    }
+
+    /// Queues a packet repeated for another node: it is held to
+    /// [`MeshHandler::forward_limits`]. False if it was released instead, because forwards may
+    /// not take another slot (sets [`ERR_EVENT_FULL`](crate::dispatcher::ERR_EVENT_FULL)).
+    /// [`RecvAction::Retransmit`] does the same for the packet being dispatched.
+    pub fn send_forward(&mut self, h: PacketHandle, priority: u8, delay_ms: u32) -> bool {
+        let at = self.ms.millis().wrapping_add(delay_ms);
+        queue_forward_into(self.pool, self.err_flags, h, priority, at)
     }
 
     /// Floods a locally originated packet with `path_hash_size`-byte hashes, optionally with
@@ -810,6 +820,10 @@ pub trait MeshHandler {
     /// See [`DispatchHandler::deadline_maintenance`].
     fn deadline_maintenance(&self) -> bool {
         false
+    }
+    /// See [`DispatchHandler::forward_limits`].
+    fn forward_limits(&self, _pool: usize) -> ForwardLimits {
+        ForwardLimits::default()
     }
 
     // ---- mesh policy (Mesh.h:51-72) and ZephCore hooks -----------------------------------
@@ -1250,6 +1264,9 @@ impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
     fn deadline_maintenance(&self) -> bool {
         self.h.deadline_maintenance()
     }
+    fn forward_limits(&self, pool: usize) -> ForwardLimits {
+        self.h.forward_limits(pool)
+    }
     fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
         let mut ctx = MeshCtx::new(io, self.tables, self.self_id, self.pending, self.mac_fails);
         let action = on_recv_packet(self.h, &mut ctx, pkt);
@@ -1561,14 +1578,14 @@ fn route_direct_acks<H: MeshHandler>(
     while extra > 0 {
         if let Some(a1) = ctx.create_multi_ack_bytes(ack, extra) {
             direct(ctx, &a1);
-            ctx.send_packet(a1, 0, delay_ms);
+            ctx.send_forward(a1, 0, delay_ms);
             delay_ms = delay_ms.wrapping_add(ACK_SPACING_MS);
         }
         extra -= 1;
     }
     if let Some(a2) = ctx.create_ack_bytes(ack) {
         direct(ctx, &a2);
-        ctx.send_packet(a2, 0, delay_ms);
+        ctx.send_forward(a2, 0, delay_ms);
     }
 }
 
@@ -2493,6 +2510,43 @@ mod tests {
         a.rx(&f);
         assert!(a.h.take_main().is_empty());
         assert_eq!(a.free(), 32);
+    }
+
+    /// Everything the mesh repeats for others is queued as a forward, the ACKs it rebuilds
+    /// included; what this node sends is not.
+    #[test]
+    fn repeated_packets_are_queued_as_forwards_and_own_ones_are_not() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        a.h.extra_acks = 1;
+        let x = other(&[a.hash()]);
+        let ack = 0x0102_0304u32.to_le_bytes();
+        // A direct ACK (two packets out), a multipart ACK (two more), and a flood.
+        let dh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT);
+        a.rx(&frame(dh, 2, &[a.hash(), x], &ack));
+        let mph = hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_DIRECT);
+        a.rx(&frame(
+            mph,
+            2,
+            &[a.hash(), x],
+            &[PAYLOAD_TYPE_ACK, 9, 9, 9, 9],
+        ));
+        let fh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD);
+        a.rx(&frame(fh, 0, &[], &[7, 7, 7, 7]));
+        // The first packet is on the air: each of the others is still queued.
+        let forwards = a.mesh.dispatcher().pool().outbound_total();
+        assert!(forwards >= 4, "{forwards}");
+        a.ctx(|_, c| {
+            let p = c.create_control_data(&[0x80]).unwrap();
+            c.send_zero_hop(p, None, 0);
+            let p = c.create_ack(5).unwrap();
+            c.send_flood(p, None, 0, 1);
+        });
+        let pool = a.mesh.dispatcher().pool();
+        assert_eq!(pool.outbound_total(), forwards + 2);
+        for i in 0..pool.outbound_total() {
+            assert_eq!(pool.outbound_is_forward(i), i < forwards, "packet {i}");
+        }
     }
 
     #[test]

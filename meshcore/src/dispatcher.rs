@@ -23,6 +23,9 @@
 //! | charge modem airtime, not wall time | [`DispatchHandler::airtime_accounting`] = [`AirtimeAccounting::Reported`] |
 //! | deadline-driven maintenance | [`DispatchHandler::deadline_maintenance`] = `true` |
 //!
+//! Neither upstream nor ZephCore limits what forwards may take of the pool. A firmware that wants
+//! that sets [`DispatchHandler::forward_limits`].
+//!
 //! # Fences applied whatever the policy
 //!
 //! These change nothing on valid input, or only make a failure path safe:
@@ -210,6 +213,22 @@ pub struct LbtStats {
     pub forced: u32,
 }
 
+/// What packets repeated for other nodes may take of the packet pool. The default is no limit, as
+/// upstream and ZephCore: while the channel stays busy, forwards then pile up until no slot is
+/// left, and every received frame is lost, requests to this node included.
+///
+/// Packets this node originated are never limited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardLimits {
+    /// A forward still queued this long after it was first due is dropped
+    /// ([`DispatchHandler::log_tx_fail`]). 0 means never.
+    pub max_wait_ms: u32,
+    /// Pool slots forwards never take. A frame is received into a slot before anyone knows
+    /// whether it is for this node, so the reserve must cover that slot as well as the replies.
+    /// A forward that finds no slot outside the reserve is dropped and sets [`ERR_EVENT_FULL`].
+    pub reserve: u8,
+}
+
 /// What to do with a received packet once [`DispatchHandler::on_recv`] has seen it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecvAction {
@@ -394,6 +413,7 @@ pub(crate) trait PoolOps {
     fn get(&self, h: &PacketHandle) -> &Packet;
     fn get_mut(&mut self, h: &PacketHandle) -> &mut Packet;
     fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32);
+    fn queue_forward(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) -> bool;
     fn free_count(&self) -> usize;
     fn outbound_total(&self) -> usize;
     fn outbound_packet(&self, i: usize) -> Option<&Packet>;
@@ -416,6 +436,9 @@ impl<const N: usize> PoolOps for PacketPool<N> {
     }
     fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
         PacketPool::queue_outbound(self, h, priority, scheduled_for)
+    }
+    fn queue_forward(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) -> bool {
+        PacketPool::queue_forward(self, h, priority, scheduled_for)
     }
     fn free_count(&self) -> usize {
         PacketPool::free_count(self)
@@ -449,6 +472,22 @@ pub(crate) fn send_packet_into(
     } else {
         pool.queue_outbound(h, priority, now.wrapping_add(delay_ms));
     }
+}
+
+/// Queues a packet repeated for another node. False, with the packet freed and
+/// [`ERR_EVENT_FULL`] set, if forwards may not take another slot ([`ForwardLimits::reserve`]).
+pub(crate) fn queue_forward_into(
+    pool: &mut dyn PoolOps,
+    err_flags: &mut u16,
+    h: PacketHandle,
+    priority: u8,
+    scheduled_for: u32,
+) -> bool {
+    let queued = pool.queue_forward(h, priority, scheduled_for);
+    if !queued {
+        *err_flags |= ERR_EVENT_FULL;
+    }
+    queued
 }
 
 /// Milliseconds since the radio's last reception ended (ZephCore `msSinceRxEnd`): 0 when the
@@ -546,7 +585,7 @@ impl DispatchIo<'_> {
         self.pool.get_mut(h)
     }
 
-    /// Queues a packet (`sendPacket`); an invalid `path_len` or `payload_len` frees it instead.
+    /// Queues a packet this node originated (`sendPacket`); an invalid `path_len` or `payload_len` frees it instead.
     pub fn send_packet(&mut self, h: PacketHandle, priority: u8, delay_ms: u32) {
         let now = self.ms.millis();
         send_packet_into(self.pool, h, priority, delay_ms, now);
@@ -626,6 +665,10 @@ pub trait DispatchHandler {
     fn deadline_maintenance(&self) -> bool {
         false
     }
+    /// What forwards may take of a pool of `pool` packets. Default: no limit.
+    fn forward_limits(&self, _pool: usize) -> ForwardLimits {
+        ForwardLimits::default()
+    }
     /// A packet was received and parsed (`onRecvPacket`). It may be modified in place; it is
     /// retransmitted as it stands if [`RecvAction::Retransmit`] is returned.
     fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction;
@@ -635,7 +678,8 @@ pub trait DispatchHandler {
     fn log_rx(&mut self, _p: &Packet, _len: usize, _score: f32) {}
     /// A TX completed (`logTx`).
     fn log_tx(&mut self, _p: &Packet, _len: usize) {}
-    /// A TX failed, timed out or was refused (`logTxFail`).
+    /// A TX failed, timed out or was refused (`logTxFail`), or a forward was dropped unsent
+    /// ([`ForwardLimits`]).
     fn log_tx_fail(&mut self, _p: &Packet, _len: usize) {}
     /// An LBT refusal under [`LbtRefusal::Requeue`]: the TX did not start and the packet goes
     /// back on the outbound queue, so it may still be sent. The default reports it as
@@ -880,6 +924,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         let p = self.pool.get_mut(&slot);
         p.clone_from(pkt);
         p.snr_q4 = 0;
+        self.pool.hold_inbound(&slot);
         if let Err(e) = self.inbound.push(Inbound { h: slot, at }) {
             // Unreachable: one entry per pool slot.
             self.pool.free(e.h);
@@ -908,7 +953,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         self.pool.get_mut(h)
     }
 
-    /// Queues a packet to become due `delay_ms` after `now` (`sendPacket`). An invalid
+    /// Queues a packet this node originated to become due `delay_ms` after `now` (`sendPacket`). An invalid
     /// `path_len` or a `payload_len` over [`MAX_PACKET_PAYLOAD`] frees it instead.
     pub fn send_packet(&mut self, h: PacketHandle, priority: u8, delay_ms: u32, now: u32) {
         send_packet_into(&mut self.pool, h, priority, delay_ms, now);
@@ -936,6 +981,8 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         if self.outbound.is_some() && !self.check_outbound(h, env) {
             return self.wake(h, env.ms.millis());
         }
+        // Before the receive drain, so that what it frees is there for the frames.
+        self.limit_forwards(h, now);
         self.process_due_inbound(h, env);
         self.check_recv(h, env);
         self.check_send(h, env);
@@ -977,6 +1024,26 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             next = Some(next.map_or(stall, |n| n.min(stall)));
         }
         next
+    }
+
+    /// Applies [`DispatchHandler::forward_limits`]: sets the reserve and drops the queued forwards
+    /// that have waited too long.
+    fn limit_forwards<H: DispatchHandler>(&mut self, h: &mut H, now: u32) {
+        let limits = h.forward_limits(POOL);
+        self.pool.set_forward_reserve(limits.reserve);
+        if limits.max_wait_ms == 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pool.outbound_total() {
+            if !self.pool.forward_overdue(i, now, limits.max_wait_ms) {
+                i += 1;
+            } else if let Some(oh) = self.pool.remove_outbound(i) {
+                let p = self.pool.get(&oh);
+                h.log_tx_fail(p, p.raw_len());
+                self.pool.free(oh);
+            }
+        }
     }
 
     fn per_poll_upkeep<H: DispatchHandler>(&mut self, h: &H, now: u32) {
@@ -1345,6 +1412,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 if delay >= RX_DELAY_IMMEDIATE_BELOW_MS {
                     let at = env.ms.millis().wrapping_add(delay.min(MAX_RX_DELAY_MS));
                     self.pool.get_mut(&slot).clone_from(&self.rx);
+                    self.pool.hold_inbound(&slot);
                     if let Err(e) = self.inbound.push(Inbound { h: slot, at }) {
                         // Unreachable: one entry per pool slot.
                         self.pool.free(e.h);
@@ -1381,7 +1449,9 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             RecvAction::Retransmit { priority, delay_ms } => {
                 self.pool.get_mut(&slot).clone_from(&self.rx);
                 let at = env.ms.millis().wrapping_add(delay_ms);
-                self.pool.queue_outbound(slot, priority, at);
+                if !queue_forward_into(&mut self.pool, &mut self.err_flags, slot, priority, at) {
+                    h.log_tx_fail(&self.rx, self.rx.raw_len());
+                }
             }
         }
     }
@@ -1486,7 +1556,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             // requeueing changes nothing on its traffic, and a back-to-back TX is not lost.
             let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
             self.pool
-                .queue_outbound(oh, priority, now.wrapping_add(retry));
+                .requeue_back(oh, priority, now.wrapping_add(retry));
             return;
         }
 
@@ -1526,7 +1596,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                     // never reaches upstream's driver, so requeue rather than drop.
                     let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
                     self.pool
-                        .queue_outbound(oh, priority, now.wrapping_add(retry));
+                        .requeue_back(oh, priority, now.wrapping_add(retry));
                 }
             }
             Err(_) => {
@@ -1929,6 +1999,7 @@ mod tests {
         window: u32,
         /// `cad.ceiling`, ms; 0 = none.
         ceiling: u32,
+        limits: ForwardLimits,
         action: RecvAction,
         received: StdVec<Packet>,
         successes: u32,
@@ -1942,6 +2013,7 @@ mod tests {
                 duty: 0,
                 window: 1000,
                 ceiling: 0,
+                limits: ForwardLimits::default(),
                 action: RecvAction::Release,
                 received: StdVec::new(),
                 successes: 0,
@@ -1988,6 +2060,9 @@ mod tests {
         }
         fn deadline_maintenance(&self) -> bool {
             true
+        }
+        fn forward_limits(&self, _pool: usize) -> ForwardLimits {
+            self.limits
         }
         fn on_recv(&mut self, _io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
             self.received.push(pkt.clone());
@@ -2428,6 +2503,167 @@ mod tests {
         assert_eq!(f.radio().attempts, 2);
         f.complete();
         assert_eq!(f.free(), 32);
+    }
+
+    /// A node on a channel that never clears, forwarding everything it hears.
+    fn busy_forwarder(at: u32, limits: ForwardLimits) -> Fx<ZcHandler> {
+        let mut f = Fx::at(
+            at,
+            ZcHandler {
+                limits,
+                action: RecvAction::Retransmit {
+                    priority: 1,
+                    delay_ms: 50,
+                },
+                ..ZcHandler::default()
+            },
+        );
+        f.radio().accept = false;
+        f
+    }
+
+    /// Without limits (ZephCore) forwards take every slot of the pool and frames are then lost
+    /// unread. With a reserve they stop short of it, and frames are still read.
+    #[test]
+    fn forwards_leave_the_reserve_to_reception_and_local_sends() {
+        for (reserve, held, heard) in [(0, 32, 32), (8, 24, 40)] {
+            let mut f = busy_forwarder(
+                100,
+                ForwardLimits {
+                    max_wait_ms: 0,
+                    reserve,
+                },
+            );
+            for i in 0..40 {
+                f.radio().push(&[9, 0, i]);
+                f.poll();
+                let t = f.now() + 100;
+                f.set(t);
+            }
+            assert_eq!(f.h.received.len(), heard);
+            assert_eq!(f.d.pool().outbound_total(), held);
+            assert_eq!(f.free(), 32 - held);
+            // The pool ran short for someone in both cases; only the reserve reports it here.
+            assert_eq!(f.d.err_flags() & ERR_EVENT_FULL != 0, reserve != 0);
+        }
+        // Local sends may use the reserve to the last slot.
+        let mut f = busy_forwarder(
+            100,
+            ForwardLimits {
+                max_wait_ms: 0,
+                reserve: 8,
+            },
+        );
+        for i in 0..30 {
+            f.radio().push(&[9, 0, i]);
+        }
+        f.poll();
+        for _ in 0..8 {
+            let p = f.packet();
+            f.send(p, 0, 0);
+        }
+        assert_eq!(f.free(), 0);
+        assert_eq!(f.d.pool().outbound_total(), 32);
+    }
+
+    /// A frame held back by the RX delay may become a forward, so it counts as one.
+    #[test]
+    fn delayed_inbound_counts_against_the_forward_reserve() {
+        let mut f = busy_forwarder(
+            100,
+            ForwardLimits {
+                max_wait_ms: 0,
+                reserve: 8,
+            },
+        );
+        f.poll();
+        let mut p = Packet::new();
+        p.header = 9;
+        p.payload_len = 1;
+        for _ in 0..20 {
+            assert!(f.d.queue_inbound(&p, 10_000).is_ok());
+        }
+        for i in 0..10 {
+            f.radio().push(&[9, 0, i]);
+        }
+        f.poll();
+        assert_eq!(f.d.pool().outbound_total(), 4);
+        // Once they are looked at, they become forwards in their own slots.
+        f.set(10_000);
+        f.poll();
+        assert_eq!(f.d.inbound_len(), 0);
+        assert_eq!(f.d.pool().outbound_total(), 24);
+    }
+
+    /// A forward is dropped once it has waited its time from when it was due, however often it
+    /// was refused in between; a packet of this node's own is not. Across the clock wrap.
+    #[test]
+    fn overdue_forwards_are_dropped_and_local_packets_are_kept() {
+        let start = u32::MAX - 700;
+        let mut f = busy_forwarder(
+            start,
+            ForwardLimits {
+                max_wait_ms: 1000,
+                reserve: 0,
+            },
+        );
+        f.radio().push(&[9, 0, 0xCC]);
+        f.radio().push(&[9, 0, 0xBB]);
+        let own = f.packet();
+        f.send(own, 1, 0);
+        f.poll();
+        assert_eq!(f.d.pool().outbound_total(), 3);
+        // Due at +50, so the last millisecond is +1049.
+        for ms in (100..=1000).step_by(100).chain([1049]) {
+            f.set(start.wrapping_add(ms));
+            f.poll();
+            assert_eq!(f.d.pool().outbound_total(), 3, "at +{ms}");
+        }
+        assert!(f.radio().attempts > 5, "refused again and again");
+        let failed = f.h.failures;
+        f.radio().accept = true;
+        f.set(start.wrapping_add(1050));
+        f.poll();
+        // Both forwards are gone, each reported once, and the local packet goes out.
+        assert_eq!(f.h.failures, failed + 2);
+        assert_eq!(f.free(), 31);
+        // The hold of the last refusal is over.
+        f.set(start.wrapping_add(1200));
+        f.poll();
+        assert_eq!(f.radio().sent, vec![vec![9u8, 0, 0xAA]]);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A forward that is not due yet has not started to wait, and no limit means no limit.
+    #[test]
+    fn forwards_wait_from_their_due_time_and_forever_by_default() {
+        let mut f = busy_forwarder(
+            100,
+            ForwardLimits {
+                max_wait_ms: 1000,
+                reserve: 0,
+            },
+        );
+        f.h.action = RecvAction::Retransmit {
+            priority: 1,
+            delay_ms: 5000,
+        };
+        f.radio().push(&[9, 0, 0xAA]);
+        f.poll();
+        f.set(6099);
+        f.poll();
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        f.set(6100);
+        f.poll();
+        assert_eq!(f.d.pool().outbound_total(), 0);
+
+        let mut f = busy_forwarder(100, ForwardLimits::default());
+        f.radio().push(&[9, 0, 0xAA]);
+        f.poll();
+        f.set(100 + 24 * 3_600_000);
+        f.poll();
+        assert_eq!(f.d.pool().outbound_total(), 1);
     }
 
     #[test]

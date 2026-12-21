@@ -78,7 +78,7 @@ use crate::advert::{
     ADV_TYPE_CHAT, ADV_TYPE_NONE, ADV_TYPE_ROOM, AdvertDataBuilder, AdvertDataParser,
 };
 use crate::consts::*;
-use crate::dispatcher::{AirtimeAccounting, DutyCycle, LbtRefusal};
+use crate::dispatcher::{AirtimeAccounting, DutyCycle, ForwardLimits, LbtRefusal};
 use crate::envelope::Envelope;
 use crate::identity::{GroupChannel, Identity, LocalIdentity};
 use crate::mesh::{EnvelopePeer, MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
@@ -2064,6 +2064,9 @@ impl<H: ChatHandler, const C: usize, const CH: usize> MeshHandler for ChatMesh<H
     }
     fn deadline_maintenance(&self) -> bool {
         self.handler.deadline_maintenance()
+    }
+    fn forward_limits(&self, pool: usize) -> ForwardLimits {
+        self.handler.forward_limits(pool)
     }
     fn filter_recv_flood(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
         self.handler.filter_recv_flood(ctx, p)

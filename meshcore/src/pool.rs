@@ -9,6 +9,11 @@
 //! keeps the time of its packet's first listen-before-talk refusal, the clock for the dispatcher's
 //! LBT ceiling (ZephCore `Packet::_zc_lbt_since`).
 //!
+//! The pool knows whose packet a slot holds. [`PacketPool::queue_outbound`] queues a packet this
+//! node originated, [`PacketPool::queue_forward`] one it repeats for others. The mark is set when
+//! the packet is queued and stays through every re-queue. It lets forwards be kept out of some
+//! slots and be dropped once they have waited too long ([`crate::dispatcher::ForwardLimits`]).
+//!
 //! Not ported: the inbound queue (ZephCore has no RX delay) and eviction on a full send
 //! queue (ZephCore `queueOutbound`): the queue holds as many entries as the pool has
 //! packets and handles are unique, so it cannot overflow.
@@ -47,6 +52,14 @@ pub struct PacketPool<const N: usize = 32> {
     /// Per slot: when the packet was first refused by listen-before-talk. Cleared when the packet
     /// is first queued, kept across [`PacketPool::requeue_front`].
     lbt_since: [Option<u32>; N],
+    /// Per slot: it holds a packet received from another node that waits here, to be forwarded or
+    /// (delayed inbound) to be looked at. Cleared when the slot is allocated or freed.
+    foreign: [bool; N],
+    /// Per slot: when a forward was first due, kept when it is queued again. Only read for a
+    /// queued slot marked in `foreign`.
+    first_due: [u32; N],
+    /// Slots that [`PacketPool::queue_forward`] leaves to everything else.
+    forward_reserve: u8,
 }
 
 impl<const N: usize> Default for PacketPool<N> {
@@ -76,6 +89,9 @@ impl<const N: usize> PacketPool<N> {
             free: Vec::new(),
             outbound: Vec::new(),
             lbt_since: [None; N],
+            foreign: [false; N],
+            first_due: [0; N],
+            forward_reserve: 0,
         }
     }
 
@@ -84,6 +100,7 @@ impl<const N: usize> PacketPool<N> {
         self.free.clear();
         self.outbound.clear();
         self.lbt_since = [None; N];
+        self.foreign = [false; N];
         // Push in reverse so slot 0 is allocated first.
         for i in (0..N).rev() {
             // Fits in u8 by the assertion in `blank`; capacity N holds all N slots.
@@ -96,6 +113,7 @@ impl<const N: usize> PacketPool<N> {
         let slot = self.free.pop()?;
         self.packets[usize::from(slot)] = Packet::new();
         self.lbt_since[usize::from(slot)] = None;
+        self.foreign[usize::from(slot)] = false;
         Some(PacketHandle(slot))
     }
 
@@ -106,6 +124,7 @@ impl<const N: usize> PacketPool<N> {
             !self.outbound.iter().any(|e| e.slot == h.0),
             "freed a queued slot"
         );
+        self.foreign[usize::from(h.0)] = false;
         let pushed = self.free.push(h.0);
         // Only fails for a handle from another pool.
         debug_assert!(pushed.is_ok(), "free list full: foreign handle");
@@ -121,12 +140,66 @@ impl<const N: usize> PacketPool<N> {
         &mut self.packets[usize::from(h.0)]
     }
 
-    /// Queues a packet for sending at `scheduled_for` (`queueOutbound`); lower
-    /// `priority` numbers go first, and equal priorities in queue order. This is the packet's
-    /// first queueing, so its LBT refusal time is cleared (ZephCore `stampQueued`).
+    /// Queues a packet this node originated for sending at `scheduled_for` (`queueOutbound`);
+    /// lower `priority` numbers go first, and equal priorities in queue order. This is the
+    /// packet's first queueing, so its LBT refusal time is cleared (ZephCore `stampQueued`).
     pub fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
-        debug_assert!(!self.free.contains(&h.0), "queued a free slot");
         self.lbt_since[usize::from(h.0)] = None;
+        self.foreign[usize::from(h.0)] = false;
+        self.requeue_back(h, priority, scheduled_for);
+    }
+
+    /// Queues a packet this node repeats for others, as [`queue_outbound`](Self::queue_outbound)
+    /// does. If the packets of others already hold every slot outside the forward reserve
+    /// ([`crate::dispatcher::ForwardLimits::reserve`]), the packet is freed instead and the
+    /// result is false.
+    pub fn queue_forward(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) -> bool {
+        let slot = usize::from(h.0);
+        // Its own slot does not count: it is the one being asked for.
+        self.foreign[slot] = false;
+        let held = self.foreign.iter().filter(|&&f| f).count();
+        if held + usize::from(self.forward_reserve) >= N {
+            self.free(h);
+            return false;
+        }
+        self.lbt_since[slot] = None;
+        self.foreign[slot] = true;
+        self.first_due[slot] = scheduled_for;
+        self.requeue_back(h, priority, scheduled_for);
+        true
+    }
+
+    /// Marks a slot that holds a received packet waiting to be looked at, so it counts against
+    /// the slots forwards may take: it may become one.
+    pub(crate) fn hold_inbound(&mut self, h: &PacketHandle) {
+        self.foreign[usize::from(h.0)] = true;
+    }
+
+    /// Slots [`queue_forward`](Self::queue_forward) must leave free of forwards.
+    pub(crate) fn set_forward_reserve(&mut self, slots: u8) {
+        self.forward_reserve = slots;
+    }
+
+    /// Whether the `i`th queued packet is a forward; false if out of range.
+    pub fn outbound_is_forward(&self, i: usize) -> bool {
+        self.outbound
+            .get(i)
+            .is_some_and(|e| self.foreign[usize::from(e.slot)])
+    }
+
+    /// Whether the `i`th queued packet is a forward that was first due `max_wait_ms` ago or more.
+    pub(crate) fn forward_overdue(&self, i: usize, now: u32, max_wait_ms: u32) -> bool {
+        self.outbound.get(i).is_some_and(|e| {
+            let slot = usize::from(e.slot);
+            let due = self.first_due[slot];
+            self.foreign[slot] && !is_future(due, now) && now.wrapping_sub(due) >= max_wait_ms
+        })
+    }
+
+    /// Puts a packet that could not be sent at the back of the queue. Whose packet it is, and
+    /// when it was first due and first refused, are kept.
+    pub(crate) fn requeue_back(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
+        debug_assert!(!self.free.contains(&h.0), "queued a free slot");
         let pushed = self.outbound.push(Entry {
             slot: h.0,
             priority,
@@ -479,6 +552,62 @@ mod tests {
         let h = pool.alloc().unwrap();
         assert_eq!(pool.lbt_since(&h), None);
         pool.free(h);
+    }
+
+    /// The mark of a forward is set when it is queued, survives every re-queue, and goes with the
+    /// packet.
+    #[test]
+    fn forward_mark_follows_the_packet() {
+        let mut pool = PacketPool::<4>::new();
+        let own = tagged(&mut pool, 1);
+        pool.queue_outbound(own, 1, 10);
+        let fwd = tagged(&mut pool, 2);
+        assert!(pool.queue_forward(fwd, 0, 10));
+        assert_eq!(
+            [0, 1, 2].map(|i| pool.outbound_is_forward(i)),
+            [false, true, false]
+        );
+        let (h, pri) = pool.next_outbound(10).unwrap();
+        pool.requeue_front(h, pri, 500);
+        assert!(pool.outbound_is_forward(0));
+        assert!(!pool.forward_overdue(0, 109, 100));
+        assert!(pool.forward_overdue(0, 110, 100), "from the first due time");
+        assert!(!pool.forward_overdue(1, 110, 100), "never a local packet");
+        let (h, pri) = pool.next_outbound(500).unwrap();
+        pool.requeue_back(h, pri, 900);
+        assert!(pool.outbound_is_forward(1));
+        let h = pool.remove_outbound(1).unwrap();
+        let slot = h.index();
+        pool.free(h);
+        let h = pool.alloc().unwrap();
+        assert_eq!(h.index(), slot);
+        pool.queue_outbound(h, 0, 0);
+        assert!(!pool.outbound_is_forward(1), "the slot was reused");
+    }
+
+    /// A refused forward gives its slot back; one that was sent makes room for another.
+    #[test]
+    fn forwards_stop_at_the_reserve() {
+        let mut pool = PacketPool::<4>::new();
+        pool.set_forward_reserve(2);
+        for tag in 0..2 {
+            let h = tagged(&mut pool, tag);
+            assert!(pool.queue_forward(h, 0, 0));
+        }
+        let h = tagged(&mut pool, 9);
+        assert!(!pool.queue_forward(h, 0, 0));
+        assert_eq!((pool.free_count(), pool.outbound_total()), (2, 2));
+        // On the air it still holds its slot.
+        let (sent, _) = pool.next_outbound(0).unwrap();
+        let h = tagged(&mut pool, 9);
+        assert!(!pool.queue_forward(h, 0, 0));
+        pool.free(sent);
+        let h = tagged(&mut pool, 9);
+        assert!(pool.queue_forward(h, 0, 0));
+        // A reserve of the whole pool or more forwards nothing, and does not overflow.
+        pool.set_forward_reserve(u8::MAX);
+        let h = tagged(&mut pool, 9);
+        assert!(!pool.queue_forward(h, 0, 0));
     }
 
     #[test]
