@@ -653,8 +653,10 @@ struct InFlight {
     expiry: u32,
     /// [`Radio::rx_end_seq`] read before the start: a refusal waits for it to move.
     rx_seq: u32,
-    /// Sent without the channel check (LBT ceiling).
-    forced: bool,
+    /// 1 if sent without the channel check (LBT ceiling), else 0. Not a `bool`: its unused bit
+    /// patterns would encode the `None` of `Option<InFlight>` as a non-zero byte, and a blank
+    /// dispatcher must be all zero to stay in `.bss`.
+    forced: u8,
 }
 
 #[derive(Debug)]
@@ -1210,7 +1212,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     /// afterwards). A clear-channel send ends the refusal streak; a send forced past the
     /// ceiling is counted and the streak goes on.
     fn got_out(&mut self, of: &InFlight) {
-        if of.forced {
+        if of.forced != 0 {
             self.lbt_forced = self.lbt_forced.saturating_add(1);
             return;
         }
@@ -1489,7 +1491,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                     start: now,
                     expiry: now.wrapping_add(max_airtime),
                     rx_seq,
-                    forced,
+                    forced: u8::from(forced),
                 });
                 self.cad_busy_start = None;
                 if requeue {
@@ -3465,6 +3467,19 @@ mod tests {
         f.poll();
         f.complete();
         assert_eq!(f.free(), 32);
+    }
+
+    /// [`Dispatcher::blank`] must be all zero bytes, so a role static stays in `.bss`. Reading the
+    /// bytes needs `unsafe`, which this crate forbids, so check the cause instead: a field with
+    /// spare bit patterns (a `bool`, an enum, a reference) lets the compiler store `None` as one
+    /// of those, which is not zero, and then the `Option` is no larger than its payload. With no
+    /// such field the `Option` has its own tag, which is 0 for `None`.
+    #[test]
+    fn in_flight_has_no_niche_so_a_blank_dispatcher_is_all_zero() {
+        assert!(
+            size_of::<Option<InFlight>>() > size_of::<InFlight>(),
+            "a field of InFlight has a niche: None is no longer all zero"
+        );
     }
 
     /// The hold under ZephCore ends when its time is reached; upstream's only once passed.
