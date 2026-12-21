@@ -2617,6 +2617,32 @@ mod tests {
         }
     }
 
+    /// Two of this node's admin packets due together both pass the spent budget, the better
+    /// priority first though it was queued last, and nothing else goes with them.
+    #[test]
+    fn local_admin_packets_due_together_go_by_priority_on_a_spent_budget() {
+        let mut f = spent(AdminExempt::Local);
+        let other = f.packet();
+        f.send(other, 0, 0);
+        let req = f.packet_of(PAYLOAD_TYPE_REQ, ROUTE_TYPE_FLOOD);
+        f.send(req, 5, 0);
+        let resp = f.packet_of(PAYLOAD_TYPE_RESPONSE, ROUTE_TYPE_FLOOD);
+        f.send(resp, 1, 0);
+        for _ in 0..4 {
+            f.poll();
+            if f.radio().active {
+                f.complete();
+            }
+        }
+        let resp_frame = [
+            (PAYLOAD_TYPE_RESPONSE << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD,
+            0,
+            0xAA,
+        ];
+        assert_eq!(f.radio().sent, [resp_frame, REQ_FRAME]);
+        assert_eq!(f.d.pool().outbound_total(), 1, "the other packet waits");
+    }
+
     /// The exempt packet goes out itself, past queued packets of a better priority, and the gate
     /// is shut again behind it.
     #[test]
