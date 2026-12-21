@@ -7,7 +7,7 @@
 //! expected value here is the oracle's.
 
 use super::{Sources, emit, hex};
-use crate::ffi_p3::{PrefsRole, zc_prefs_json};
+use crate::ffi_p3::{PrefsRole, zc_prefs_json, zc_prefs_json_guard};
 use serde_json::{Value, json};
 
 /// Suite description.
@@ -27,10 +27,11 @@ pub const SOURCES: Sources = Sources {
         "zephcore/app/RepeaterMesh.cpp",
         "zephcore/app/RoomServerMesh.cpp",
         "zephcore/src/main_companion.cpp",
+        "zephcore/Kconfig",
     ],
     up_project: None,
     zc_project: Some(
-        "ZephCore helpers/PrefsJson.cpp + ConfigSerializer.cpp + NodePrefs.h (initNodePrefs); role constructor defaults TRANSCRIBED (oracle/src/prefs_harness.cpp); CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS=3200, GPS_POLL_INTERVAL_SEC=300, REPEATER_GPS_INTERVAL_SEC=172800",
+        "ZephCore helpers/PrefsJson.cpp + ConfigSerializer.cpp + NodePrefs.h (initNodePrefs); role constructor defaults TRANSCRIBED (oracle/src/prefs_harness.cpp); CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS=3200, GPS_POLL_INTERVAL_SEC=300, REPEATER_GPS_INTERVAL_SEC=172800; prefs/guard/* with CONFIG_ZEPHCORE_GPS_GUARD (gps.fence, gps.guard)",
     ),
 };
 
@@ -55,6 +56,8 @@ const COMMON: &[(&str, &str)] = &[
     ("malformed-open", "{name:\"x\""),
     ("malformed-garbage", "nonsense"),
     ("unknown-keys", "{nope:1,radio:{nope:{a:1},sf:8},zz:\"q\"}"),
+    // A GPS guard build's keys: a build without the guard drops them.
+    ("gps-guard-keys", "{gps:{ffix:30,fence:500,guard:0}}"),
     (
         "name-long",
         "{name:\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"}",
@@ -157,6 +160,20 @@ const SERVER: &[(&str, &str)] = &[
     ),
 ];
 
+/// Load texts of the GPS guard build (`CONFIG_ZEPHCORE_GPS_GUARD`), every role: (label, text).
+const GUARD: &[(&str, &str)] = &[
+    ("set", "{gps:{fence:500,guard:0}}"),
+    ("defaults", "{gps:{fence:-1,guard:1}}"),
+    ("off-only", "{gps:{guard:0}}"),
+    ("fence-zero", "{gps:{fence:0}}"),
+    ("fence-max", "{gps:{fence:20000000,guard:1}}"),
+    ("fence-over", "{gps:{fence:20000001,guard:2}}"),
+    ("fence-below", "{gps:{fence:-2,guard:255}}"),
+    ("fence-big", "{gps:{fence:4294967296}}"),
+    ("fence-frac", "{gps:{fence:12.5,guard:1}}"),
+    ("plain-file", "{gps:{en:1,int:600,ffix:-1}}"),
+];
+
 /// Generates the cases.
 pub fn cases() -> Vec<Value> {
     let mut out = Vec::new();
@@ -202,6 +219,35 @@ pub fn cases() -> Vec<Value> {
                 Some(json!({"load_ok": ok, "text": hex(&text)})),
                 Some(
                     "*PrefsFromJson(input) over the role defaults, then *PrefsToJson; on a load error the defaults are saved unchanged",
+                ),
+            );
+        }
+    }
+    // The same prefs.json as a GPS guard build reads and writes it.
+    for r in roles {
+        let (_, text) = zc_prefs_json_guard(r, None);
+        emit(
+            &mut out,
+            &format!("prefs/guard/default/{}", role_name(r)),
+            "prefs_default",
+            json!({"role": role_name(r), "gps_guard": true}),
+            None,
+            Some(json!({"text": hex(&text)})),
+            Some(
+                "as prefs/default, built with CONFIG_ZEPHCORE_GPS_GUARD (gps.fence and gps.guard)",
+            ),
+        );
+        for (label, t) in GUARD {
+            let (ok, text) = zc_prefs_json_guard(r, Some(t.as_bytes()));
+            emit(
+                &mut out,
+                &format!("prefs/guard/load/{}/{label}", role_name(r)),
+                "prefs_load",
+                json!({"role": role_name(r), "text": hex(t.as_bytes()), "gps_guard": true}),
+                None,
+                Some(json!({"load_ok": ok, "text": hex(&text)})),
+                Some(
+                    "as prefs/load, built with CONFIG_ZEPHCORE_GPS_GUARD (gps.fence and gps.guard)",
                 ),
             );
         }

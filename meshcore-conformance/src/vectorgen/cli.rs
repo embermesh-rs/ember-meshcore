@@ -8,7 +8,9 @@
 
 use super::{Sources, emit, hex};
 use crate::ffi::Oracle;
-use crate::ffi_p3::{CliNeighbour, DEFAULT_BOOTLOADER, zc_cli_session, zc_cli_session_ext};
+use crate::ffi_p3::{
+    CliNeighbour, DEFAULT_BOOTLOADER, zc_cli_session, zc_cli_session_ext, zc_cli_session_gps,
+};
 use serde_json::{Value, json};
 
 /// Suite description.
@@ -28,12 +30,168 @@ pub const SOURCES: Sources = Sources {
         "zephcore/helpers/RegionMap.cpp",
         "zephcore/helpers/ClientACL.cpp",
         "zephcore/helpers/battery_curve.c",
+        "zephcore/helpers/gps_guard.cpp",
+        "zephcore/helpers/gps_guard.h",
+        "zephcore/adapters/gps/ZephyrGPSManager.cpp",
+        "zephcore/helpers/boot_prefs.h",
     ],
     up_project: None,
     zc_project: Some(
         "ZephCore helpers/CommonCLI.cpp + RepeaterMesh members (extracted text) over oracle/cshim; board model XIAO nRF52840, no display / Wi-Fi / OTA / MeshTimeSync / GPS module; version 1.18.2-zephcore, build date 2026 Nov 24",
     ),
 };
+
+/// The build day the GPS guard sessions' guard starts its time window from (2026 Nov 24, the
+/// harness's build date; `MCX_GUARD_BUILD_EPOCH` in `oracle/src/cli_harness.cpp`).
+pub const GUARD_BUILD_EPOCH: u32 = 1_795_478_400;
+
+/// The GPS guard sessions: (label, receiver answered, steps). `#` steps drive the receiver side
+/// (`oracle/src/cli_harness.cpp`): `#fix <lat ndeg> <lon ndeg> <sats> <hdop x10> <gps time>`,
+/// `#nofix <sats>`, `#time <gps time>`, `#wait <ms>`, `#manual`.
+fn gps_sessions() -> Vec<(&'static str, bool, Vec<(&'static str, u32)>)> {
+    let local = |v: &[&'static str]| v.iter().map(|c| (*c, 0u32)).collect::<Vec<_>>();
+    let mut guard = local(&[
+        "gps guard",
+        "gps fence",
+        "gps ref",
+        "gps guard accept",
+        "set lat 47.5",
+        "set lon 19.05",
+        "gps ref",
+        "#fix 47500000000 19050000000 3 12 1800000001",
+        "gps guard",
+        "#fix 47500000000 19050000000 8 41 1800000001",
+        "gps guard",
+        "#fix 47500000000 19050000000 8 255 1800000001",
+        "#fix 100670000000 19050000000 8 12 1800000001",
+        "gps guard",
+        "#fix 47520000000 19050000000 8 12 1800000001",
+        "gps guard",
+        "#fix 0 0 8 12 1800000001",
+        "#nofix 2",
+        "gps guard",
+        "#time 1800000002",
+        "gps guard",
+        "#fix 47500000000 19050000000 8 12 1800000001",
+        "#fix 47500000000 19050000000 8 12 1800000001",
+        "gps guard",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800000002",
+        "gps guard",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 40 1800000003",
+        "#wait 1000",
+        "#fix 47500100000 19050000000 8 12 1800000004",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800000005",
+        "gps guard",
+        "#time 1800000004",
+        "gps guard",
+        "clock",
+        "#wait 1000",
+        "#fix 47500900000 19050000000 8 12 1800000006",
+        "gps guard",
+        "#wait 6000",
+        "gps guard",
+        "#time 1800000012",
+        "gps guard",
+        "gps fence 0",
+        "gps fence",
+        "#fix 47520000000 19050000000 8 12 1800000013",
+        "gps guard",
+        "gps fence 20000001",
+        "gps fence abc",
+        "gps fence -1",
+        "gps fence +5",
+        "gps fence ",
+        "gps fence 5 ",
+        "gps fence 4294967296",
+        "gps fence 007",
+        "gps fence",
+        "gps fence 20000000",
+        "gps fence",
+        "gps guard  on",
+        "gps guardx",
+        "gps guard bogus",
+        "gps fencex",
+        "gps ref x",
+        "gps guard off",
+        "gps guard",
+        "#fix 500000000 500000000 1 255 1800000100",
+        "gps guard on",
+        "gps guard",
+        "gps setloc",
+        "gps ref",
+        "set lat 47.5",
+    ]);
+    guard.extend([
+        ("gps guard", RTC - 10),
+        ("gps fence", RTC - 10),
+        ("gps ref", RTC - 10),
+        ("gps fence 1000", RTC - 10),
+        ("gps guard off", RTC - 10),
+    ]);
+    let alert = local(&[
+        "set lat 47.5",
+        "set lon 19.05",
+        "#fix 47500000000 19050000000 8 12 1800003600",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800003601",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800003602",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800003603",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800003604",
+        "#time 1800003604",
+        "gps guard",
+        "gps guard accept",
+        "#wait 1800000",
+        "#fix 47500000000 19050000000 8 12 1800003604",
+        "#time 1800003630",
+        "gps guard",
+        "#wait 1800000",
+        "#fix 47500000000 19050000000 8 12 1800003604",
+        "#time 1800003604",
+        "gps guard",
+        "#wait 6000",
+        "gps guard",
+        "gps guard accept",
+        "#fix 47500000000 19050000000 8 12 1800003610",
+        "gps guard accept",
+        "gps guard",
+        "clock",
+        "gps guard accept",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800003611",
+        "#time 1800003671",
+        "gps guard",
+        "#manual",
+        "#time 1800003671",
+        "gps guard",
+        "#wait 1000",
+        "#fix 47500000000 19050000000 8 12 1800003672",
+        "#time 1800001000",
+        "gps guard",
+    ]);
+    let nogps = local(&[
+        "gps guard",
+        "gps guard on",
+        "gps guard accept",
+        "gps guardx",
+        "gps fence",
+        "gps fence 5",
+        "gps fence x",
+        "gps ref",
+        "gps ref x",
+        "gps",
+    ]);
+    vec![
+        ("gps-guard", true, guard),
+        ("gps-guard-alert", true, alert),
+        ("gps-guard-no-receiver", false, nogps),
+    ]
+}
 
 /// Uptime of every session, ms.
 pub const UPTIME_MS: i64 = 3_723_456;
@@ -544,6 +702,31 @@ pub fn cases() -> Vec<Value> {
             Some(json!({"results": res})),
             Some(
                 "results[i] = {reply, console, prefs} (hex) and effects (text, harness-recorded callback calls) after steps[i]",
+            ),
+        );
+    }
+    // A board with a GPS and the GPS guard (a CONFIG_ZEPHCORE_GPS_GUARD build).
+    for (label, found, cmds) in gps_sessions() {
+        let res = zc_cli_session_gps(&id, &nb, UPTIME_MS, &cmds, found);
+        let steps: Vec<Value> = cmds
+            .iter()
+            .map(|(c, ts)| json!({"cmd": hex(c.as_bytes()), "sender_ts": ts}))
+            .collect();
+        emit(
+            &mut out,
+            &format!("cli/repeater/{label}"),
+            "cli_session",
+            json!({
+                "self_prv": hex(&id[..64]), "self_pub": hex(&id[64..]),
+                "uptime_ms": UPTIME_MS, "rtc": RTC,
+                "neighbours": nb.iter().map(|n| json!({"pub": hex(&n.pub_key), "advert_ts": n.advert_ts, "heard_ts": n.heard_ts, "snr": n.snr})).collect::<Vec<_>>(),
+                "gps": {"found": found, "guard_build_epoch": GUARD_BUILD_EPOCH, "fence_default_m": 1000},
+                "steps": steps,
+            }),
+            None,
+            Some(json!({"results": res})),
+            Some(
+                "as the other sessions, on a board with a GPS and a CONFIG_ZEPHCORE_GPS_GUARD build (prefs.json with gps.fence and gps.guard): input.gps.found = the receiver answered (isGPSDetected); the guard is built for input.gps.guard_build_epoch with a 1000 m default fence and set from the prefs at boot. A step whose cmd starts with `#` drives the receiver side instead of the CLI and replies what happened: `#fix <lat ndeg> <lon ndeg> <sats> <hdop x10> <gps time>` (REJECT/SETTLE/TRUSTED, `ignored` for 0,0; a trusted fix becomes the position `gps guard accept` reads), `#nofix <sats>`, `#time <gps time>` (taken: the RTC is set to it; refused), `#wait <ms>` (uptime), `#manual` (another source set the clock)",
             ),
         );
     }
