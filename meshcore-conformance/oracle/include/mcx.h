@@ -329,6 +329,7 @@ typedef struct mcx_mesh_policy {
   uint8_t zc_duty_pct;  /* zc: getDutyCyclePercent() */
   float up_airtime_budget_factor; /* up: getAirtimeBudgetFactor() */
   uint32_t duty_window_ms;        /* getDutyCycleWindowMs() */
+  uint32_t zc_lbt_ceiling_ms;     /* zc: getLbtCeilingMs() (cad.ceiling in ms; 0 = never) */
 } mcx_mesh_policy;
 typedef struct mcx_mesh_config {
   uint8_t self_prv_pub[96];
@@ -342,6 +343,8 @@ typedef struct mcx_mesh_config {
 #define MCX_RADIO_REFUSE 2    /* the next `value` startSendRaw() calls return false */
 #define MCX_RADIO_FAIL_NEXT 3 /* the next `value` transmits end without a completion */
 #define MCX_RADIO_WRITE_CAP 4 /* kiss: availableForWrite() */
+#define MCX_RADIO_LBT_SLOT 5  /* zc mesh: getLbtSlotMs() = value (0 = unknown, the default) */
+#define MCX_RADIO_RX_END 6    /* zc mesh: a reception ended: getRxEndSeq() += 1, getLastRxEndMillis() = value */
 
 #define MCX_SEND_ADVERT 0
 #define MCX_SEND_DATAGRAM 1
@@ -637,6 +640,19 @@ void mcx_fx_s2v(const uint8_t *k1, const uint8_t *ad_flat, const size_t *ad_lens
                 size_t p_len, uint8_t *v);
 void mcx_fx_cmac(const uint8_t *key, const uint8_t *msg, size_t len, uint8_t *mac);
 int mcx_fx_hw_aes(void);
+
+/* ---- ZephCore listen-before-talk slot model (mesh/LbtBackoff.h; see vectors/README.md, lbt.json) ---- */
+/* mesh::lbtBackoffSlots(est): the window in slots for a contention estimate. */
+uint32_t mcx_zc_lbt_slots(float est);
+/* mesh::lbtBackoffDelayMs(window_ms, slot_ms, rnd). */
+uint32_t mcx_zc_lbt_delay_ms(uint32_t window_ms, uint32_t slot_ms, uint32_t rnd);
+/* Dispatcher::formatLbtStatus(buf, cap) (function text extracted from src/Dispatcher.cpp at build time) over
+ * a dispatcher whose clock reads `now`, with lbt_busy_start / lbt_streak_max / lbt_refusals / lbt_forced set.
+ * The radio's formatLbtCounters writes radio_text (snprintf "%s"; NULL: returns 0). The buffer is `cap`
+ * bytes; out must hold max(cap, 1) bytes, and only the first `cap` bytes are written. Returns the function's
+ * result (the buffer holds that many characters and a NUL, unless the result is 0 or cap <= 0). */
+int mcx_zc_lbt_status(uint32_t now, uint32_t busy_start, uint32_t streak_max, uint8_t refusals, uint32_t forced,
+                      const char *radio_text, int cap, char *out);
 
 #ifdef __cplusplus
 }

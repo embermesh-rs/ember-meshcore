@@ -126,6 +126,8 @@ pub struct MeshPolicy {
     pub up_airtime_budget_factor: f32,
     /// duty window.
     pub duty_window_ms: u32,
+    /// zc `getLbtCeilingMs()` (0 = never).
+    pub zc_lbt_ceiling_ms: u32,
 }
 /// `mcx_mesh_config`.
 #[repr(C)]
@@ -223,6 +225,10 @@ pub const RADIO_REFUSE: i32 = 2;
 pub const RADIO_FAIL_NEXT: i32 = 3;
 /// KISS availableForWrite.
 pub const RADIO_WRITE_CAP: i32 = 4;
+/// zc mesh: `getLbtSlotMs()` = value.
+pub const RADIO_LBT_SLOT: i32 = 5;
+/// zc mesh: a reception ended; `getLastRxEndMillis()` = value.
+pub const RADIO_RX_END: i32 = 6;
 
 macro_rules! ext {
     ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {

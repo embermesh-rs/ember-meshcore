@@ -10,6 +10,7 @@ use super::{Sources, emit, hex};
 use crate::ffi::Oracle;
 use crate::ffi_p3::{
     CliNeighbour, DEFAULT_BOOTLOADER, zc_cli_session, zc_cli_session_ext, zc_cli_session_gps,
+    zc_cli_session_lbt,
 };
 use serde_json::{Value, json};
 
@@ -849,6 +850,88 @@ pub fn cases() -> Vec<Value> {
             Some(json!({"results": res})),
             Some(
                 "as the other sessions, with input.ext.bootloader = what the board's getBootloaderVersion returns (null: returns false); the other ext fields are zero/null. The shim's FICR DEVICEADDR[0] is 0xC0FFEE01",
+            ),
+        );
+    }
+    // ZephCore's listen-before-talk commands: `get txdelay` (contention estimate and window in slots, both
+    // set by the board), `get lbt.stats` (the text the dispatcher and radio produce, set by the board; local
+    // and remote), `get/set cad.ceiling`, and the commands that went away or exist only in LBT-logging builds.
+    let lbt_cmds: Vec<(&str, u32)> = vec![
+        ("get txdelay", 0),
+        ("get txdelay", RTC - 10),
+        ("set txdelay 5", 0),
+        ("get direct.txdelay", 0),
+        ("get rxdelay", 0),
+        ("get lbt.stats", 0),
+        ("get lbt.stats", RTC - 10),
+        ("get cad.ceiling", 0),
+        ("get cad.ceiling", RTC - 10),
+        ("set cad.ceiling 5", 0),
+        ("get cad.ceiling", 0),
+        ("set cad.ceiling 59", 0),
+        ("get cad.ceiling", 0),
+        ("set cad.ceiling 4", 0),
+        ("set cad.ceiling 60", 0),
+        ("set cad.ceiling 0", 0),
+        ("set cad.ceiling -1", 0),
+        ("set cad.ceiling 256", 0),
+        ("set cad.ceiling 15.5", 0),
+        ("set cad.ceiling abc", 0),
+        ("set cad.ceiling 12abc", 0),
+        ("set cad.ceiling  30", 0),
+        ("set cad.ceiling ", 0),
+        ("set cad.ceiling", 0),
+        ("get cad.ceiling", 0),
+        ("set cad.ceiling default", 0),
+        ("get cad.ceiling", 0),
+        ("set cad.ceiling DEFAULT", 0),
+        ("set cad.ceiling 20", RTC - 10),
+        ("get cad.ceiling", RTC - 10),
+        ("get backoff.multiplier", 0),
+        ("set backoff.multiplier 0.5", 0),
+        ("get lbt.cadsym", 0),
+        ("set lbt.cadsym 8", 0),
+        ("get cad.stats", 0),
+        ("clear stats", 0),
+    ];
+    let lbt_status = " clr:120 busy:30(20%) rx:25 err:1 gate:4 slot:12ms cad:4s";
+    let lbt_full = format!("streak:5000ms max:7000ms ref:4 ceil:1{lbt_status}");
+    // a status text longer than the 154 characters a remote reply can carry after "> "
+    let lbt_long = format!(
+        "streak:123456ms max:4294967295ms ref:255 ceil:4294967295 {}",
+        "x".repeat(150)
+    );
+    for (label, est, win, text) in [
+        ("lbt", 2.25f32, 14u32, Some(lbt_full.as_str())),
+        (
+            "lbt-cold",
+            -1.0,
+            10,
+            Some("streak:0ms max:0ms ref:0 ceil:0 lbt:none gate:0 slot:10ms"),
+        ),
+        ("lbt-long", 63.96, 64, Some(lbt_long.as_str())),
+        ("lbt-unavailable", 0.05, 0, None),
+    ] {
+        let res = zc_cli_session_lbt(&id, &nb, UPTIME_MS, &lbt_cmds, est, win, text);
+        let steps: Vec<Value> = lbt_cmds
+            .iter()
+            .map(|(c, ts)| json!({"cmd": hex(c.as_bytes()), "sender_ts": ts}))
+            .collect();
+        emit(
+            &mut out,
+            &format!("cli/repeater/{label}"),
+            "cli_session",
+            json!({
+                "self_prv": hex(&id[..64]), "self_pub": hex(&id[64..]),
+                "uptime_ms": UPTIME_MS, "rtc": RTC,
+                "neighbours": nb.iter().map(|n| json!({"pub": hex(&n.pub_key), "advert_ts": n.advert_ts, "heard_ts": n.heard_ts, "snr": n.snr})).collect::<Vec<_>>(),
+                "ext": {"dc_restarts": 0, "shutdown_reason": 0, "cad_text": Value::Null, "contention_est": est, "lbt_win": win, "lbt_text": text},
+                "steps": steps,
+            }),
+            None,
+            Some(json!({"results": res})),
+            Some(
+                "as the other sessions, with input.ext.contention_est and input.ext.lbt_win = what the node's getContentionEstimate and getLbtWindowSlots return (`get txdelay`) and input.ext.lbt_text = the text its formatLbtStats writes (`get lbt.stats`; null: it returns 0); the other ext fields are zero/null. The text is cut to the reply buffer as snprintf does, and Dispatcher::formatLbtStatus' length contract (at most cap - 1) holds",
             ),
         );
     }

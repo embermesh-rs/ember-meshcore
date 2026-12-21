@@ -17,7 +17,7 @@ sorted keys, one case per line): regenerating from the same oracle sources gives
 `--features oracle` needs no C++ toolchain; `meshcore-conformance/tests/vectors.rs` checks the committed files'
 structure. The observer suite lives in `vectors/observer/` (see its section below).
 
-Independent cross-check (Python, hashlib, openssl CLI, RFC 8032 reference arithmetic; no C++/Rust):
+Independent cross-check (Python, hashlib, openssl CLI, RFC 8032 reference arithmetic, the LBT slot functions of `lbt.json`; no C++/Rust):
 `python3 -I meshcore-conformance/tools/crosscheck.py`. It re-derives sha256, HMAC, AES-128-ECB, encryptThenMAC,
 Ed25519 keys/signatures (scalars < 2^255), advert messages, packet wire bytes and packet hashes
 (including the upstream-vs-ZephCore TRACE difference) and passes on the committed files.
@@ -224,23 +224,37 @@ reject paths. Findings recorded as pairs: empty plaintext `encryptThenMAC` (upst
 0); `decrypt` of a non-16-multiple length (ZephCore refuses; upstream reads past the input: `"oob_read"`,
 no value). The generator asserts that ZephCore releases every PSA key it imports.
 
-### `scenario.json` (54 cases = 27 scenarios x 2 oracles)
+### `scenario.json` (68 cases = 27 scenarios x 2 oracles, plus 14 ZephCore-only scenarios)
 Each scenario is one event trace replayed into the real upstream `Mesh`/`Dispatcher` (+ StaticPoolPacketManager(32),
 SimpleMeshTables) and into the real ZephCore ones (+ ContentionTracker, its static 32-packet pool). Upstream and
 ZephCore policies differ by design, so every scenario is a pair; compare a Rust Mesh in upstream policy to
 `@upstream`, in ZephCore policy to `@zephcore`. Scenarios: advert flood relay (default and adaptive delay,
-no-forward, high score), dedup (direct + relayed copies, reactive backoff), own/forged advert, originated
+no-forward, high score), dedup (direct + relayed copies; dupes heard while a forward is pending are counted, not delayed), own/forged advert, originated
 advert in all four routes, direct forward (and adaptive), TXT to the node, path return (accepted / refused),
 flood ACK, direct ACK with multi-acks, TRACE forward / end / originate, group + anon, control + raw,
 malformed frames, duty cycle (and ZephCore's admin exemption), channel busy (and CAD timeout), LBT
 refusal, TX timeout, pool exhaustion.
 
+The last 14 (ids 27 to 40) are **ZephCore only** (`oracle: "zephcore"`, ids without an `@zephcore` suffix):
+they script the radio's reception end and slot width, which upstream has no counterpart for, and cover
+ZephCore's listen-before-talk (LBT) slot model (1.18.3 and later, as pinned): retry counted from the
+reception end (`lbt-rx-end-retry`, `lbt-rx-end-stale`), `cad.ceiling` (`lbt-ceiling`, `lbt-ceiling-off`,
+`lbt-ceiling-rx-holds`), a refused packet kept at the front of its priority (`lbt-requeue-front`), the
+10 s stuck-radio recovery (`lbt-rx-stuck-recovery`, `lbt-rx-stuck-rx-end-resets`), forward delay with the
+lag since the reception end (`forward-lag`, `forward-lag-limits`), the window growing with the contention
+estimate (`lbt-window-grows`, `lbt-window-cap`) and the duty budget's carried remainder
+(`duty-cycle-fraction`, `duty-cycle-fraction-7`). All of them set `radio.lbt_slot_ms` (12 ms; 20 ms in the
+two stuck-radio ones). In the older scenarios it is absent, which means 0: the slot is unknown and the
+dispatcher uses its 10 ms fallback slot.
+
 #### Trace format (`input`)
 ```
 { "node":     {"prv": hex64, "pub": hex32},
   "policy":   {"forward": bool, "extra_acks": u8, "path_accept": bool, "zc_adaptive_delays": bool,
-               "zc_duty_pct": u8, "up_airtime_budget_factor": f32, "duty_window_ms": u32},
-  "radio":    {"airtime_base_ms": u32, "airtime_per_byte_ms": u32},
+               "zc_duty_pct": u8, "up_airtime_budget_factor": f32, "duty_window_ms": u32,
+               "zc_lbt_ceiling_ms": u32},          // optional, absent = 0 (no ceiling)
+  "radio":    {"airtime_base_ms": u32, "airtime_per_byte_ms": u32,
+               "lbt_slot_ms": u32},                // optional, absent = 0 (unknown)
   "peers":    [hex32 pub, ...],                  // the node's contacts, index = peer number
   "channels": [{"hash": u8, "secret": hex32}],   // the node's group channels
   "rng": hex, "rtc_base": u32, "t_start": u32, "t_end": u32,
@@ -248,14 +262,16 @@ refusal, TX timeout, pool exhaustion.
             | {"t": ms, "ev": "busy", "on": bool}
             | {"t": ms, "ev": "refuse_tx", "count": n}
             | {"t": ms, "ev": "fail_tx", "count": n}
+            | {"t": ms, "ev": "rx_end", "at": ms}      // ZephCore only
             | {"t": ms, "ev": "send", kind, route, path_hash_size, path_len, path, rpath_len, rpath,
                codes:[u16,u16], a0, a1, a2, delay_ms, data} ] }
 ```
 Policy hooks: `allowPacketForward() = forward`, `getExtraAckTransmitCount() = extra_acks`,
 `onPeerPathRecv() returns path_accept`; upstream `getAirtimeBudgetFactor() = up_airtime_budget_factor`,
 ZephCore `getDutyCyclePercent() = zc_duty_pct`; both `getDutyCycleWindowMs() = duty_window_ms`; ZephCore
-`get(Direct)RetransmitDelay = computeAdaptive{Flood,Direct}Delay` when `zc_adaptive_delays`, else the
-`Mesh` defaults. Everything else is the class default (`filterRecvFloodPacket` false, no initial flood
+`get(Direct)RetransmitDelay = computeForwardDelay()` (one LBT slot draw, less the lag since the reception end)
+when `zc_adaptive_delays` (a name from before ZephCore 1.18.3), else the `Mesh` defaults; ZephCore
+`getLbtCeilingMs() = zc_lbt_ceiling_ms`. Everything else is the class default (`filterRecvFloodPacket` false, no initial flood
 jitter, upstream CAD retry `nextInt(1,4)*120`, ...).
 Lookups: `searchPeersByHash(h)` = the peers whose `pub[0] == h` (table order, max 4);
 `getPeerSharedSecret` = the node's ECDH with that peer; `searchChannelsByHash` = channels with that hash.
@@ -272,7 +288,11 @@ path_hash_size)`, 1 `sendDirect(path, path_len, delay)` (TRACE: `path_len` raw b
    a. set the clock to `t`; then the radio's completion check: if a transmit is in flight and
       `t >= tx_start + airtime(len)`, it ends — with a completion latch, unless it was marked failing;
    b. apply this millisecond's events in file order (`rx` appends to the radio's RX FIFO; `busy` sets
-      `isReceiving()`; `refuse_tx` makes the next n `startSendRaw` return false; `fail_tx` makes the next n
+      `isReceiving()`; `refuse_tx` makes the next n `startSendRaw` return false (for ZephCore this is the driver's LBT CAD
+      refusing: `startSendRawNoLbt` is never refused and does not consume the count); `rx_end` (ZephCore) ends a
+      reception: `getRxEndSeq()` goes up by 1 and `getLastRxEndMillis()` returns `at` (0 = no stamp); a `rx`
+      frame does not move either, only `rx_end` does, and the trace puts it before the `rx` of the same
+      millisecond when the frame should see the stamp; `fail_tx` makes the next n
       transmits end without completion; `send` runs the role call);
    c. call `loop()` once (`Mesh::poll` in the Rust design); ZephCore only: then, if
       `msUntilNextMaintenance() == 0`, call `maintenanceLoop()` (logged as `maintenance`).
@@ -280,14 +300,17 @@ path_hash_size)`, 1 `sendDirect(path, path_len, delay)` (TRACE: `path_len` raw b
    and sets `getLastSNR/RSSI` and the score `packetScore` returns; `isSendComplete()` is one-shot (consumes
    the latch); `isTxActive()` = in flight; `isInRecvMode()` = not in flight; `onSendFinished()` ends the
    transmit; ZephCore `recoverRxState()` clears `busy` (logged `recover_rx`); `isRadioReady()` true; noise
-   floor / CAD / AGC hooks are no-ops.
+   floor / CAD / AGC hooks are no-ops; ZephCore `getLbtSlotMs() = radio.lbt_slot_ms`, `getRxEndSeq()` and
+   `getLastRxEndMillis()` as the `rx_end` events leave them (0 and 0 before the first),
+   `startSendRawNoLbt(frame)` starts the transmit like `startSendRaw` and is logged `tx_nolbt` (same payload
+   field `bytes`).
 4. RNG: `random(dest, n)` takes the next n bytes of `rng` (all scenarios stay within it: `final.rng_exhausted`
    is false). RTC: `getCurrentTime() = rtc_base + clock / 1000`.
 5. Compare: the `out` list exactly (order and `t`), then `final`. Output events (`{"t", "ev", ...}`): `tx`/`tx_refused`
    (bytes passed to `startSendRaw`), `log_rx`/`log_tx`/`log_tx_fail` (len), `advert` (pub, ts, app_data), `ack` (crc),
    `peer_data` (type, peer, data), `peer_path` (peer, path_len, path, extra_type, extra), `anon_data` (sender, data),
    `group_data` (type, channel, data), `trace` (tag, auth, flags, snrs, hashes), `control`/`raw` (payload),
-   `send` (kind, created), ZephCore only `wake_req` (delay given to the TX-queued callback), `maintenance`,
+   `send` (kind, created), ZephCore only `tx_nolbt` (bytes), `wake_req` (delay given to the TX-queued callback), `maintenance`,
    `recover_rx`. `final`: dispatcher counters, `total_air_ms` (upstream: wall time of each TX; ZephCore: computed
    airtime), `rx_air_ms`, `tx_budget_ms`, `err_flags`, pool `free_packets`/`queued_outbound`, `rng_consumed`,
    `flood_dups`/`direct_dups`, `rx_pending`. Data fields hold the padded decrypted block as the C++ passes it.
@@ -386,7 +409,7 @@ defaults (`RepeaterMesh`, `RoomServerMesh`, `main_companion.cpp`) are **transcri
   `int32_t` field truncates to 0, in range, so the vector saves `fence:0`; a 32-bit `long`
   saturates at 2147483647, out of range, so the ARM target reads -1.
 
-### `cli.json` (22 sessions, 683 commands)
+### `cli.json` (26 sessions, 827 commands)
 ZephCore repeater CLI: the real `helpers/CommonCLI.cpp` plus `RepeaterMesh::handleCommand`,
 `handleRegionLoadLine`, `startRegionsLoad`, `onDefaultRegionChanged`, `formatNeighborsReply`,
 `removeNeighbor` (text extracted from `app/RepeaterMesh.cpp` at build time) through
@@ -417,6 +440,56 @@ guard's build epoch is 1795478400 (the build date). A step whose `cmd` starts wi
 receiver side and replies what happened: `#fix <lat ndeg> <lon ndeg> <sats> <hdop x10> <gps time>`
 (`REJECT`, `SETTLE`, `TRUSTED`, `ignored`), `#nofix <sats>`, `#time <gps time>` (`taken`, `refused`),
 `#wait <ms>` (uptime) and `#manual` (`time_sync_report` from another source: `clockSetManually`).
+
+Listen-before-talk sessions (`cli/repeater/lbt`, `lbt-cold`, `lbt-long`, `lbt-unavailable`): the same 36
+commands each, on a board whose state is `input.ext.contention_est` (what `getContentionEstimate()` returns),
+`input.ext.lbt_win` (`getLbtWindowSlots()`) and `input.ext.lbt_text` (what `formatLbtStats()` writes; null:
+it returns 0, so `get lbt.stats` replies `not available`). Every other session has `contention_est` 0.0,
+`lbt_win` 0 and no text (the fields are absent from their `ext`). The commands: `get txdelay` (`> slots
+(est=%.1f win=%u)`: the estimate is rounded by printf, 2.25 gives `2.2`, 63.96 gives `64.0`, -1.0 gives
+`-1.0`), the deprecated `set txdelay`, `get lbt.stats` (local, and as a remote admin: the text is cut to the
+remote reply buffer, 154 characters after the `> `; `lbt-long` has a 207-character text), `get/set
+cad.ceiling` (5 to 59 or `default`; the range, non-numbers, fractions, a double space, `DEFAULT` and a
+missing argument are refused or unknown) and the commands that no longer exist in a release build
+(`backoff.multiplier`, `lbt.cadsym`: `??: ...` and `unknown config: ...`). `lbt_text` is an input of the
+harness (the board's `formatLbtStats` returns it as `Dispatcher::formatLbtStatus` would: the length
+written, at most `cap - 1`); the real formatter is covered by `lbt.json`.
+
+### `lbt.json` (1849 cases: 382 `lbt_slots`, 1236 `lbt_delay`, 231 `lbt_status`; zephcore only)
+ZephCore's listen-before-talk slot model, one function per kind.
+`lbtBackoffSlots` and `lbtBackoffDelayMs` are `include/mesh/LbtBackoff.h`, compiled in place (it has no
+Zephyr dependency). `Dispatcher::formatLbtStatus` is `src/Dispatcher.cpp`: build.rs extracts the function
+text, as for the airtime function, and compiles it over a stand-in `Dispatcher` (the clock and the four LBT
+counters it reads) and `Radio` (`oracle/src/lbt_harness.cpp`); the build fails if the function disappears.
+Nothing is transcribed.
+* `lbt_slots`: `{est_bits, est}` -> `{slots}`. `est_bits` is the IEEE-754 bit pattern of the `float` (the
+  input to use: JSON cannot carry NaN or infinity; `est` is the same value as a number, or `"nan"`,
+  `"inf"`, `"-inf"`). The grid: NaN (two signs and a payload), minus infinity, negatives, -0.0, 0.0, the
+  smallest denormal and normal, fractions, the 10-slot floor (`2 * est + 2` reaches 10 at est 4), 31.5
+  (65 slots, clamped), 64 and above (the cap) up to `FLT_MAX` and infinity, one representable step either
+  side of 4, 31.5 and 64, a sweep 0 to 70 in quarters, and 60 fixed-seed values below 70.
+* `lbt_delay`: `{window_ms, slot_ms, rnd}` (u32) -> `{ms}` (u32). Windows 0, 1, 2, 3, 10, 19, 20, 99, 100, 120,
+  640, 1000 and 4294967295 against slots 0 (the 10 ms fallback), 1, 2, 3, 7, 10, 12, 35, 64, 100, 641 and
+  4294967295 (the product wraps), each with `rnd` 0, 1, `n-1`, `n`, `n+1` (`n` the slot count the function
+  computes, at least 2), 4294967295 and one fixed-seed value; the windows the dispatcher passes
+  (`slot * 10/11/20/64`, with slots from 6 to 134 ms); and four large `rnd` values. The dispatcher's own
+  draw is `nextInt(0, 0xFFFFFFFF)`, which is `x % 0xFFFFFFFF` and never 0xFFFFFFFF, but the function takes
+  any value.
+* `lbt_status`: `{now, busy_start, streak_max, refusals, forced, radio, cap}` -> `{ret, text}`. `now` is the
+  clock; `busy_start` (`lbt_busy_start`, 0 = no streak), `streak_max`, `refusals` (u8) and `forced` are the
+  dispatcher's counters; `radio` is the text the radio's `formatLbtCounters` writes (hex, an input: null means
+  it returns 0, as the base `Radio` does); `cap` is the buffer size (negative, 0, and every size around the
+  lengths of the parts, and 154 to 161, the remote reply budgets). `ret` is the function's return value and
+  `text` (hex) the buffer up to its NUL (empty when `ret` is 0). The text is `streak:<now - busy_start>ms
+  max:<the larger of that and streak_max>ms ref:<refusals> ceil:<forced>`, then the radio part; the return
+  value is the length written, at most `cap - 1` (`snprintf` reports the untruncated length, the function
+  clamps it); `cap <= 0` returns 0 and writes nothing. States: idle, a streak above, below and equal to the
+  longest, only a longest, saturated counters, a wrapped clock (`busy_start` after `now`: the unsigned
+  difference), a zero-length streak, and 24 fixed-seed ones. Radio texts: none, empty, a normal counters
+  line, 4294967295 in every counter, `lbt:none`, and 300 characters. A harness check fails the generator if the
+  function writes past `cap`.
+Independent confirmation: `meshcore-conformance/tools/crosscheck.py` recomputes the three functions in Python
+from their definition (float32 by `struct`), without the C++ oracle.
 
 ### `chat.json` (32 cases, upstream)
 `channel_psk`: `{psk}` (the C string given to `BaseChatMesh::addChannel`, hex) -> `{decoded_len, decoded,

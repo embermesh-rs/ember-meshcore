@@ -333,6 +333,57 @@ for c in load("crypto_v2_flux")["cases"]:
         r = fx_open(H(i["secret"]), H(i["ctx"]), H(i["envelope"]))
         check("fx_open", e["ok"] == (r is not None) and (r is None or e["plaintext"] == r.hex()), c["id"])
 
+# ---- ZephCore LBT slot model (lbt.json): re-derived from the definitions in include/mesh/LbtBackoff.h ----
+# float32 values come from the bit pattern with struct; the status text is rebuilt from its format string and
+# snprintf's truncation rules. The radio part of a status line is an input of the case.
+import struct
+
+M32 = 0xFFFFFFFF
+
+
+def lbt_slots(bits):
+    est = struct.unpack("<f", struct.pack("<I", bits))[0]
+    if not est > 0.0:  # false for NaN, zero and negatives
+        return 10
+    if est >= 64.0:
+        return 64
+    two = struct.unpack("<f", struct.pack("<f", 2.0 * est))[0]  # exact: a power-of-two scale
+    return min(max(int(two) + 2, 10), 64)
+
+
+def lbt_delay(window, slot, rnd):
+    if slot == 0:
+        slot = 10
+    slots = max(2, window // slot)
+    return (slot * (1 + rnd % slots)) & M32
+
+
+def lbt_status(i):
+    now, bs, mx_in, ref, forced, cap = i["now"], i["busy_start"], i["streak_max"], i["refusals"], i["forced"], i["cap"]
+    if cap <= 0:
+        return 0, b""
+    streak = (now - bs) & M32 if bs else 0
+    mx = streak if streak > mx_in else mx_in
+    head = ("streak:%dms max:%dms ref:%d ceil:%d" % (streak, mx, ref, forced)).encode()
+    radio = H(i["radio"]) if i["radio"] is not None else b""
+    out = head[: cap - 1]
+    n = len(head)
+    if n < cap:
+        out += radio[: cap - n - 1]
+        n += len(radio)
+    return (n if n < cap else cap - 1), out
+
+
+for c in load("lbt")["cases"]:
+    k, i, e = c["kind"], c["input"], c["expect"]
+    if k == "lbt_slots":
+        check("lbt_slots", e["slots"] == lbt_slots(i["est_bits"]), c["id"])
+    elif k == "lbt_delay":
+        check("lbt_delay", e["ms"] == lbt_delay(i["window_ms"], i["slot_ms"], i["rnd"]), c["id"])
+    elif k == "lbt_status":
+        ret, text = lbt_status(i)
+        check("lbt_status", (e["ret"], e["text"]) == (ret, text.hex()), c["id"])
+
 print("checked:", checked)
 print("FAILED" if fails else "OK", fails)
 sys.exit(1 if fails else 0)

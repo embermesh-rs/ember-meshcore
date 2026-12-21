@@ -32,6 +32,7 @@ const P1_SUITES: [&str; 4] = ["packet", "identity", "crypto", "airtime"];
 const P2_SUITES: [&str; 5] = ["config", "framing", "helpers", "crypto_zc", "scenario"];
 const P3_SUITES: [&str; 4] = ["prefs", "cli", "chat", "companion"];
 const P11_SUITES: [&str; 1] = ["bridge"];
+const LBT_SUITES: [&str; 1] = ["lbt"];
 
 #[test]
 fn vector_files_are_well_formed() {
@@ -40,6 +41,7 @@ fn vector_files_are_well_formed() {
         .chain(P2_SUITES)
         .chain(P3_SUITES)
         .chain(P11_SUITES)
+        .chain(LBT_SUITES)
     {
         let doc = load(&format!("{suite}.json"));
         assert_eq!(doc["format"], 1, "{suite}: format");
@@ -146,4 +148,102 @@ fn scenario_traces_are_replayable() {
             "{id}: rng ran out"
         );
     }
+}
+
+#[test]
+fn lbt_vectors_hold_their_invariants() {
+    // Properties of the slot model that hold for every case, whatever the oracle printed: a sanity net
+    // for the committed file (the values themselves are checked by `gen-vectors --check` and crosscheck.py,
+    // and replayed against the Rust dispatcher by `em-conformance`).
+    let doc = load("lbt.json");
+    let (mut slots, mut delays, mut statuses) = (0, 0, 0);
+    let mut seen_nan = false;
+    let mut seen_truncated = false;
+    for c in doc["cases"].as_array().unwrap() {
+        let id = c["id"].as_str().unwrap();
+        assert_eq!(c["oracle"], "zephcore", "{id}");
+        let (i, e) = (&c["input"], &c["expect"]);
+        match c["kind"].as_str().unwrap() {
+            "lbt_slots" => {
+                slots += 1;
+                let est = f32::from_bits(i["est_bits"].as_u64().unwrap() as u32);
+                seen_nan |= est.is_nan();
+                let n = e["slots"].as_u64().unwrap();
+                assert!((10..=64).contains(&n), "{id}: {n} slots");
+                if est.is_nan() || est <= 0.0 {
+                    assert_eq!(n, 10, "{id}: not a positive number");
+                }
+                if est >= 64.0 {
+                    assert_eq!(n, 64, "{id}: at or over the cap");
+                }
+            }
+            "lbt_delay" => {
+                delays += 1;
+                let (w, s, ms) = (
+                    i["window_ms"].as_u64().unwrap(),
+                    i["slot_ms"].as_u64().unwrap(),
+                    e["ms"].as_u64().unwrap(),
+                );
+                let s = if s == 0 { 10 } else { s };
+                let n = (w / s).max(2);
+                // The product wraps in 32 bits only for slot widths this large.
+                if s * n < (1 << 32) {
+                    assert!(ms % s == 0 && (s..=s * n).contains(&ms), "{id}: {ms} ms");
+                }
+            }
+            "lbt_status" => {
+                statuses += 1;
+                let cap = i["cap"].as_i64().unwrap();
+                let ret = e["ret"].as_i64().unwrap();
+                let text = e["text"].as_str().unwrap();
+                assert!(text.len() % 2 == 0);
+                let len = (text.len() / 2) as i64;
+                if cap <= 0 {
+                    assert_eq!((ret, len), (0, 0), "{id}: no buffer");
+                } else {
+                    assert!(ret >= 0 && ret < cap, "{id}: ret {ret} for cap {cap}");
+                    seen_truncated |= len < ret || ret == cap - 1;
+                    assert!(len <= ret, "{id}: text longer than the return value");
+                    let want: String = "streak:".bytes().map(|b| format!("{b:02x}")).collect();
+                    let n = text.len().min(want.len());
+                    assert_eq!(text[..n], want[..n], "{id}");
+                }
+            }
+            k => panic!("{id}: unexpected kind {k}"),
+        }
+    }
+    assert_eq!(
+        slots + delays + statuses,
+        doc["case_count"].as_u64().unwrap()
+    );
+    assert!(slots > 300 && delays > 1000 && statuses > 200);
+    assert!(
+        seen_nan && seen_truncated,
+        "grid lost its NaN or truncation cases"
+    );
+}
+
+#[test]
+fn lbt_scenarios_are_zephcore_only_and_leave_older_traces_alone() {
+    // The scenarios that script the reception end and slot width exist for ZephCore alone, and the new
+    // trace fields appear only in them: every earlier trace keeps its exact shape.
+    let doc = load("scenario.json");
+    let mut lbt = 0;
+    for c in doc["cases"].as_array().unwrap() {
+        let id = c["id"].as_str().unwrap();
+        let i = &c["input"];
+        let has_new = i["radio"].get("lbt_slot_ms").is_some()
+            || i["policy"].get("zc_lbt_ceiling_ms").is_some()
+            || i["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["ev"] == "rx_end");
+        if has_new {
+            lbt += 1;
+            assert_eq!(c["oracle"], "zephcore", "{id}");
+            assert!(i["radio"]["lbt_slot_ms"].as_u64().unwrap() > 0, "{id}");
+        }
+    }
+    assert_eq!(lbt, 14);
 }

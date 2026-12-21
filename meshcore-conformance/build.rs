@@ -853,6 +853,24 @@ mod oracle {
         b.file(oracle.join("src/zc_frame.cpp"));
         b.compile("mcx_zc_frame");
 
+        // ---- ZephCore LBT slot model: include/mesh/LbtBackoff.h in place, plus the text of
+        // Dispatcher::formatLbtStatus extracted from src/Dispatcher.cpp ----
+        let disp_cpp = fs::read_to_string(zcp.join("src/Dispatcher.cpp")).unwrap();
+        fs::write(
+            out.join("zc_lbt_status.inc"),
+            extract(
+                &disp_cpp,
+                "int Dispatcher::formatLbtStatus(char* buf, int cap) {",
+            ),
+        )
+        .unwrap();
+        let mut b = cc::Build::new();
+        common(&mut b);
+        b.include(&out).include(zcp.join("include"));
+        rename(&mut b, "zl");
+        b.file(oracle.join("src/lbt_harness.cpp"));
+        b.compile("mcx_lbt");
+
         // ---- ZephCore airtime ----
         let mut b = cc::Build::new();
         common(&mut b);

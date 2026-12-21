@@ -18,6 +18,7 @@ pub mod framing;
 pub mod helpers;
 pub mod identity;
 pub mod kiss;
+pub mod lbt;
 pub mod observer;
 pub mod packet;
 pub mod prefs;
@@ -359,6 +360,10 @@ pub fn generate_all(meta: &Meta) -> Vec<(&'static str, String)> {
         (
             "cli.json",
             meta.render_with("cli", cli::DESCRIPTION, &cli::cases(), &cli::SOURCES),
+        ),
+        (
+            "lbt.json",
+            meta.render_with("lbt", lbt::DESCRIPTION, &lbt::cases(), &lbt::SOURCES),
         ),
         (
             "chat.json",
