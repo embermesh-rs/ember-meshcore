@@ -241,6 +241,7 @@ pub struct ForwardLimits {
     /// Pool slots forwards never take. A frame is received into a slot before anyone knows
     /// whether it is for this node, so the reserve must cover that slot as well as the replies.
     /// A forward that finds no slot outside the reserve is dropped and sets [`ERR_EVENT_FULL`].
+    /// [`crate::mesh`] forwards a copy heard later, unless this node has read the packet itself.
     pub reserve: u8,
 }
 
@@ -1421,6 +1422,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             };
             let e = self.inbound.remove(i);
             self.rx.clone_from(self.pool.get(&e.h));
+            self.pool.release_inbound(&e.h);
             self.dispatch_rx(h, env, e.h);
         }
     }
