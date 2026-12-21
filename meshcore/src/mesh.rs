@@ -1340,25 +1340,25 @@ fn on_recv_packet<H: MeshHandler>(
                 if h.on_ack_recv(ctx, pkt, read_u32(&pkt.payload)) {
                     pkt.mark_do_not_retransmit();
                 }
-                return route_recv(h, ctx, pkt);
+                return route_recv(h, ctx, pkt, false);
             }
         }
         PAYLOAD_TYPE_PATH | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_TXT_MSG => {
             if pl > 2 + CIPHER_MAC_SIZE && first_sighting(h, ctx, pkt) {
                 recv_peer_datagram(h, ctx, pkt);
-                return route_recv(h, ctx, pkt);
+                return route_recv(h, ctx, pkt, false);
             }
         }
         PAYLOAD_TYPE_ANON_REQ => {
             if pl > 1 + PUB_KEY_SIZE + 2 && first_sighting(h, ctx, pkt) {
                 recv_anon(h, ctx, pkt);
-                return route_recv(h, ctx, pkt);
+                return route_recv(h, ctx, pkt, false);
             }
         }
         PAYLOAD_TYPE_GRP_DATA | PAYLOAD_TYPE_GRP_TXT => {
             if pl > 1 + 2 && first_sighting(h, ctx, pkt) {
-                recv_group(h, ctx, pkt);
-                return route_recv(h, ctx, pkt);
+                let taken = recv_group(h, ctx, pkt);
+                return route_recv(h, ctx, pkt, taken);
             }
         }
         PAYLOAD_TYPE_ADVERT => {
@@ -1369,7 +1369,7 @@ fn on_recv_packet<H: MeshHandler>(
                 && first_sighting(h, ctx, pkt)
                 && recv_advert(h, ctx, pkt)
             {
-                return route_recv(h, ctx, pkt);
+                return route_recv(h, ctx, pkt, true);
             }
         }
         PAYLOAD_TYPE_RAW_CUSTOM => {
@@ -1432,6 +1432,10 @@ fn route_trace<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packe
         && trace_visits_ok(ctx, &pkt.payload[9..pl], 1usize << path_sz)
         && !ctx.tables.was_seen(pkt)
     {
+        if ctx.pool.forward_room() == 0 {
+            refuse_forward(h, ctx, pkt);
+            return RecvAction::Release;
+        }
         ctx.tables.mark_seen(pkt);
         pkt.path[usize::from(pkt.path_len)] = pkt.snr_q4 as u8; // SNR, not a hash
         pkt.path_len += 1;
@@ -1486,6 +1490,10 @@ fn route_direct<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Pack
             return RecvAction::Release;
         }
         if !ctx.tables.was_seen(pkt) {
+            if ctx.pool.forward_room() == 0 {
+                refuse_forward(h, ctx, pkt);
+                return RecvAction::Release;
+            }
             ctx.tables.mark_seen(pkt);
             remove_self_from_path(pkt);
             return RecvAction::Retransmit {
@@ -1509,7 +1517,14 @@ fn remove_self_from_path(pkt: &mut Packet) {
 }
 
 /// `routeRecvPacket`: append this node's hash and retransmit a flood if allowed.
-fn route_recv<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet) -> RecvAction {
+///
+/// `taken`: this node has handed the packet to its own application, so it must not see it again.
+fn route_recv<H: MeshHandler>(
+    h: &mut H,
+    ctx: &mut MeshCtx<'_>,
+    pkt: &mut Packet,
+    taken: bool,
+) -> RecvAction {
     let n = pkt.path_hash_count();
     let hs = usize::from(pkt.path_hash_size());
     let next = (usize::from(n) + 1) * hs;
@@ -1517,8 +1532,20 @@ fn route_recv<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet
         && !pkt.is_marked_do_not_retransmit()
         && next <= MAX_PATH_SIZE
         && n < PATH_COUNT_MASK
-        && h.allow_packet_forward(ctx, pkt)
     {
+        // Before the handler's rules: some of them count what they let through, and a copy heard
+        // later is to meet them as the first one would have.
+        if ctx.pool.forward_room() == 0 {
+            refuse_forward(h, ctx, pkt);
+            if !taken {
+                // As if it had met a full pool and never been read: a later copy may still go.
+                ctx.tables.clear(pkt);
+            }
+            return RecvAction::Release;
+        }
+        if !h.allow_packet_forward(ctx, pkt) {
+            return RecvAction::Release;
+        }
         ctx.self_id
             .identity()
             .copy_hash_to(&mut pkt.path[next - hs..next]);
@@ -1592,6 +1619,7 @@ fn route_direct_acks<H: MeshHandler>(
         refuse_forward(h, ctx, pkt);
     }
     let Some(room_for_extra) = room.checked_sub(1) else {
+        ctx.tables.clear(pkt); // not one was sent: a later copy may still go
         return;
     };
     extra = extra.min(u8::try_from(room_for_extra).unwrap_or(u8::MAX));
@@ -1747,7 +1775,8 @@ fn recv_anon<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet)
     pkt.mark_do_not_retransmit();
 }
 
-fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
+/// Hands a channel packet to the handler; false if it is on no channel of this node.
+fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) -> bool {
     let ty = pkt.payload_type();
     let pl = usize::from(pkt.payload_len);
     let mut channels = Vec::<GroupChannel, MAX_HASH_MATCHES>::new();
@@ -1756,7 +1785,7 @@ fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
     let mut ad_parts: [&[u8]; AD_MAX_PARTS] = [&[]; AD_MAX_PARTS];
     // The dispatcher checked the length; a short payload is ignored, never a panic.
     let Some((head, ct)) = pkt.payload[..pl].split_at_checked(AdLayout::Group.header_len()) else {
-        return;
+        return false;
     };
     let ad = payload_ad(AdLayout::Group, &ty_ad, head, &mut ad_parts);
     for ch in &channels {
@@ -1770,8 +1799,9 @@ fn recv_group<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
         }
         envelope::commit(&mut key, &opened);
         h.on_group_data_recv(ctx, pkt, ty, ch, &data[..opened.len]);
-        break;
+        return true;
     }
+    false
 }
 
 /// Verifies an advert's signature and reports it; false if forged.
@@ -2620,6 +2650,59 @@ mod tests {
         a.rx(&frame(dh, 2, &[a.hash(), x], &[4, 3, 2, 1]));
         assert_eq!(a.h.failed.len(), 1);
         assert_eq!(a.flush_tx(1000), vec![frame(dh, 1, &[x], &[4, 3, 2, 1])]);
+    }
+
+    /// A packet not repeated for want of a slot is repeated when a copy is heard after there is
+    /// one again, as after a full pool. One this node has read itself is not read twice.
+    #[test]
+    fn a_copy_of_a_refused_forward_is_forwarded_once_there_is_room() {
+        let (mut a, _, _) = nodes();
+        let x = other(&[a.hash()]);
+        let body = [0x55, 0x66, 1, 2, 3, 4, 5];
+        let mut ch = vec![0x77];
+        let mut ct = [0u8; 64];
+        let n = encrypt_then_mac(&[7; 32], &mut ct, b"hello");
+        ch.extend_from_slice(&ct[..n]);
+        let trace = [1, 0, 0, 0, 0, 0, 0, 0, 0, a.hash(), x];
+        let flood = |ty, body: &[u8]| frame(hdr(ty, ROUTE_TYPE_FLOOD), 0, &[], body);
+        let direct = |ty, body: &[u8]| frame(hdr(ty, ROUTE_TYPE_DIRECT), 2, &[a.hash(), x], body);
+        // Frame, whether a later copy is repeated.
+        let cases = [
+            (flood(PAYLOAD_TYPE_TXT_MSG, &body), true),
+            (flood(PAYLOAD_TYPE_GRP_TXT, &body), true),
+            (flood(PAYLOAD_TYPE_GRP_TXT, &ch), false),
+            (flood(PAYLOAD_TYPE_ACK, &[4, 3, 2, 1]), true),
+            (direct(PAYLOAD_TYPE_TXT_MSG, &body[..6]), true),
+            (direct(PAYLOAD_TYPE_ACK, &[4, 3, 2, 2]), true),
+            (direct(PAYLOAD_TYPE_MULTIPART, &[3, 4, 3, 2, 3]), true),
+            (
+                frame(hdr(PAYLOAD_TYPE_TRACE, ROUTE_TYPE_DIRECT), 0, &[], &trace),
+                true,
+            ),
+        ];
+        a.h.forward = true;
+        a.h.channels = vec![([0x77], [7; 32])];
+        for (i, (f, again)) in cases.iter().enumerate() {
+            a.h.take();
+            a.h.failed.clear();
+            a.h.limits.reserve = 32;
+            a.rx(f);
+            assert!(a.flush_tx(1000).is_empty(), "case {i}");
+            assert_eq!(a.h.failed.len(), 1, "case {i}");
+            assert!(!a.h.take().contains(&Ev::Forwarded), "case {i}");
+            a.h.limits.reserve = 8;
+            a.rx(f);
+            assert_eq!(a.flush_tx(3000).len(), usize::from(*again), "case {i}");
+            a.rx(f);
+            assert!(a.flush_tx(3000).is_empty(), "case {i}: only once");
+            if !again {
+                assert!(
+                    a.h.take_main().is_empty(),
+                    "case {i}: read by this node once, the first time"
+                );
+            }
+        }
+        assert_eq!(a.free(), 32);
     }
 
     #[test]

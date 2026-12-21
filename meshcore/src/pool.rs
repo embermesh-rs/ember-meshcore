@@ -184,6 +184,12 @@ impl<const N: usize> PacketPool<N> {
         self.foreign[usize::from(h.0)] = true;
     }
 
+    /// Ends [`hold_inbound`](Self::hold_inbound): the packet is being looked at, and the slot no
+    /// longer counts against the one it may ask for.
+    pub(crate) fn release_inbound(&mut self, h: &PacketHandle) {
+        self.foreign[usize::from(h.0)] = false;
+    }
+
     /// Slots [`queue_forward`](Self::queue_forward) must leave free of forwards.
     pub(crate) fn set_forward_reserve(&mut self, slots: u8) {
         self.forward_reserve = slots;
