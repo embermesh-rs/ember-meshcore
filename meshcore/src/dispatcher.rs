@@ -124,15 +124,30 @@ pub enum DutyCycle {
     /// Upstream: duty cycle is `1 / (1 + factor)`, computed in `f32`; after each TX the next TX
     /// waits until [`MIN_TX_BUDGET_RESERVE_MS`] of budget is back.
     AirtimeBudgetFactor(f32),
-    /// ZephCore: duty cycle in percent, integer arithmetic; `0` disables the gate. With
-    /// `admin_exempt`, a due REQ, RESPONSE, ANON_REQ or CONTROL packet bypasses the gate
-    /// (ZephCore `Dispatcher.cpp:622-642`).
+    /// ZephCore: duty cycle in percent, integer arithmetic; `0` disables the gate. Admin packets
+    /// (REQ, RESPONSE, ANON_REQ, CONTROL) may bypass it, as `admin_exempt` says.
     Percent {
         /// Duty cycle in percent.
         pct: u8,
-        /// Whether due admin packets bypass the gate.
-        admin_exempt: bool,
+        /// Which admin packets bypass the gate.
+        admin_exempt: AdminExempt,
     },
+}
+
+/// Which admin packets ([`is_admin_packet`]) may go out on a spent [`DutyCycle::Percent`] budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdminExempt {
+    /// ZephCore (`txBudgetAllowsSend`): while any admin packet is due, one repeated for another
+    /// node included, the gate is open to the whole queue. The packet sent is the one with the
+    /// best priority, which need not be the admin packet, and the gate stays open until that has
+    /// gone out as well.
+    #[default]
+    AnyDue,
+    /// Only an admin packet this node originated goes out on a spent budget, and nothing else
+    /// does because of it.
+    Local,
+    /// None: every packet waits for budget.
+    Never,
 }
 
 impl Default for DutyCycle {
@@ -455,6 +470,16 @@ impl<const N: usize> PoolOps for PacketPool<N> {
     fn remove_outbound(&mut self, i: usize) -> Option<PacketHandle> {
         PacketPool::remove_outbound(self, i)
     }
+}
+
+/// What the duty cycle lets [`Dispatcher::check_send`] do.
+enum DutyGate {
+    /// Send whatever is next.
+    Open,
+    /// The budget is spent: send only an admin packet of this node's own ([`AdminExempt::Local`]).
+    LocalAdminOnly,
+    /// Send nothing; look again at this time.
+    Closed(u32),
 }
 
 /// Queue validation and insertion shared by [`Dispatcher::send_packet`], [`DispatchIo`] and
@@ -1170,31 +1195,44 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         }
     }
 
-    /// ZephCore `txBudgetAllowsSend`; on refusal returns the time to look again.
-    fn percent_gate(&self, now: u32, pct: u8, admin_exempt: bool) -> Result<(), u32> {
+    /// ZephCore `txBudgetAllowsSend`, with the exemption `exempt` asks for.
+    fn percent_gate(&self, now: u32, pct: u8, exempt: AdminExempt) -> DutyGate {
         if pct == 0 {
-            return Ok(());
-        }
-        if admin_exempt {
-            for i in 0..self.pool.outbound_total() {
-                let due = self
-                    .pool
-                    .outbound_schedule(i)
-                    .is_some_and(|t| !is_future(t, now));
-                if due && self.pool.outbound_packet(i).is_some_and(is_admin_packet) {
-                    return Ok(());
-                }
-            }
+            return DutyGate::Open;
         }
         let threshold = self.radio.est_airtime_ms(MAX_TRANS_UNIT) / MIN_TX_BUDGET_AIRTIME_DIV;
         let budget = self.budget();
         if budget >= threshold {
-            return Ok(());
+            return DutyGate::Open;
         }
         let needed = u64::from(threshold - budget);
-        let pct = u64::from(pct);
-        let delay = (needed * 100).div_ceil(pct) as u32;
-        Err(now.wrapping_add(delay).wrapping_add(1))
+        let delay = (needed * 100).div_ceil(u64::from(pct)) as u32;
+        let mut at = now.wrapping_add(delay).wrapping_add(1);
+        if exempt == AdminExempt::Never {
+            return DutyGate::Closed(at);
+        }
+        let any = exempt == AdminExempt::AnyDue;
+        for i in 0..self.pool.outbound_total() {
+            let (Some(p), Some(t)) = (self.pool.outbound_packet(i), self.pool.outbound_schedule(i))
+            else {
+                break;
+            };
+            if !is_admin_packet(p) || (!any && self.pool.outbound_is_forward(i)) {
+                continue;
+            }
+            if !is_future(t, now) {
+                return if any {
+                    DutyGate::Open
+                } else {
+                    DutyGate::LocalAdminOnly
+                };
+            }
+            // It will be let through when it is due, which can be long before the budget is back.
+            if ms_until(now, t) < ms_until(now, at) {
+                at = t;
+            }
+        }
+        DutyGate::Closed(at)
     }
 
     // ---- TX completion ------------------------------------------------------------------
@@ -1482,6 +1520,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         }
 
         self.update_budget(h, now);
+        let mut local_admin_only = false;
         match h.duty_cycle() {
             DutyCycle::AirtimeBudgetFactor(f) => {
                 let threshold =
@@ -1496,9 +1535,13 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 }
             }
             DutyCycle::Percent { pct, admin_exempt } => {
-                if let Err(at) = self.percent_gate(now, pct, admin_exempt) {
-                    self.send_retry_at = Some(at);
-                    return;
+                match self.percent_gate(now, pct, admin_exempt) {
+                    DutyGate::Open => {}
+                    DutyGate::LocalAdminOnly => local_admin_only = true,
+                    DutyGate::Closed(at) => {
+                        self.send_retry_at = Some(at);
+                        return;
+                    }
                 }
             }
         }
@@ -1519,7 +1562,11 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         }
         self.cad_busy_start = None;
 
-        let Some((oh, priority)) = self.pool.next_outbound(now) else {
+        // On a spent budget the exempt packet itself goes, not whatever has a better priority.
+        let next = self.pool.next_outbound_where(now, |p, forward| {
+            !local_admin_only || (!forward && is_admin_packet(p))
+        });
+        let Some((oh, priority)) = next else {
             return;
         };
         let p = self.pool.get(&oh);
@@ -1996,6 +2043,7 @@ mod tests {
     /// ZephCore fixture `Dispatcher`: ZephCore policies throughout.
     struct ZcHandler {
         duty: u8,
+        exempt: AdminExempt,
         window: u32,
         /// `cad.ceiling`, ms; 0 = none.
         ceiling: u32,
@@ -2011,6 +2059,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 duty: 0,
+                exempt: AdminExempt::AnyDue,
                 window: 1000,
                 ceiling: 0,
                 limits: ForwardLimits::default(),
@@ -2040,7 +2089,7 @@ mod tests {
         fn duty_cycle(&self) -> DutyCycle {
             DutyCycle::Percent {
                 pct: self.duty,
-                admin_exempt: true,
+                admin_exempt: self.exempt,
             }
         }
         fn duty_cycle_window_ms(&self) -> u32 {
@@ -2503,6 +2552,112 @@ mod tests {
         assert_eq!(f.radio().attempts, 2);
         f.complete();
         assert_eq!(f.free(), 32);
+    }
+
+    /// A node at a 10 % limit that has just spent its budget: the next packet has to wait until 601.
+    fn spent(exempt: AdminExempt) -> Fx<ZcHandler> {
+        let mut f = zc(10);
+        f.h.exempt = exempt;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.complete();
+        f.radio().sent.clear();
+        f
+    }
+
+    const REQ_FRAME: [u8; 3] = [
+        (PAYLOAD_TYPE_REQ << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD,
+        0,
+        0xAA,
+    ];
+
+    /// ZephCore's gate opens for any queued packet once an admin packet is due, a repeated one
+    /// too. With [`AdminExempt::Local`] a repeated one waits for budget like the rest.
+    #[test]
+    fn forwarded_admin_packets_open_the_duty_gate_only_as_zephcore() {
+        for (exempt, attempts) in [
+            (AdminExempt::AnyDue, 1),
+            (AdminExempt::Local, 0),
+            (AdminExempt::Never, 0),
+        ] {
+            let mut f = spent(exempt);
+            f.h.action = RecvAction::Retransmit {
+                priority: 3,
+                delay_ms: 0,
+            };
+            for ty in [
+                PAYLOAD_TYPE_REQ,
+                PAYLOAD_TYPE_RESPONSE,
+                PAYLOAD_TYPE_ANON_REQ,
+                PAYLOAD_TYPE_CONTROL,
+            ] {
+                f.radio()
+                    .push(&[(ty << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD, 0, 0xBB]);
+            }
+            let p = f.packet();
+            f.send(p, 0, 0);
+            f.poll();
+            assert_eq!(f.radio().sent.len(), attempts, "{exempt:?}");
+            if attempts == 0 {
+                assert_eq!(f.last_wake, Wake::At(601));
+                f.set(601);
+                f.poll();
+                assert_eq!(f.radio().sent.len(), 1, "the budget is back");
+            } else {
+                // And it was not even the admin packet that went out.
+                assert_eq!(f.radio().sent[0], [9, 0, 0xAA]);
+            }
+        }
+    }
+
+    /// The exempt packet goes out itself, past queued packets of a better priority, and the gate
+    /// is shut again behind it.
+    #[test]
+    fn a_local_admin_packet_goes_out_alone_on_a_spent_budget() {
+        let mut f = spent(AdminExempt::Local);
+        let other = f.packet();
+        f.send(other, 0, 0);
+        let req = f.packet_of(PAYLOAD_TYPE_REQ, ROUTE_TYPE_FLOOD);
+        f.send(req, 5, 30);
+        // The admin packet is not due yet: wake for it, not for the budget.
+        f.poll();
+        assert_eq!(f.last_wake, Wake::At(130));
+        assert!(f.radio().sent.is_empty());
+        f.set(130);
+        f.poll();
+        assert_eq!(f.radio().sent, [REQ_FRAME]);
+        f.complete();
+        assert_eq!(f.radio().sent.len(), 1, "the other packet still waits");
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        assert!(matches!(f.last_wake, Wake::At(t) if t > 601));
+    }
+
+    /// While the channel refuses the exempt packet, nothing else gets through the gate.
+    #[test]
+    fn a_refused_exempt_packet_does_not_hold_the_duty_gate_open() {
+        let mut f = spent(AdminExempt::Local);
+        f.radio().accept = false;
+        for _ in 0..3 {
+            let p = f.packet();
+            f.send(p, 0, 0);
+        }
+        let req = f.packet_of(PAYLOAD_TYPE_REQ, ROUTE_TYPE_FLOOD);
+        f.send(req, 5, 0);
+        for i in 1..=4 {
+            f.poll();
+            assert_eq!(f.radio().attempts, 1 + i);
+            // The packet tried last is the one put back at the front.
+            assert!(f.d.pool().outbound_packet(0).is_some_and(is_admin_packet));
+            let t = f.now() + 100;
+            f.set(t);
+        }
+        f.radio().accept = true;
+        f.poll();
+        f.complete();
+        f.poll();
+        assert_eq!(f.radio().sent, [REQ_FRAME]);
+        assert_eq!(f.d.pool().outbound_total(), 3);
     }
 
     /// A node on a channel that never clears, forwarding everything it hears.

@@ -241,9 +241,20 @@ impl<const N: usize> PacketPool<N> {
     /// first among ties (`PacketQueue::get`), together with its priority so the caller can
     /// requeue it unchanged (ZephCore `Dispatcher.cpp:344-465`).
     pub fn next_outbound(&mut self, now: u32) -> Option<(PacketHandle, u8)> {
+        self.next_outbound_where(now, |_, _| true)
+    }
+
+    /// [`next_outbound`](Self::next_outbound) among the packets `want` accepts. It gets the packet
+    /// and whether it is a forward.
+    pub(crate) fn next_outbound_where(
+        &mut self,
+        now: u32,
+        want: impl Fn(&Packet, bool) -> bool,
+    ) -> Option<(PacketHandle, u8)> {
         let mut best: Option<(usize, u8)> = None;
         for (j, e) in self.outbound.iter().enumerate() {
-            if is_future(e.scheduled_for, now) {
+            let slot = usize::from(e.slot);
+            if is_future(e.scheduled_for, now) || !want(&self.packets[slot], self.foreign[slot]) {
                 continue;
             }
             if best.is_none_or(|(_, p)| e.priority < p) {
