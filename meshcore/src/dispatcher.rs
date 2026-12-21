@@ -1173,13 +1173,16 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 self.got_out(&of);
                 self.pool.free(of.h);
             }
-            Some(TxOutcome::LbtRefused) => {
+            Some(refused @ (TxOutcome::LbtRefused | TxOutcome::Gated)) => {
                 self.radio.on_send_finished();
                 match h.lbt_refusal() {
                     LbtRefusal::Drop => {
                         let p = self.pool.get(&of.h);
                         h.log_tx_fail(p, p.raw_len());
                         self.pool.free(of.h);
+                    }
+                    LbtRefusal::Requeue if refused == TxOutcome::Gated => {
+                        self.on_tx_gated(h, env, of.h, of.priority, now, of.rx_seq);
                     }
                     LbtRefusal::Requeue => {
                         self.on_lbt_refused(h, env, of.h, of.priority, now, of.rx_seq);
@@ -1226,6 +1229,31 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         let p = self.pool.get(&of.h);
         h.log_tx_fail(p, 2 + p.path_byte_len() + usize::from(p.payload_len));
         self.pool.free(of.h);
+    }
+
+    /// ZephCore's final gate (`Dispatcher.cpp:601-611`): a frame is arriving or the radio is not
+    /// ready, so there was no channel check. The packet keeps its place at the front, due now and
+    /// held by the hold, and its ceiling clock starts. It is not counted as a refusal: the streak
+    /// ends in [`DispatchHandler::on_tx_starvation`], which makes the channel check less
+    /// sensitive, and this refusal is not the check's doing.
+    ///
+    /// Used for the gate in [`check_send`](Self::check_send) and for [`TxOutcome::Gated`], the
+    /// same gate read by a radio that can only ask its chip after the start.
+    fn on_tx_gated<H: DispatchHandler>(
+        &mut self,
+        h: &mut H,
+        env: &mut Env<'_>,
+        oh: PacketHandle,
+        priority: u8,
+        now: u32,
+        rx_seq: u32,
+    ) {
+        let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
+        self.pool.stamp_lbt_since(&oh, now);
+        self.pool.requeue_front(oh, priority, now);
+        self.hold_tx_until(now, now.wrapping_add(retry));
+        self.wait_for_rx_end(rx_seq);
+        self.send_retry_at = Some(self.next_tx_time);
     }
 
     /// ZephCore `onLbtRefused` (`Dispatcher.cpp:380-422`): count the refusal, start the ceiling
@@ -1449,15 +1477,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 || !self.radio.is_radio_ready()
                 || self.radio.is_tx_active())
         {
-            // ZephCore final gate (`Dispatcher.cpp:601-611`): no driver call. The packet keeps
-            // its place at the front, due now and held by the hold, and its ceiling clock
-            // starts; it is not counted as a refusal.
-            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
-            self.pool.stamp_lbt_since(&oh, now);
-            self.pool.requeue_front(oh, priority, now);
-            self.hold_tx_until(now, now.wrapping_add(retry));
-            self.wait_for_rx_end(rx_seq);
-            self.send_retry_at = Some(self.next_tx_time);
+            self.on_tx_gated(h, env, oh, priority, now, rx_seq);
             return;
         }
         if self.radio.is_tx_active() {
@@ -1646,6 +1666,8 @@ pub(crate) mod test_support {
         pub block_final_gate: bool,
         pub start_err: Option<TxStartError>,
         pub fail_next: bool,
+        /// The next starts are refused by the radio's own receive gate, whatever `accept` says.
+        pub gated: bool,
         /// Like RadioPort: `tx_active` stays set after the outcome until cleared by the test.
         pub sticky_active: bool,
         /// Airtime put in `TxOutcome::Sent` (measured SetTx -> TX_DONE); default `airtime`.
@@ -1684,6 +1706,7 @@ pub(crate) mod test_support {
                 block_final_gate: false,
                 start_err: None,
                 fail_next: false,
+                gated: false,
                 sticky_active: false,
                 measured_airtime: None,
                 receiving_queries: 0,
@@ -1738,6 +1761,10 @@ pub(crate) mod test_support {
             }
             if self.active {
                 return Err(TxStartError::Busy); // RadioPort's CAS on tx_active
+            }
+            if self.gated {
+                self.pending = Some(TxOutcome::Gated);
+                return Ok(());
             }
             if !self.accept {
                 self.pending = Some(TxOutcome::LbtRefused);
@@ -3375,6 +3402,71 @@ mod tests {
         f.poll();
         assert_eq!(f.radio().no_lbt, 1, "1000 ms after the gate");
         f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A refusal by the radio's own receive gate is the final gate read later: the packet is
+    /// held, keeps its place and its ceiling clock, and waits for the reception to end, but
+    /// neither the refusal count nor the streak moves, so however long it goes on the channel
+    /// check is not relaxed.
+    #[test]
+    fn gated_outcome_holds_like_the_final_gate_and_never_relaxes_the_check() {
+        let mut f = Fx::new(ZcHandler {
+            ceiling: 100_000,
+            ..ZcHandler::default()
+        });
+        f.radio().gated = true;
+        let (a, b) = (f.packet(), f.packet());
+        f.send(a, 1, 0);
+        f.send(b, 1, 0);
+        for t in (100..=90_000).step_by(100) {
+            f.set(t);
+            f.poll();
+        }
+        assert!(f.radio().attempts > 100);
+        let s = f.d.lbt_stats(90_000);
+        assert_eq!((s.streak_ms, s.max_ms, s.refusals), (0, 0, 0));
+        assert_eq!(f.h.relaxations, 0);
+        assert_eq!(f.d.pool().outbound_total(), 2, "both still queued");
+
+        // A busy verdict still starts the streak, and a gated start neither ends nor extends it.
+        f.radio().gated = false;
+        f.radio().accept = false;
+        f.set(90_100);
+        f.poll();
+        assert_eq!(f.d.lbt_stats(90_100).refusals, 1);
+        f.radio().gated = true;
+        f.set(90_200);
+        f.poll();
+        let s = f.d.lbt_stats(90_200);
+        assert_eq!((s.streak_ms, s.max_ms, s.refusals), (100, 100, 1));
+
+        // The ceiling clock runs from the first gated start, at 100.
+        f.radio().gated = false;
+        f.set(100_000);
+        f.poll();
+        assert_eq!(f.radio().no_lbt, 0);
+        f.set(100_100);
+        f.poll();
+        assert_eq!(f.radio().no_lbt, 1);
+        f.complete();
+        f.radio().accept = true;
+        f.set(100_200);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// Upstream's policy drops a packet its radio refuses, whichever way it was refused.
+    #[test]
+    fn upstream_gated_outcome_drops() {
+        let mut f = Fx::new(UpHandler::default());
+        f.radio().gated = true;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.set(101); // strictly after next_tx_time
+        f.poll();
+        assert_eq!((f.radio().attempts, f.h.failures), (1, 1));
         assert_eq!(f.free(), 32);
     }
 
