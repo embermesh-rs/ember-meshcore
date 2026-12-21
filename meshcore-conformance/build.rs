@@ -390,6 +390,36 @@ mod oracle {
             .file(zcp.join("helpers/PrefsJson.cpp"));
         b.compile("mcx_zc_prefs");
 
+        // ---- The same prefs.json as a GPS guard build writes it (CONFIG_ZEPHCORE_GPS_GUARD adds
+        // `gps.fence` and `gps.guard`), its entry points renamed so both share the process ----
+        let mut b = cc::Build::new();
+        common(&mut b);
+        b.include(oracle.join("zshim"))
+            .include(zcp.join("include"))
+            .include(&zcp)
+            .include(zcp.join("helpers"))
+            .include(zcp.join("helpers/compat"))
+            .include(zc.join("tests/support"));
+        rename(&mut b, "zc");
+        for f in [
+            "companionPrefsToJson",
+            "serverPrefsToJson",
+            "companionPrefsFromJson",
+            "serverPrefsFromJson",
+        ] {
+            b.define(f, format!("mcxg_{f}").as_str());
+        }
+        b.define("SHA256", "zc_SHA256")
+            .define("MCX_ZC", "1")
+            .define("CONFIG_ZEPHCORE_GPS_GUARD", "1")
+            .define("mcx_zc_prefs_json", "mcx_zc_prefs_json_guard")
+            .define("CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS", "3200")
+            .define("CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC", "300")
+            .define("CONFIG_ZEPHCORE_REPEATER_GPS_INTERVAL_SEC", "172800");
+        b.file(oracle.join("src/prefs_harness.cpp"))
+            .file(zcp.join("helpers/PrefsJson.cpp"));
+        b.compile("mcx_zc_prefs_guard");
+
         // ---- ZephCore repeater CLI: helpers/CommonCLI.cpp (real) + RepeaterMesh members (text
         // extracted from app/RepeaterMesh.cpp), over oracle/cshim (host Zephyr stand-ins, board model) ----
         let rep_cpp = fs::read_to_string(zcp.join("app/RepeaterMesh.cpp")).unwrap();
@@ -449,6 +479,9 @@ mod oracle {
         b.define("SHA256", "zc_SHA256")
             .define("MCX_ZC", "1")
             .define("ZEPHCORE_REPEATER", "1")
+            // A GPS guard build (its commands answer only in the GPS sessions, see cli_harness.cpp).
+            .define("CONFIG_ZEPHCORE_GPS_GUARD", "1")
+            .define("CONFIG_ZEPHCORE_GPS_GUARD_FENCE_M", "1000")
             // The KISS harness defines the uptime functions for its own clock.
             .define("k_uptime_get", "mcx_cli_k_uptime_get")
             .define("k_uptime_get_32", "mcx_cli_k_uptime_get_32")
@@ -457,7 +490,8 @@ mod oracle {
             .file(zcp.join("helpers/CommonCLI.cpp"))
             .file(zcp.join("helpers/FwdFilter.cpp"))
             // The `gps` reply texts (plain C++, no Zephyr), shared by every CommonCLI build.
-            .file(zcp.join("helpers/gps_cli_text.cpp"));
+            .file(zcp.join("helpers/gps_cli_text.cpp"))
+            .file(zcp.join("helpers/gps_guard.cpp"));
         b.compile("mcx_zc_cli");
 
         // ---- ZephCore companion: app/CompanionMesh.cpp, app/VContact.cpp,

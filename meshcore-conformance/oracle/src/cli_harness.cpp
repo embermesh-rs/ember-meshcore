@@ -13,6 +13,13 @@
 //
 // The fixture values are listed in vectors/README.md (cli.json) and mirrored by
 // em-conformance/tests/p3_cli.rs (embermesh repository).
+//
+// GPS guard sessions (mcx_zc_cli_gps): CommonCLI is built with CONFIG_ZEPHCORE_GPS_GUARD (as a
+// ZephCore guard build) and helpers/gps_guard.cpp is real. The gps_guard_* functions of
+// adapters/gps/ZephyrGPSManager.cpp are TRANSCRIBED below over one GpsGuard, as are the guard parts
+// of its gnss_data_cb (a fix), gps_process_event (a GPS time) and boot_prefs.h (the boot settings).
+// Without mcx_zc_cli_gps the board has no receiver and the guard commands are never sent, so the
+// other sessions are those of a build without the guard.
 #include <string>
 #include <string.h>
 #include <stdio.h>
@@ -28,6 +35,8 @@
 #include <helpers/ui/ui_task.h>
 #include <helpers/MeshTimeSync.h>
 #include <helpers/FwdFilter.h>
+#include <gps_guard.h>
+#include <errno.h>
 #include <adapters/board/ZephyrBoard.h>
 #include "mcx.h"
 
@@ -116,6 +125,100 @@ void MeshTimeSync::noteManualSync(uint32_t) { abort(); }  // getMeshTimeSync() i
 int MeshTimeSync::formatStatus(char *, size_t, uint32_t, uint32_t, bool) const { abort(); }
 void mesh::ZephyrBoard::rebootToBootloader() { abort(); }  // the reboot work never runs
 
+// ---- GPS guard (CONFIG_ZEPHCORE_GPS_GUARD) -----------------------------------------------------
+// The build day the guard's time window starts from: the harness's FIRMWARE_BUILD_DATE, 2026 Nov 24
+// (the CLI itself is built without FIRMWARE_BUILD_EPOCH, as before).
+#define MCX_GUARD_BUILD_EPOCH 1795478400u
+static bool g_gps_found = false;    // SensorManager::isGPSDetected
+static bool g_guard_prefs = false;  // prefs.json as a guard build writes it
+static GpsGuard *g_guard = nullptr;
+static mesh::RTCClock *g_guard_rtc = nullptr;
+// current_pos / current_utc of ZephyrGPSManager: the last trusted fix.
+static struct {
+  bool valid;
+  int64_t lat_ndeg, lon_ndeg;
+  uint32_t utc;
+  int64_t timestamp_ms;
+} g_pos;
+// helpers/PrefsJson.cpp built with CONFIG_ZEPHCORE_GPS_GUARD (build.rs renames it).
+bool mcxg_serverPrefsToJson(const NodePrefs &p, Stream &out);
+
+extern "C" void gps_guard_clock_set_manually(void) {
+  if (g_guard) g_guard->clockSetManually();
+}
+extern "C" void gps_guard_set_enabled(bool enabled) { g_guard->setEnabled(enabled); }
+extern "C" bool gps_guard_is_enabled(void) { return g_guard->isEnabled(); }
+extern "C" void gps_guard_set_fence(uint32_t metres) { g_guard->setFence(metres); }
+extern "C" uint32_t gps_guard_get_fence(void) { return g_guard->fence(); }
+extern "C" void gps_guard_set_reference(double lat, double lon) {
+  if (g_guard) g_guard->setReference(lat, lon);
+}
+extern "C" void gps_guard_get_reference(double *lat, double *lon) {
+  *lat = g_guard->refLat();
+  *lon = g_guard->refLon();
+}
+extern "C" void gps_guard_format_status(char *out, size_t out_size) {
+  g_guard->formatStatus(out, out_size, (uint32_t)g_uptime_ms);
+}
+// gps_guard_accept (the clock source and fix callback are registered, as in both mains); the fix
+// callback sets the RTC to the GPS time.
+extern "C" int gps_guard_accept(void) {
+  uint32_t clock_time = g_guard_rtc->getCurrentTime();
+  if (!g_guard->isTimeAlert()) return -ENOENT;
+  int64_t now_ms = g_uptime_ms;
+  int64_t gps_time = g_pos.valid ? (int64_t)g_pos.utc : 0;
+  if (gps_time > 0) gps_time += (now_ms - g_pos.timestamp_ms) / 1000;
+  bool ok = gps_time > 0 && g_guard->acceptAlertedTime((int32_t)(gps_time - (int64_t)clock_time),
+                                                       (uint32_t)gps_time, (uint32_t)now_ms);
+  if (!ok) return -EAGAIN;
+  g_guard_rtc->setCurrentTime((uint32_t)gps_time);
+  return 0;
+}
+
+// A `#` step of a guard session drives the receiver side instead of the CLI; the reply is what
+// happened. Returns false for a line that is not one.
+static bool guard_step(const char *cmd, std::string &reply) {
+  long long a, b;
+  unsigned sats, hdop10, t;
+  if (sscanf(cmd, "#fix %lld %lld %u %u %u", &a, &b, &sats, &hdop10, &t) == 5) {
+    // gnss_data_cb: (0,0) never reaches the guard; HDOP in tenths, capped below "unknown".
+    if (a == 0 && b == 0) {
+      reply = "ignored";
+      return true;
+    }
+    GpsGuard::Verdict v = g_guard->checkFix(
+        (double)a / 1000000000.0, (double)b / 1000000000.0, sats,
+        (uint8_t)(hdop10 < GPS_GUARD_HDOP_UNKNOWN ? hdop10 : GPS_GUARD_HDOP_UNKNOWN - 1), t,
+        (uint32_t)g_uptime_ms);
+    if (v == GpsGuard::TRUSTED) {
+      g_pos.valid = true;
+      g_pos.lat_ndeg = a;
+      g_pos.lon_ndeg = b;
+      g_pos.utc = t;
+      g_pos.timestamp_ms = g_uptime_ms;
+    }
+    reply = v == GpsGuard::REJECT ? "REJECT" : v == GpsGuard::SETTLE ? "SETTLE" : "TRUSTED";
+  } else if (sscanf(cmd, "#nofix %u", &sats) == 1) {
+    g_guard->noFix(sats);
+    reply = "";
+  } else if (sscanf(cmd, "#time %u", &t) == 1) {
+    // gps_process_event: a validated fix's GPS time against the RTC; taken, it sets the RTC.
+    bool ok = g_guard->acceptTime(t, g_guard_rtc->getCurrentTime(), (uint32_t)g_uptime_ms);
+    if (ok) g_guard_rtc->setCurrentTime(t);
+    reply = ok ? "taken" : "refused";
+  } else if (sscanf(cmd, "#wait %lld", &a) == 1) {
+    g_uptime_ms += a;
+    reply = "";
+  } else if (strcmp(cmd, "#manual") == 0) {
+    // time_sync_report() from a source other than GPS.
+    gps_guard_clock_set_manually();
+    reply = "";
+  } else {
+    return false;
+  }
+  return true;
+}
+
 // ---- board, clock, radio, packet manager ------------------------------------------------------
 namespace {
 struct McxBoard : public mesh::MainBoard {
@@ -182,6 +285,11 @@ struct McxDriver {
   uint32_t getPacketsRecvErrors() const { return 89; }
 };
 
+// The sensor manager of a board whose GPS answered (guard sessions) or of one without a receiver.
+struct McxSensors : public SensorManager {
+  bool isGPSDetected() const override { return g_gps_found; }
+};
+
 struct McxMgr : public mesh::PacketManager {
   mesh::Packet *allocNew() override { return nullptr; }
   void free(mesh::Packet *) override {}
@@ -208,7 +316,7 @@ class RepeaterMesh : public CommonCLICallbacks {
   McxRadio radio;
   McxDriver driver;
   McxMgr mgr;
-  SensorManager sensors;
+  McxSensors sensors;
   TransportKeyStore key_store;
   RegionMap region_map{key_store};
   RegionMap temp_map{key_store};
@@ -352,6 +460,16 @@ extern "C" size_t mcx_zc_cli_session(const uint8_t self_prv_pub[96], const uint8
   g_input_flipped = false;
   RepeaterMesh *m = new RepeaterMesh();
   m->self_id.readFrom(self_prv_pub, 96);
+  GpsGuard guard(MCX_GUARD_BUILD_EPOCH, CONFIG_ZEPHCORE_GPS_GUARD_FENCE_M);
+  g_guard = &guard;
+  g_guard_rtc = &m->rtc;
+  memset(&g_pos, 0, sizeof g_pos);
+  if (g_gps_found) {
+    // boot_prefs.h apply_boot_prefs, the guard part: the fence is around the configured position.
+    gps_guard_set_enabled(m->_prefs.gps_guard != 0);
+    if (m->_prefs.gps_fence >= 0) gps_guard_set_fence((uint32_t)m->_prefs.gps_fence);
+    gps_guard_set_reference(m->_prefs.node_lat, m->_prefs.node_lon);
+  }
   for (int i = 0; i < nb && i < MAX_NEIGHBOURS; i++) {
     const uint8_t *e = neighbours + i * 41;
     memcpy(m->neighbours[i].id.pub_key, e, 32);
@@ -371,9 +489,15 @@ extern "C" size_t mcx_zc_cli_session(const uint8_t self_prv_pub[96], const uint8
     memset(temp, 0, sizeof temp);
     memset(local, 0, sizeof local);
     char *reply = sender_ts[i] ? (char *)&temp[5] : local;
-    m->handleCommand(sender_ts[i], cmd, reply);
+    std::string step;
+    if (cmd[0] == '#' && g_gps_found && guard_step(cmd, step)) {
+      snprintf(reply, CLI_REPLY_SIZE, "%s", step.c_str());
+    } else {
+      m->handleCommand(sender_ts[i], cmd, reply);
+    }
     MemOut prefs;
-    serverPrefsToJson(m->_prefs, prefs);
+    if (g_guard_prefs) mcxg_serverPrefsToJson(m->_prefs, prefs);
+    else serverPrefsToJson(m->_prefs, prefs);
     s += "{\"reply\":\"";
     hex_append(s, (const uint8_t *)reply, strlen(reply));
     s += "\",\"console\":\"";
@@ -383,6 +507,8 @@ extern "C" size_t mcx_zc_cli_session(const uint8_t self_prv_pub[96], const uint8
     s += "\"}\n";
   }
   delete m;
+  g_guard = nullptr;
+  g_guard_rtc = nullptr;
   if (s.size() <= cap) memcpy(out, s.data(), s.size());
   return s.size();
 }
@@ -397,4 +523,12 @@ extern "C" void mcx_zc_cli_ext(uint32_t dc_restarts, uint8_t shutdown_reason, co
   g_dc_restarts = dc_restarts;
   g_shutdown_reason = shutdown_reason;
   g_cad_text = cad_text ? cad_text : "";
+}
+
+// Sets the GPS of the sessions that follow: `found` = the receiver answered (isGPSDetected),
+// `guard_prefs` = prefs.json as a CONFIG_ZEPHCORE_GPS_GUARD build writes it. `(0, 0)` restores the
+// board without a receiver.
+extern "C" void mcx_zc_cli_gps(int found, int guard_prefs) {
+  g_gps_found = found != 0;
+  g_guard_prefs = guard_prefs != 0;
 }

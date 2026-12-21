@@ -25,6 +25,41 @@ unsafe extern "C" {
     ) -> usize;
 }
 
+unsafe extern "C" {
+    fn mcx_zc_prefs_json_guard(
+        role: c_int,
+        input: *const u8,
+        in_len: usize,
+        has_in: c_int,
+        load_ok: *mut c_int,
+        out: *mut u8,
+        cap: usize,
+    ) -> usize;
+}
+
+/// As [`zc_prefs_json`], with `helpers/PrefsJson.cpp` built as a GPS guard build
+/// (`CONFIG_ZEPHCORE_GPS_GUARD`: `gps.fence` and `gps.guard`).
+pub fn zc_prefs_json_guard(role: PrefsRole, input: Option<&[u8]>) -> (bool, Vec<u8>) {
+    let mut ok: c_int = 0;
+    let mut out = vec![0u8; 8192];
+    let (p, n) = input.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+    // SAFETY: pointers are valid for the given lengths; the oracle writes at most `cap` bytes.
+    let len = unsafe {
+        mcx_zc_prefs_json_guard(
+            role as c_int,
+            p,
+            n,
+            c_int::from(input.is_some()),
+            &mut ok,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    assert!(len <= out.len(), "prefs output too large");
+    out.truncate(len);
+    (ok != 0, out)
+}
+
 /// ZephCore: role defaults, optionally loaded from `input`, then saved. Returns `(load_ok, text)`.
 pub fn zc_prefs_json(role: PrefsRole, input: Option<&[u8]>) -> (bool, Vec<u8>) {
     let mut ok: c_int = 0;
@@ -102,6 +137,29 @@ pub fn zc_cli_session_ext(
     let default_bl = std::ffi::CString::new(DEFAULT_BOOTLOADER).expect("no NUL");
     // SAFETY: restores the defaults; the pointer is NUL-terminated and only read during the call.
     unsafe { mcx_zc_cli_ext(0, 0, std::ptr::null(), default_bl.as_ptr()) };
+    r
+}
+
+unsafe extern "C" {
+    fn mcx_zc_cli_gps(found: c_int, guard_prefs: c_int);
+}
+
+/// As [`zc_cli_session`] on a board with a GPS and the GPS guard: `found` says the receiver
+/// answered (`isGPSDetected`), and prefs.json is written as a guard build writes it. Steps that
+/// start with `#` drive the receiver side (see `oracle/src/cli_harness.cpp`).
+pub fn zc_cli_session_gps(
+    self_prv_pub: &[u8; 96],
+    neighbours: &[CliNeighbour],
+    uptime_ms: i64,
+    cmds: &[(&str, u32)],
+    found: bool,
+) -> Vec<serde_json::Value> {
+    let _g = CLI_EXT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain integers; the setting lasts until it is reset below.
+    unsafe { mcx_zc_cli_gps(c_int::from(found), 1) };
+    let r = zc_cli_session(self_prv_pub, neighbours, uptime_ms, cmds);
+    // SAFETY: as above; back to the board without a receiver.
+    unsafe { mcx_zc_cli_gps(0, 0) };
     r
 }
 

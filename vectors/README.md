@@ -364,21 +364,26 @@ the nRF52 CC310 hardware path (`USE_CC310_HW_CRYPTO`), the ESP32 AES peripheral 
 
 ## Prefs, CLI and companion suites (ZephCore only)
 
-### `prefs.json` (133 cases)
+### `prefs.json` (169 cases)
 ZephCore `helpers/PrefsJson.cpp` (+ ConfigSerializer, `initNodePrefs`) through
 `meshcore-conformance/oracle/src/prefs_harness.cpp`, nRF52 build defaults
 (`CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS=3200`, `GPS_POLL_INTERVAL_SEC=300`,
 `REPEATER_GPS_INTERVAL_SEC=172800`; Rust `BuildDefaults::default()`). The per-role constructor
 defaults (`RepeaterMesh`, `RoomServerMesh`, `main_companion.cpp`) are **transcribed** into the harness.
-* `prefs_default` (3): `{role}` -> `{text}`: role defaults saved with `companionPrefsToJson` /
+* `prefs_default` (6): `{role}` -> `{text}`: role defaults saved with `companionPrefsToJson` /
   `serverPrefsToJson`.
-* `prefs_load` (130): `{role, text}` -> `{load_ok, text}`: `*PrefsFromJson(text)` over the role
+* `prefs_load` (163): `{role, text}` -> `{load_ok, text}`: `*PrefsFromJson(text)` over the role
   defaults, then saved. Inputs: ZephCore's own output for `tests/unit/prefs_json_tests.cpp` fixtures
   (`oracle/fixtures/prefs/`), and edge texts (malformed, implausible radio, sanitising, upgrades, escapes).
   `srv-backoff` loads `disc_ts:4294967295`: **64-bit-`long` dependent** (host atol; a 32-bit `long`
-  saturates at 2147483647, as on the ARM target).
+  saturates at 2147483647, as on the ARM target). `gps-guard-keys` loads a GPS guard build's keys,
+  which this build drops.
+* `prefs/guard/*` (3 defaults, 30 loads; `input.gps_guard`): the same, with `PrefsJson.cpp` built a
+  second time with `CONFIG_ZEPHCORE_GPS_GUARD` (`gps.fence` and `gps.guard` after `ffix`; its entry
+  points renamed `mcxg_*` by `build.rs`). Loads cover the sanitising of both keys (`fence` outside
+  -1..20000000 is -1, `guard` not 0 or 1 is 1) and a file without them.
 
-### `cli.json` (19 sessions, 555 commands)
+### `cli.json` (22 sessions, 683 commands)
 ZephCore repeater CLI: the real `helpers/CommonCLI.cpp` plus `RepeaterMesh::handleCommand`,
 `handleRegionLoadLine`, `startRegionsLoad`, `onDefaultRegionChanged`, `formatNeighborsReply`,
 `removeNeighbor` (text extracted from `app/RepeaterMesh.cpp` at build time) through
@@ -395,6 +400,20 @@ stats (noise -112, RSSI -97, SNR 6.25, air 61.5/254.3 s, packets 1234/567/11/22/
 SX1262 RX boost and FEM gain accepted, no side detectors, two neighbours. Out of scope here and configured
 **compiled out**: display, Wi-Fi / BLE OTA, mem / power / loop-wake stats, MeshTimeSync, GPS module
 (no `SensorManager` GPS), adaptive CAD (`applyCadPrefs` not wired). The reboot work is recorded, never run.
+GPS guard: `CommonCLI.cpp` is built as a `CONFIG_ZEPHCORE_GPS_GUARD` build (fence default 1000 m)
+with the real `helpers/gps_guard.cpp`. In every session but the three `gps-guard*` ones the board has
+no receiver and no guard command is sent, so those sessions are unchanged. The `gps-guard*` sessions
+(`input.gps`) run on a board whose `SensorManager` reports a receiver (`found`) or one that did not
+answer (`gps-guard-no-receiver`), with `prefs.json` written by `PrefsJson.cpp` built with the guard
+(`gps.fence`, `gps.guard`; renamed `mcxg_*`). **Transcribed** (harness, from ZephCore 1.19.1): the
+`gps_guard_*` functions and `gps_guard_accept` of `adapters/gps/ZephyrGPSManager.cpp`, the guard part
+of `gnss_data_cb` (a fix: (0,0) skipped, HDOP in tenths capped at 254, a trusted fix becomes
+`current_pos`), of `gps_process_event` (a GPS time checked against the RTC, which it sets when
+taken) and of `helpers/boot_prefs.h` (enabled, fence, the reference from `node_lat`/`node_lon`); the
+guard's build epoch is 1795478400 (the build date). A step whose `cmd` starts with `#` drives that
+receiver side and replies what happened: `#fix <lat ndeg> <lon ndeg> <sats> <hdop x10> <gps time>`
+(`REJECT`, `SETTLE`, `TRUSTED`, `ignored`), `#nofix <sats>`, `#time <gps time>` (`taken`, `refused`),
+`#wait <ms>` (uptime) and `#manual` (`time_sync_report` from another source: `clockSetManually`).
 
 ### `chat.json` (32 cases, upstream)
 `channel_psk`: `{psk}` (the C string given to `BaseChatMesh::addChannel`, hex) -> `{decoded_len, decoded,
