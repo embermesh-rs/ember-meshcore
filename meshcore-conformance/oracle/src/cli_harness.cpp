@@ -109,6 +109,11 @@ static uint8_t g_shutdown_reason = 0;
 static std::string g_bootloader_ver = "UF2 Bootloader 0.9.2";
 static bool g_bootloader_ok = true;
 static std::string g_cad_text;  // empty: formatCadStatus returns 0 ("not available")
+// The listen-before-talk state the CLI reads: the contention estimate and the window in slots (`get
+// txdelay`), and the text `get lbt.stats` shows (empty: formatLbtStats returns 0, "not available").
+static float g_contention_est = 0.0f;
+static uint32_t g_lbt_win = 0;
+static std::string g_lbt_text;
 
 void zephcore_input_set_flipped(bool f) { g_input_flipped = f; }
 bool zephcore_input_is_flipped(void) { return g_input_flipped; }
@@ -418,7 +423,14 @@ class RepeaterMesh : public CommonCLICallbacks {
     if (g_cad_text.empty()) return 0;
     return snprintf(buf, cap, "%s", g_cad_text.c_str());  // the radio's own snprintf contract
   }
-  float getContentionEstimate() const override { return 0.0f; }
+  float getContentionEstimate() const override { return g_contention_est; }
+  uint32_t getLbtWindowSlots() const override { return g_lbt_win; }
+  // Dispatcher::formatLbtStatus' contract: the length written, at most cap - 1.
+  int formatLbtStats(char *buf, int cap) override {
+    if (g_lbt_text.empty() || cap <= 0) return 0;
+    int n = snprintf(buf, (size_t)cap, "%s", g_lbt_text.c_str());
+    return n < cap ? n : cap - 1;
+  }
   uint32_t getDefaultGpsIntervalSec() const override { return CONFIG_ZEPHCORE_REPEATER_GPS_INTERVAL_SEC; }
 
   void handleCommand(uint32_t sender_timestamp, char *command, char *reply);
@@ -531,4 +543,13 @@ extern "C" void mcx_zc_cli_ext(uint32_t dc_restarts, uint8_t shutdown_reason, co
 extern "C" void mcx_zc_cli_gps(int found, int guard_prefs) {
   g_gps_found = found != 0;
   g_guard_prefs = guard_prefs != 0;
+}
+
+// Sets the listen-before-talk state of the sessions that follow: the contention estimate and the LBT window
+// in slots (`get txdelay`) and the text `get lbt.stats` shows (NULL/"": unavailable). `(0.0f, 0, NULL)`
+// restores the defaults.
+extern "C" void mcx_zc_cli_lbt(float contention_est, uint32_t lbt_win, const char *lbt_text) {
+  g_contention_est = contention_est;
+  g_lbt_win = lbt_win;
+  g_lbt_text = lbt_text ? lbt_text : "";
 }

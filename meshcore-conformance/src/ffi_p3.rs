@@ -141,6 +141,38 @@ pub fn zc_cli_session_ext(
 }
 
 unsafe extern "C" {
+    fn mcx_zc_cli_lbt(contention_est: f32, lbt_win: u32, lbt_text: *const std::ffi::c_char);
+}
+
+/// As [`zc_cli_session`], with the listen-before-talk state the CLI reads set first: the contention
+/// estimate and window in slots that `get txdelay` shows, and the text `get lbt.stats` shows (`None`:
+/// unavailable).
+pub fn zc_cli_session_lbt(
+    self_prv_pub: &[u8; 96],
+    neighbours: &[CliNeighbour],
+    uptime_ms: i64,
+    cmds: &[(&str, u32)],
+    contention_est: f32,
+    lbt_win: u32,
+    lbt_text: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let _g = CLI_EXT.lock().unwrap_or_else(|e| e.into_inner());
+    let text = lbt_text.map(|t| std::ffi::CString::new(t).expect("no NUL"));
+    // SAFETY: the pointer is NUL-terminated or null and only read during the call.
+    unsafe {
+        mcx_zc_cli_lbt(
+            contention_est,
+            lbt_win,
+            text.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        );
+    }
+    let r = zc_cli_session(self_prv_pub, neighbours, uptime_ms, cmds);
+    // SAFETY: restores the defaults.
+    unsafe { mcx_zc_cli_lbt(0.0, 0, std::ptr::null()) };
+    r
+}
+
+unsafe extern "C" {
     fn mcx_zc_cli_gps(found: c_int, guard_prefs: c_int);
 }
 

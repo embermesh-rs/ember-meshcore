@@ -8,7 +8,8 @@
 use super::{Rng, Sources, emit, hex};
 use crate::ffi::Oracle;
 use crate::ffi_p2::{
-    MeshConfig, MeshNode, MeshPolicy, MeshSend, RADIO_BUSY, RADIO_FAIL_NEXT, RADIO_REFUSE,
+    MeshConfig, MeshNode, MeshPolicy, MeshSend, RADIO_BUSY, RADIO_FAIL_NEXT, RADIO_LBT_SLOT,
+    RADIO_REFUSE, RADIO_RX_END,
 };
 use serde_json::{Map, Value, json};
 
@@ -35,6 +36,7 @@ pub const SOURCES: Sources = Sources {
         "zephcore/src/StaticPoolPacketManager.cpp",
         "zephcore/include/mesh/SimpleMeshTables.h",
         "zephcore/include/mesh/Maintenance.h",
+        "zephcore/include/mesh/LbtBackoff.h",
         "zephcore/src/Utils.cpp",
     ],
     up_project: Some(
@@ -120,6 +122,9 @@ enum Ev {
     Busy(bool),
     Refuse(i32),
     FailTx(i32),
+    /// A reception ended: the radio's end sequence moves and its end stamp reads the given time
+    /// (ZephCore only; `0` = no stamp).
+    RxEnd(u32),
     Send(Send),
 }
 
@@ -154,6 +159,8 @@ struct Policy {
     zc_duty_pct: u8,
     up_factor: f32,
     window: u32,
+    /// `getLbtCeilingMs()` (ZephCore; 0 = never).
+    zc_lbt_ceiling_ms: u32,
 }
 const DEFAULT_POLICY: Policy = Policy {
     forward: true,
@@ -163,6 +170,7 @@ const DEFAULT_POLICY: Policy = Policy {
     zc_duty_pct: 10,
     up_factor: 1.0,
     window: 3_600_000,
+    zc_lbt_ceiling_ms: 0,
 };
 
 struct Scenario {
@@ -175,6 +183,10 @@ struct Scenario {
     t_start: u32,
     t_end: u32,
     events: Vec<(u32, Ev)>,
+    /// `getLbtSlotMs()` of the scripted radio (ZephCore; 0 = unknown, the dispatcher's fallback slot).
+    lbt_slot_ms: u32,
+    /// Only ZephCore is run: the trace uses radio events upstream has no counterpart for.
+    zc_only: bool,
 }
 
 const AIR_BASE: u32 = 20;
@@ -197,6 +209,7 @@ fn config(n: &Node, p: Policy, t_start: u32) -> MeshConfig {
             zc_duty_pct: p.zc_duty_pct,
             up_airtime_budget_factor: p.up_factor,
             duty_window_ms: p.window,
+            zc_lbt_ceiling_ms: p.zc_lbt_ceiling_ms,
         },
         rng: std::ptr::null(),
         rng_len: 0,
@@ -263,6 +276,9 @@ impl World {
         for (h, sec) in &s.channels {
             n.add_channel(*h, sec);
         }
+        if s.lbt_slot_ms != 0 {
+            n.radio(RADIO_LBT_SLOT, s.lbt_slot_ms as i32);
+        }
         let mut out = n.events();
         for t in s.t_start..=s.t_end {
             n.tick(t);
@@ -277,6 +293,7 @@ impl World {
                     Ev::Busy(b) => n.radio(RADIO_BUSY, *b as i32),
                     Ev::Refuse(c) => n.radio(RADIO_REFUSE, *c),
                     Ev::FailTx(c) => n.radio(RADIO_FAIL_NEXT, *c),
+                    Ev::RxEnd(at) => n.radio(RADIO_RX_END, *at as i32),
                     Ev::Send(sd) => {
                         n.send(&sd.c());
                     }
@@ -305,6 +322,7 @@ impl World {
                 Ev::Busy(b) => json!({"t": t, "ev": "busy", "on": b}),
                 Ev::Refuse(c) => json!({"t": t, "ev": "refuse_tx", "count": c}),
                 Ev::FailTx(c) => json!({"t": t, "ev": "fail_tx", "count": c}),
+                Ev::RxEnd(at) => json!({"t": t, "ev": "rx_end", "at": at}),
                 Ev::Send(sd) => {
                     let mut m = Map::new();
                     m.insert("t".into(), json!(t));
@@ -316,12 +334,21 @@ impl World {
                 }
             })
             .collect();
+        // The ZephCore LBT fields are written only when set, so the traces that predate them are unchanged.
+        let mut policy = json!({"forward": p.forward, "extra_acks": p.extra_acks, "path_accept": p.path_accept,
+                "zc_adaptive_delays": p.zc_adaptive, "zc_duty_pct": p.zc_duty_pct,
+                "up_airtime_budget_factor": p.up_factor, "duty_window_ms": p.window});
+        if p.zc_lbt_ceiling_ms != 0 {
+            policy["zc_lbt_ceiling_ms"] = json!(p.zc_lbt_ceiling_ms);
+        }
+        let mut radio = json!({"airtime_base_ms": AIR_BASE, "airtime_per_byte_ms": AIR_PER_BYTE});
+        if s.lbt_slot_ms != 0 {
+            radio["lbt_slot_ms"] = json!(s.lbt_slot_ms);
+        }
         json!({
             "node": {"prv": hex(&me.prv), "pub": hex(&me.pubk)},
-            "policy": {"forward": p.forward, "extra_acks": p.extra_acks, "path_accept": p.path_accept,
-                "zc_adaptive_delays": p.zc_adaptive, "zc_duty_pct": p.zc_duty_pct,
-                "up_airtime_budget_factor": p.up_factor, "duty_window_ms": p.window},
-            "radio": {"airtime_base_ms": AIR_BASE, "airtime_per_byte_ms": AIR_PER_BYTE},
+            "policy": policy,
+            "radio": radio,
             "peers": s.peers.iter().map(|&q| hex(&self.nodes[q].pubk)).collect::<Vec<_>>(),
             "channels": s.channels.iter().map(|(h, k)| json!({"hash": h, "secret": hex(k)})).collect::<Vec<_>>(),
             "rng": hex(&self.rng), "rtc_base": RTC_BASE, "t_start": s.t_start, "t_end": s.t_end, "events": events,
@@ -451,6 +478,8 @@ pub fn cases() -> Vec<Value> {
         t_start: 1000,
         t_end,
         events,
+        lbt_slot_ms: 0,
+        zc_only: false,
     };
     let mut sc: Vec<Scenario> = Vec::new();
     sc.push(base("advert-flood-repeat", "flood advert from A: verified, onAdvertRecv, re-flooded with the DUT hash appended. Upstream delays processing by calcRxDelay(score, airtime) and retransmits after nextInt(0,5) x airtime-based slot", vec![(1100, rx(a_adv.clone(), 6.25, 0.5))], 4000));
@@ -479,7 +508,7 @@ pub fn cases() -> Vec<Value> {
     sc.push(base("advert-dedup", "the same advert three times (direct, relayed by C, much later): one onAdvertRecv, one retransmit; later copies count as flood dups. ZephCore records dupes heard while its own copy is pending", vec![(1100, rx(a_adv.clone(), 6.0, 0.5)), (1150, rx(a_adv_via_c.clone(), 2.0, 0.5)), (1200, rx(a_adv.clone(), 6.0, 0.5)), (5000, rx(a_adv_via_c.clone(), 2.0, 0.5))], 6000));
     let mut s = base(
         "advert-dedup-adaptive",
-        "advert-dedup with ZephCore adaptive delays: a dupe heard while the retransmit is pending pushes it back (reactive backoff)",
+        "advert-dedup with ZephCore adaptive delays: a dupe heard while the retransmit is pending is only counted for the contention estimate; the retransmit is not moved (ZephCore 1.18.3 removed the reactive backoff)",
         vec![
             (1100, rx(a_adv.clone(), 6.0, 0.5)),
             (1150, rx(a_adv_via_c.clone(), 2.0, 0.5)),
@@ -621,17 +650,169 @@ pub fn cases() -> Vec<Value> {
         8000,
     ));
 
+    // ---- ZephCore listen-before-talk (1.18.3 and later). Only ZephCore runs these: upstream has no slot
+    // model and no reception-end events. The radio reports a 12 ms slot unless a trace says otherwise.
+    let lbt = |label: &str, note: &str, events: Vec<(u32, Ev)>, t_end: u32| {
+        let mut s = base(label, note, events, t_end);
+        s.zc_only = true;
+        s.lbt_slot_ms = 12;
+        s
+    };
+    let raw3 = |first: u8| -> Vec<(u32, Ev)> {
+        (0..3u8)
+            .map(|k| {
+                let mut s = Send::new(SEND_RAW, ROUTE_FLOOD);
+                s.data = vec![first + k; 20];
+                (1010, Ev::Send(s))
+            })
+            .collect()
+    };
+    // retry counted from the end of the reception that held the transmit, with the end 20 ms before the
+    // mesh thread saw it
+    let mut ev = vec![(1005, Ev::Busy(true))];
+    ev.extend(raw3(0x40));
+    ev.push((1500, Ev::RxEnd(1480)));
+    ev.push((1500, Ev::Busy(false)));
+    sc.push(lbt("lbt-rx-end-retry", "isReceiving() true from 1005 to 1500 ms with 3 packets queued; every hold waits for a reception end. The reception ends at 1500 with the radio stamping 1480 (20 ms of lag): the retry is one slot draw counted from the stamp, not from 1500", ev, 3000));
+    // a stamp older than 2 s counts as none: the retry is counted from now
+    let mut ev = vec![(1005, Ev::Busy(true))];
+    ev.extend(raw3(0x40));
+    ev.push((3600, Ev::RxEnd(1500)));
+    ev.push((3600, Ev::Busy(false)));
+    sc.push(lbt("lbt-rx-end-stale", "as lbt-rx-end-retry with the reception ending at 3600 and stamped 1500: the stamp is 2100 ms old, over the 2000 ms limit, so the lag is 0 and the retry counts from 3600", ev, 6000));
+    // cad.ceiling
+    let mut ev = vec![(1005, Ev::Refuse(1000))];
+    ev.extend(raw3(0x50));
+    let mut s = lbt(
+        "lbt-ceiling",
+        "startSendRaw refuses every try with a 2000 ms ceiling: each packet is sent without LBT (tx_nolbt) once it has been deferred 2000 ms since its own first refusal; the refusals before that are re-queued at the front",
+        ev,
+        12_000,
+    );
+    s.policy.zc_lbt_ceiling_ms = 2000;
+    sc.push(s);
+    let mut ev = vec![(1005, Ev::Refuse(1000))];
+    ev.extend(raw3(0x50));
+    sc.push(lbt("lbt-ceiling-off", "as lbt-ceiling with the ceiling 0 (never): the packets are refused until the end of the trace, never sent without LBT", ev, 5000));
+    let mut ev = vec![(1005, Ev::Refuse(1000))];
+    ev.extend(raw3(0x50));
+    ev.push((1900, Ev::Busy(true)));
+    ev.push((3300, Ev::RxEnd(3300)));
+    ev.push((3300, Ev::Busy(false)));
+    let mut s = lbt(
+        "lbt-ceiling-rx-holds",
+        "as lbt-ceiling with 1000 ms, and a reception in progress from 1900 to 3300 ms (the 1000 ms are up at 2010): the ceiling does not override the receive gate, so nothing is sent until the reception ends, and the first try after it is already past the ceiling and goes out without LBT",
+        ev,
+        9000,
+    );
+    s.policy.zc_lbt_ceiling_ms = 1000;
+    sc.push(s);
+    // front re-queue
+    let mut ev = vec![(1005, Ev::Refuse(3))];
+    ev.extend(raw3(0x60));
+    let mut z = Send::new(SEND_RAW, ROUTE_ZERO);
+    z.data = vec![0x70; 20];
+    ev.push((1100, Ev::Send(z)));
+    sc.push(lbt("lbt-requeue-front", "the first three startSendRaw calls refuse: the refused packet goes back to the front of its priority, so the three flood packets still go out in order; a zero-hop packet (a better priority) queued meanwhile goes ahead of them once the hold ends", ev, 4000));
+    // 10 s stuck-radio recovery
+    let mut ev = vec![(1005, Ev::Busy(true))];
+    ev.extend(raw3(0x40));
+    let mut s = lbt(
+        "lbt-rx-stuck-recovery",
+        "isReceiving() true for good with 3 packets queued: the dispatcher keeps deferring, and only after getRxStuckDuration (10 s: the larger of 10000 and 3 x the airtime of a full frame) with no reception ending does it call recoverRxState and send",
+        ev,
+        14_000,
+    );
+    s.lbt_slot_ms = 20;
+    sc.push(s);
+    let mut ev = vec![(1005, Ev::Busy(true))];
+    ev.extend(raw3(0x40));
+    ev.push((9000, Ev::RxEnd(9000)));
+    let mut s = lbt(
+        "lbt-rx-stuck-rx-end-resets",
+        "as lbt-rx-stuck-recovery with a reception ending at 9000 ms: a completed reception proves the radio is not stuck, so the 10 s count starts over and the recovery comes about 10 s after it",
+        ev,
+        21_500,
+    );
+    s.lbt_slot_ms = 20;
+    sc.push(s);
+    // forward delay = one slot draw minus the lag since the reception ended
+    let fwd = |label: &str, note: &str, events: Vec<(u32, Ev)>, t_end: u32| {
+        let mut s = lbt(label, note, events, t_end);
+        s.policy.zc_adaptive = true;
+        s
+    };
+    sc.push(fwd("forward-lag", "forwards drawn one LBT slot after the reception end: an advert (flood) with the end stamped 20 ms before, a direct TXT with 1 ms of lag, and a flood ACK with 500 ms of lag (more than any draw: the delay is 1 ms)", vec![
+        (1100, Ev::RxEnd(1080)), (1100, rx(a_adv.clone(), 6.0, 0.5)),
+        (3000, Ev::RxEnd(2999)), (3000, rx(a_txt_via_dut.clone(), 4.0, 0.5)),
+        (5000, Ev::RxEnd(4500)), (5000, rx(a_ack_flood.clone(), 4.0, 0.5)),
+    ], 8000));
+    sc.push(fwd("forward-lag-limits", "the limits of the lag: a group message (flood) with a 2000 ms old stamp (lag 2000, more than any draw: 1 ms), a flood ACK with a 2001 ms old one (over the limit: lag 0, a whole draw), a direct TRACE whose stamp is 100 ms after now (the unsigned difference is huge: lag 0), and a direct TXT after a reception end with no stamp (0: lag 0)", vec![
+        (4000, Ev::RxEnd(2000)), (4000, rx(a_grp.clone(), 4.0, 0.5)),
+        (6000, Ev::RxEnd(3999)), (6000, rx(a_ack_flood.clone(), 4.0, 0.5)),
+        (8000, Ev::RxEnd(8100)), (8000, rx(a_trace.clone(), -7.25, 0.5)),
+        (10_000, Ev::RxEnd(0)), (10_000, rx(a_txt_via_dut.clone(), 4.0, 0.5)),
+    ], 12_000));
+    // the window grows with the contention estimate (5 floods heard 9 or 40 more times each, finalised
+    // after the 10 s window; warm after 4 samples)
+    for (label, dupes, note) in [
+        (
+            "lbt-window-grows",
+            9usize,
+            "5 flood ACKs, each forwarded and then heard 9 more times: the contention estimate settles at 9 dupes per forward once 4 samples are finalised (10 s after each), so the window is 2 x 9 + 2 = 20 slots; the advert at 13000 draws from it (the forwards before it draw from the cold 10 slots)",
+        ),
+        (
+            "lbt-window-cap",
+            40usize,
+            "as lbt-window-grows with 40 dupes per forward: the window is capped at 64 slots",
+        ),
+    ] {
+        let mut ev = Vec::new();
+        for k in 0..5u32 {
+            let mut ack = Send::new(SEND_ACK, ROUTE_FLOOD);
+            ack.a = [0x1000_0000 + k, 0, 0];
+            let f = world.peer_frames(1, &[], &[], &[ack], 7000)[0].clone();
+            let t0 = 1100 + 200 * k;
+            ev.push((t0, rx(f.clone(), 4.0, 0.5)));
+            for j in 0..dupes {
+                ev.push((t0 + 10 + 2 * j as u32, rx(f.clone(), 4.0, 0.5)));
+            }
+        }
+        ev.push((13_000, rx(a_adv.clone(), 6.0, 0.5)));
+        sc.push(fwd(label, note, ev, 16_000));
+    }
+    // the duty budget refills in hundredths of a millisecond, the remainder carried between calls
+    for (label, pct, window, note) in [
+        (
+            "duty-cycle-fraction",
+            3u8,
+            10_000u32,
+            "16 x 150-byte floods queued at once with a 3% duty cycle over a 10 s window: the loop runs every millisecond, so each refill is 3 hundredths of a millisecond and only the carried remainder adds up to whole milliseconds",
+        ),
+        (
+            "duty-cycle-fraction-7",
+            7,
+            4000,
+            "as duty-cycle-fraction with 7% over a 4 s window (a budget of 280 ms), a remainder that never divides 100 evenly",
+        ),
+    ] {
+        let mut s = lbt(label, note, raws.clone(), 60_000);
+        s.policy.zc_duty_pct = pct;
+        s.policy.window = window;
+        sc.push(s);
+    }
+
     let mut out = Vec::new();
     for (i, s) in sc.iter().enumerate() {
         let input = world.input(s);
-        let u = world.run(Oracle::Upstream, s);
+        let u = (!s.zc_only).then(|| world.run(Oracle::Upstream, s));
         let z = world.run(Oracle::Zephcore, s);
         emit(
             &mut out,
             &format!("scenario/{i:02}-{}", s.label),
             "scenario",
             input,
-            Some(u),
+            u,
             Some(z),
             Some(&s.note),
         );

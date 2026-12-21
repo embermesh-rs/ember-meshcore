@@ -51,6 +51,7 @@ struct Node : mesh::Mesh {
 #ifdef MCX_ZC
   uint8_t getDutyCyclePercent() const override { return pol.zc_duty_pct; }
   uint32_t getDutyCycleWindowMs() const override { return pol.duty_window_ms; }
+  uint32_t getLbtCeilingMs() const override { return pol.zc_lbt_ceiling_ms; }
   uint32_t getRetransmitDelay(const mesh::Packet *p) override {
     // ZephCore 1.18.3: flood and direct forwards draw one LBT slot from the reception end.
     return pol.zc_adaptive_delays ? computeForwardDelay() : mesh::Mesh::getRetransmitDelay(p);
@@ -261,6 +262,11 @@ extern "C" void MCX_FN(mesh_radio)(void *hp, int what, int value) {
     case MCX_RADIO_BUSY: r.busy = value != 0; break;
     case MCX_RADIO_REFUSE: r.refuse = value; break;
     case MCX_RADIO_FAIL_NEXT: r.fail_next = value; break;
+    case MCX_RADIO_LBT_SLOT: r.lbt_slot_ms = (uint32_t)value; break;
+    case MCX_RADIO_RX_END:
+      r.rx_end_seq++;
+      r.rx_end_ms = (uint32_t)value;
+      break;
     default: break;
   }
 }
