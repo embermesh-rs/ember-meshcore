@@ -4,6 +4,11 @@
 //! freed, or handed on. Times are wrapping `u32` ms compared with `wrapping_sub`
 //! (ZephCore `StaticPoolPacketManager.cpp`, `(int32_t)(sched - now) > 0`).
 //!
+//! A refused transmit goes back to the front of the queue with [`PacketPool::requeue_front`], so
+//! it keeps its place ahead of equal-priority packets (ZephCore `requeueOutbound`). Each slot also
+//! keeps the time of its packet's first listen-before-talk refusal, the clock for the dispatcher's
+//! LBT ceiling (ZephCore `Packet::_zc_lbt_since`).
+//!
 //! Not ported: the inbound queue (ZephCore has no RX delay) and eviction on a full send
 //! queue (ZephCore `queueOutbound`): the queue holds as many entries as the pool has
 //! packets and handles are unique, so it cannot overflow.
@@ -39,6 +44,9 @@ pub struct PacketPool<const N: usize = 32> {
     packets: [Packet; N],
     free: Vec<u8, N>,
     outbound: Vec<Entry, N>,
+    /// Per slot: when the packet was first refused by listen-before-talk. Cleared when the packet
+    /// is first queued, kept across [`PacketPool::requeue_front`].
+    lbt_since: [Option<u32>; N],
 }
 
 impl<const N: usize> Default for PacketPool<N> {
@@ -67,6 +75,7 @@ impl<const N: usize> PacketPool<N> {
             packets: [const { Packet::new() }; N],
             free: Vec::new(),
             outbound: Vec::new(),
+            lbt_since: [None; N],
         }
     }
 
@@ -74,6 +83,7 @@ impl<const N: usize> PacketPool<N> {
     pub fn init(&mut self) {
         self.free.clear();
         self.outbound.clear();
+        self.lbt_since = [None; N];
         // Push in reverse so slot 0 is allocated first.
         for i in (0..N).rev() {
             // Fits in u8 by the assertion in `blank`; capacity N holds all N slots.
@@ -85,6 +95,7 @@ impl<const N: usize> PacketPool<N> {
     pub fn alloc(&mut self) -> Option<PacketHandle> {
         let slot = self.free.pop()?;
         self.packets[usize::from(slot)] = Packet::new();
+        self.lbt_since[usize::from(slot)] = None;
         Some(PacketHandle(slot))
     }
 
@@ -111,9 +122,11 @@ impl<const N: usize> PacketPool<N> {
     }
 
     /// Queues a packet for sending at `scheduled_for` (`queueOutbound`); lower
-    /// `priority` numbers go first.
+    /// `priority` numbers go first, and equal priorities in queue order. This is the packet's
+    /// first queueing, so its LBT refusal time is cleared (ZephCore `stampQueued`).
     pub fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
         debug_assert!(!self.free.contains(&h.0), "queued a free slot");
+        self.lbt_since[usize::from(h.0)] = None;
         let pushed = self.outbound.push(Entry {
             slot: h.0,
             priority,
@@ -121,6 +134,34 @@ impl<const N: usize> PacketPool<N> {
         });
         // Only fails for a handle from another pool.
         debug_assert!(pushed.is_ok(), "outbound queue full: foreign handle");
+    }
+
+    /// Puts a packet that could not be sent back at the front of the queue (ZephCore
+    /// `requeueOutbound`), so [`next_outbound`](Self::next_outbound) picks it before any packet of
+    /// the same priority. Its LBT refusal time is kept.
+    pub fn requeue_front(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
+        debug_assert!(!self.free.contains(&h.0), "queued a free slot");
+        let pushed = self.outbound.insert(
+            0,
+            Entry {
+                slot: h.0,
+                priority,
+                scheduled_for,
+            },
+        );
+        // Only fails for a handle from another pool.
+        debug_assert!(pushed.is_ok(), "outbound queue full: foreign handle");
+    }
+
+    /// When the packet was first refused by listen-before-talk since it was queued; `None` if
+    /// never.
+    pub(crate) fn lbt_since(&self, h: &PacketHandle) -> Option<u32> {
+        self.lbt_since[usize::from(h.0)]
+    }
+
+    /// Records `now` as the packet's first LBT refusal, unless one is already recorded.
+    pub(crate) fn stamp_lbt_since(&mut self, h: &PacketHandle, now: u32) {
+        self.lbt_since[usize::from(h.0)].get_or_insert(now);
     }
 
     /// Removes and returns the due packet with the lowest priority number, earliest queued
@@ -375,6 +416,69 @@ mod tests {
         while let Some((h, _)) = pool.next_outbound(1000) {
             pool.free(h);
         }
+    }
+
+    /// A front re-queue goes ahead of equal priorities but not of a lower priority number, and
+    /// only due entries compete.
+    #[test]
+    fn requeue_front_goes_first_among_equals() {
+        let mut pool = PacketPool::<4>::new();
+        for (tag, pri) in [(1, 2), (2, 2), (3, 1)] {
+            let h = tagged(&mut pool, tag);
+            pool.queue_outbound(h, pri, 0);
+        }
+        let h = tagged(&mut pool, 4);
+        pool.requeue_front(h, 2, 0);
+        assert_eq!(pool.outbound_packet(0).unwrap().header, 4);
+        let mut order = StdVec::new();
+        while let Some((h, _)) = pool.next_outbound(0) {
+            order.push(pool.get(&h).header);
+            pool.free(h);
+        }
+        assert_eq!(order, [3, 4, 1, 2]);
+
+        // A front entry that is not due yet does not block the others.
+        let a = tagged(&mut pool, 1);
+        pool.queue_outbound(a, 2, 0);
+        let b = tagged(&mut pool, 2);
+        pool.requeue_front(b, 2, 50);
+        let (h, _) = pool.next_outbound(10).unwrap();
+        assert_eq!(pool.get(&h).header, 1);
+        pool.free(h);
+        let (h, _) = pool.next_outbound(50).unwrap();
+        assert_eq!(pool.get(&h).header, 2);
+        pool.free(h);
+        assert_eq!(pool.free_count(), 4);
+    }
+
+    /// The LBT refusal time is set once, survives a front re-queue, and is cleared by a first
+    /// queueing, a fresh allocation and `init`.
+    #[test]
+    fn lbt_since_survives_requeue_only() {
+        let mut pool = PacketPool::<2>::new();
+        let h = pool.alloc().unwrap();
+        assert_eq!(pool.lbt_since(&h), None);
+        pool.stamp_lbt_since(&h, 0);
+        pool.stamp_lbt_since(&h, 70); // only the first refusal counts
+        assert_eq!(pool.lbt_since(&h), Some(0));
+        pool.requeue_front(h, 1, 5);
+        let (h, _) = pool.next_outbound(5).unwrap();
+        assert_eq!(pool.lbt_since(&h), Some(0));
+        pool.queue_outbound(h, 1, 5);
+        let (h, _) = pool.next_outbound(5).unwrap();
+        assert_eq!(pool.lbt_since(&h), None);
+        pool.stamp_lbt_since(&h, 9);
+        let slot = h.index();
+        pool.free(h);
+        let h = pool.alloc().unwrap();
+        assert_eq!(h.index(), slot);
+        assert_eq!(pool.lbt_since(&h), None, "a fresh packet has no refusal");
+        pool.stamp_lbt_since(&h, 9);
+        pool.free(h);
+        pool.init();
+        let h = pool.alloc().unwrap();
+        assert_eq!(pool.lbt_since(&h), None);
+        pool.free(h);
     }
 
     #[test]

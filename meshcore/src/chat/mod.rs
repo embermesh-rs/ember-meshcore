@@ -2029,11 +2029,17 @@ impl<H: ChatHandler, const C: usize, const CH: usize> MeshHandler for ChatMesh<H
     fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
         self.handler.rx_delay_ms(score, airtime_ms)
     }
-    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng) -> u32 {
-        self.handler.cad_fail_retry_delay_ms(rng)
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+        self.handler.cad_fail_retry_delay_ms(rng, lbt_slot_ms)
     }
     fn cad_fail_max_duration_ms(&self) -> u32 {
         self.handler.cad_fail_max_duration_ms()
+    }
+    fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+        self.handler.rx_stuck_duration_ms(mtu_airtime_ms)
+    }
+    fn lbt_ceiling_ms(&self) -> u32 {
+        self.handler.lbt_ceiling_ms()
     }
     fn interference_threshold(&self) -> i16 {
         self.handler.interference_threshold()

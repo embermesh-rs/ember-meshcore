@@ -14,7 +14,10 @@
 //! | ZephCore behaviour | Hook |
 //! |---|---|
 //! | no RX delay / inbound queue | [`DispatchHandler::rx_delay_ms`] returns 0 |
-//! | requeue on LBT refusal, busy-only retry timer, `recover_rx_state` on CAD timeout, final RX gate, 300 ms TX-timeout floor | [`DispatchHandler::lbt_refusal`] = [`LbtRefusal::Requeue`] |
+//! | front requeue on LBT refusal, hold until the retry, retry counted from the reception end, `recover_rx_state` when the radio looks stuck, final RX gate, 300 ms TX-timeout floor | [`DispatchHandler::lbt_refusal`] = [`LbtRefusal::Requeue`] |
+//! | LBT slot draw for every retry | [`DispatchHandler::cad_fail_retry_delay_ms`] (given [`Radio::lbt_slot_ms`]) |
+//! | stuck-radio bound (`getRxStuckDuration`) | [`DispatchHandler::rx_stuck_duration_ms`] |
+//! | send without LBT after a long refusal (`cad.ceiling`) | [`DispatchHandler::lbt_ceiling_ms`] |
 //! | starvation escalation | [`DispatchHandler::tx_starvation_ms`] + [`DispatchHandler::on_tx_starvation`] |
 //! | percentage duty cycle, admin exemption | [`DispatchHandler::duty_cycle`] = [`DutyCycle::Percent`] |
 //! | charge modem airtime, not wall time | [`DispatchHandler::airtime_accounting`] = [`AirtimeAccounting::Reported`] |
@@ -82,6 +85,9 @@ const MIN_TX_BUDGET_AIRTIME_DIV: u32 = 2;
 pub const NOISE_FLOOR_CALIB_INTERVAL_MS: u32 = 2_000;
 /// The radio counts as stalled after this long out of receive mode (`RADIO_STALL_THRESHOLD_MS`).
 pub const RADIO_STALL_THRESHOLD_MS: u32 = 8_000;
+/// A reception end stamp older than this is ignored: the retry counts from now instead
+/// (ZephCore `msSinceRxEnd`).
+pub const RX_END_LAG_MAX_MS: u32 = 2_000;
 /// Floor on the TX timeout under [`LbtRefusal::Requeue`] (ZephCore `Dispatcher.cpp:750`);
 /// upstream has none.
 pub const MIN_TX_TIMEOUT_MS: u32 = 300;
@@ -140,11 +146,19 @@ pub enum LbtRefusal {
     /// `next_tx_time` gate, and a CAD timeout forces the TX.
     #[default]
     Drop,
-    /// ZephCore: requeue at the same priority after [`DispatchHandler::cad_fail_retry_delay_ms`].
-    /// The `next_tx_time` gate only applies while the channel is busy, a CAD timeout calls
-    /// [`Radio::recover_rx_state`], the TX timeout has a [`MIN_TX_TIMEOUT_MS`] floor, and the
-    /// busy state is checked again just before the start
-    /// (ZephCore `Dispatcher.cpp:344-465` and `682-773`).
+    /// ZephCore 1.18.3 and later (`Dispatcher.cpp:380-422,482-641`):
+    /// - A refused packet goes back to the front of its queue, due at once, and every transmit
+    ///   is held until the retry time drawn by [`DispatchHandler::cad_fail_retry_delay_ms`]. A
+    ///   hold ends when its time is reached.
+    /// - A busy channel or a refusal also waits for the reception to end
+    ///   ([`Radio::rx_end_seq`]); the hold then restarts, one draw after the reception's end
+    ///   ([`Radio::last_rx_end_ms`]).
+    /// - The RX-busy wait calls [`Radio::recover_rx_state`] and sends once the channel has been
+    ///   busy for [`DispatchHandler::rx_stuck_duration_ms`] with no reception ending.
+    /// - The busy state is checked again just before the start (final gate).
+    /// - A packet first refused [`DispatchHandler::lbt_ceiling_ms`] ago or more is sent with
+    ///   [`Radio::start_send_raw_no_lbt`].
+    /// - The TX timeout has a [`MIN_TX_TIMEOUT_MS`] floor.
     Requeue,
 }
 
@@ -180,6 +194,20 @@ pub struct DispatcherStats {
     pub tx_budget_ms: u32,
     /// `ERR_EVENT_*` bits.
     pub err_flags: u16,
+}
+
+/// Listen-before-talk counters (ZephCore `get lbt.stats`, the dispatcher's part:
+/// `streak:%ums max:%ums ref:%u ceil:%u`). See [`Dispatcher::lbt_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LbtStats {
+    /// How long the current run of refusals has lasted, ms; 0 when none is running.
+    pub streak_ms: u32,
+    /// Longest run of refusals since the last reset, including the current one, ms.
+    pub max_ms: u32,
+    /// Refusals since the last transmit that got out on a clear channel (saturates at 255).
+    pub refusals: u8,
+    /// Packets sent without the channel check because of the LBT ceiling.
+    pub forced: u32,
 }
 
 /// What to do with a received packet once [`DispatchHandler::on_recv`] has seen it.
@@ -370,7 +398,6 @@ pub(crate) trait PoolOps {
     fn outbound_total(&self) -> usize;
     fn outbound_packet(&self, i: usize) -> Option<&Packet>;
     fn outbound_schedule(&self, i: usize) -> Option<u32>;
-    fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool;
     fn remove_outbound(&mut self, i: usize) -> Option<PacketHandle>;
 }
 
@@ -402,9 +429,6 @@ impl<const N: usize> PoolOps for PacketPool<N> {
     fn outbound_schedule(&self, i: usize) -> Option<u32> {
         PacketPool::outbound_schedule(self, i)
     }
-    fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool {
-        PacketPool::reschedule_outbound(self, i, at)
-    }
     fn remove_outbound(&mut self, i: usize) -> Option<PacketHandle> {
         PacketPool::remove_outbound(self, i)
     }
@@ -424,6 +448,18 @@ pub(crate) fn send_packet_into(
         pool.free(h);
     } else {
         pool.queue_outbound(h, priority, now.wrapping_add(delay_ms));
+    }
+}
+
+/// Milliseconds since the radio's last reception ended (ZephCore `msSinceRxEnd`): 0 when the
+/// radio has no stamp or the stamp is over [`RX_END_LAG_MAX_MS`] old.
+pub(crate) fn ms_since_rx_end(radio: &dyn Radio, now: u32) -> u32 {
+    let end = radio.last_rx_end_ms();
+    let lag = now.wrapping_sub(end);
+    if end == 0 || lag > RX_END_LAG_MAX_MS {
+        0
+    } else {
+        lag
     }
 }
 
@@ -473,6 +509,17 @@ impl DispatchIo<'_> {
         self.pool.free_count()
     }
 
+    /// The radio's listen-before-talk slot width ([`Radio::lbt_slot_ms`]); 0 means unknown.
+    pub fn lbt_slot_ms(&self) -> u32 {
+        self.radio.lbt_slot_ms()
+    }
+
+    /// Milliseconds since the last reception ended; 0 when unknown or over
+    /// [`RX_END_LAG_MAX_MS`] ago (ZephCore `msSinceRxEnd`).
+    pub fn ms_since_rx_end(&self) -> u32 {
+        ms_since_rx_end(self.radio, self.ms.millis())
+    }
+
     /// Allocates an empty packet; sets [`ERR_EVENT_FULL`] if none is free.
     pub fn obtain_new_packet(&mut self) -> Option<PacketHandle> {
         obtain_into(self.pool, self.err_flags)
@@ -519,12 +566,31 @@ pub trait DispatchHandler {
         upstream_rx_delay_ms(score, airtime_ms)
     }
     /// Retry delay after a busy channel (`getCADFailRetryDelay`; `Dispatcher.cpp` returns 200).
-    fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng) -> u32 {
+    /// `lbt_slot_ms` is the radio's [`Radio::lbt_slot_ms`] (0 = unknown), for a policy that
+    /// draws a whole number of LBT slots, as ZephCore's `Mesh` does.
+    fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng, _lbt_slot_ms: u32) -> u32 {
         200
     }
-    /// How long the channel may stay busy before the TX is forced (`getCADFailMaxDuration`).
+    /// Upstream: how long the channel may stay busy before the TX is forced
+    /// (`getCADFailMaxDuration`). Under [`LbtRefusal::Requeue`] it is the period of the LBT
+    /// refusal warning ([`ERR_EVENT_CAD_TIMEOUT`]), and the stuck-radio bound when
+    /// [`rx_stuck_duration_ms`](Self::rx_stuck_duration_ms) returns `None`.
     fn cad_fail_max_duration_ms(&self) -> u32 {
         4_000
+    }
+    /// Under [`LbtRefusal::Requeue`]: how long the radio may report a reception in progress, with
+    /// no reception ending, before [`Radio::recover_rx_state`] runs and the TX goes ahead
+    /// (ZephCore `getRxStuckDuration`, `max(3 * mtu_airtime_ms, 10_000)`). `mtu_airtime_ms` is
+    /// the airtime of a [`MAX_TRANS_UNIT`] frame. `None` uses
+    /// [`cad_fail_max_duration_ms`](Self::cad_fail_max_duration_ms).
+    fn rx_stuck_duration_ms(&self, _mtu_airtime_ms: u32) -> Option<u32> {
+        None
+    }
+    /// Under [`LbtRefusal::Requeue`]: a packet whose first LBT refusal is this old or older is
+    /// sent with [`Radio::start_send_raw_no_lbt`] (ZephCore `getLbtCeilingMs`, `cad.ceiling`).
+    /// 0 means no ceiling.
+    fn lbt_ceiling_ms(&self) -> u32 {
+        0
     }
     /// Threshold passed to [`Radio::trigger_noise_floor_calibrate`] (`getInterferenceThreshold`).
     fn interference_threshold(&self) -> i16 {
@@ -585,6 +651,10 @@ struct InFlight {
     priority: u8,
     start: u32,
     expiry: u32,
+    /// [`Radio::rx_end_seq`] read before the start: a refusal waits for it to move.
+    rx_seq: u32,
+    /// Sent without the channel check (LBT ceiling).
+    forced: bool,
 }
 
 #[derive(Debug)]
@@ -634,8 +704,21 @@ pub struct Dispatcher<R: Radio, const POOL: usize = 32> {
     n_recv_direct: u32,
     tx_budget_ms: Option<u32>,
     last_budget_update: u32,
+    /// Hundredths of a ms of budget refill carried to the next update (ZephCore
+    /// `tx_budget_frac`).
+    tx_budget_frac: u8,
     lbt_busy_start: Option<u32>,
     lbt_next_warn: u32,
+    /// Longest refusal streak since the last reset.
+    lbt_streak_max: u32,
+    /// Refusals since the last clear-channel transmit (saturating).
+    lbt_refusals: u8,
+    /// Transmits sent without LBT because of the ceiling.
+    lbt_forced: u32,
+    /// A deferral is waiting for a reception to end (ZephCore `wait_rx_end`).
+    wait_rx_end: bool,
+    /// [`Radio::rx_end_seq`] when that deferral began.
+    rx_end_seq_seen: u32,
     err_flags: u16,
     send_retry_at: Option<u32>,
 }
@@ -685,8 +768,14 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             n_recv_direct: 0,
             tx_budget_ms: None,
             last_budget_update: 0,
+            tx_budget_frac: 0,
             lbt_busy_start: None,
             lbt_next_warn: 0,
+            lbt_streak_max: 0,
+            lbt_refusals: 0,
+            lbt_forced: 0,
+            wait_rx_end: false,
+            rx_end_seq_seen: 0,
             err_flags: 0,
             send_retry_at: None,
         }
@@ -751,13 +840,33 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         self.err_flags |= bits;
     }
 
-    /// Zeroes the packet counters and error flags, not the airtime totals (`resetStats`).
+    /// Zeroes the packet counters and error flags, not the airtime totals, and the LBT statistics
+    /// as [`reset_lbt_stats`](Self::reset_lbt_stats) does (`resetStats`).
     pub fn reset_stats(&mut self) {
         self.n_sent_flood = 0;
         self.n_sent_direct = 0;
         self.n_recv_flood = 0;
         self.n_recv_direct = 0;
         self.err_flags = 0;
+        self.reset_lbt_stats();
+    }
+
+    /// Listen-before-talk counters at `now` (ZephCore `formatLbtStatus`, the dispatcher's part).
+    pub fn lbt_stats(&self, now: u32) -> LbtStats {
+        let streak_ms = self.lbt_busy_start.map_or(0, |s| now.wrapping_sub(s));
+        LbtStats {
+            streak_ms,
+            max_ms: streak_ms.max(self.lbt_streak_max),
+            refusals: self.lbt_refusals,
+            forced: self.lbt_forced,
+        }
+    }
+
+    /// Zeroes the longest streak and the ceiling count (ZephCore `resetLbtStats`). The current
+    /// streak and the refusal count go on: they describe the packet still waiting.
+    pub fn reset_lbt_stats(&mut self) {
+        self.lbt_streak_max = 0;
+        self.lbt_forced = 0;
     }
 
     /// Copies `pkt` into the pool and queues it for processing at `at` (wrapping ms), as if it
@@ -942,6 +1051,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     fn ensure_budget<H: DispatchHandler>(&mut self, h: &H) {
         if self.tx_budget_ms.is_none() {
             self.tx_budget_ms = Some(Self::max_budget(h));
+            self.tx_budget_frac = 0;
         }
     }
 
@@ -952,22 +1062,42 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     /// `updateTxBudget`, in upstream (`f32`) or ZephCore (integer percent) arithmetic.
     fn update_budget<H: DispatchHandler>(&mut self, h: &H, now: u32) {
         let elapsed = now.wrapping_sub(self.last_budget_update);
-        let refill = match h.duty_cycle() {
+        match h.duty_cycle() {
             DutyCycle::AirtimeBudgetFactor(f) => {
                 let duty = 1.0f32 / (1.0 + f);
-                (elapsed as f32 * duty) as u32
+                let refill = (elapsed as f32 * duty) as u32;
+                if refill > 0 {
+                    let max = Self::max_budget(h);
+                    self.tx_budget_ms = Some(self.budget().saturating_add(refill).min(max));
+                    self.last_budget_update = now;
+                }
             }
             DutyCycle::Percent { pct, .. } => {
-                if pct == 0 || h.duty_cycle_window_ms() == 0 || elapsed == 0 {
+                let window = h.duty_cycle_window_ms();
+                if pct == 0 || window == 0 || elapsed == 0 {
                     return;
                 }
-                (u64::from(elapsed) * u64::from(pct) / 100) as u32
+                // ZephCore `Dispatcher.cpp:87-115`: every elapsed ms counts, the hundredths the
+                // division leaves are carried, and a whole window refills everything.
+                self.last_budget_update = now;
+                let max = Self::max_budget(h);
+                if elapsed >= window {
+                    self.tx_budget_ms = Some(max);
+                    self.tx_budget_frac = 0;
+                    return;
+                }
+                let credit = u64::from(elapsed) * u64::from(pct) + u64::from(self.tx_budget_frac);
+                // Below `window * pct / 100 + 1`, so it fits in u32; the remainder fits in u8.
+                let add = (credit / 100) as u32;
+                self.tx_budget_frac = (credit % 100) as u8;
+                let budget = self.budget().saturating_add(add);
+                if budget >= max {
+                    self.tx_budget_ms = Some(max);
+                    self.tx_budget_frac = 0;
+                } else {
+                    self.tx_budget_ms = Some(budget);
+                }
             }
-        };
-        if refill > 0 {
-            let max = Self::max_budget(h);
-            self.tx_budget_ms = Some(self.budget().saturating_add(refill).min(max));
-            self.last_budget_update = now;
         }
     }
 
@@ -1038,8 +1168,8 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 } else {
                     self.n_sent_direct = self.n_sent_direct.wrapping_add(1);
                 }
+                self.got_out(&of);
                 self.pool.free(of.h);
-                self.lbt_busy_start = None;
             }
             Some(TxOutcome::LbtRefused) => {
                 self.radio.on_send_finished();
@@ -1049,18 +1179,21 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                         h.log_tx_fail(p, p.raw_len());
                         self.pool.free(of.h);
                     }
-                    LbtRefusal::Requeue => self.on_lbt_refused(h, env, of.h, of.priority, now),
+                    LbtRefusal::Requeue => {
+                        self.on_lbt_refused(h, env, of.h, of.priority, now, of.rx_seq);
+                    }
                 }
             }
             Some(TxOutcome::Failed) => {
-                // The channel let us transmit (lost after SetTx): the LBT streak is over, as
-                // ZephCore ends it on any started TX (`Dispatcher.cpp:770`).
-                self.lbt_busy_start = None;
+                // The channel let us transmit (lost after SetTx), so the TX got out.
+                self.got_out(&of);
                 self.radio.on_send_finished();
                 self.fail_outbound(h, of);
             }
             None => {
                 if !tx_active && has_passed(now, of.expiry) {
+                    // ZephCore counts a started TX as out, whatever happens to it after.
+                    self.got_out(&of);
                     self.radio.on_send_finished();
                     self.fail_outbound(h, of);
                 } else {
@@ -1072,15 +1205,33 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         true
     }
 
+    /// A started TX was not refused by LBT (ZephCore `Dispatcher.cpp:623-638`, done there when the
+    /// start succeeds, here when the radio concludes, because the radio reports a refusal
+    /// afterwards). A clear-channel send ends the refusal streak; a send forced past the
+    /// ceiling is counted and the streak goes on.
+    fn got_out(&mut self, of: &InFlight) {
+        if of.forced {
+            self.lbt_forced = self.lbt_forced.saturating_add(1);
+            return;
+        }
+        if let Some(start) = self.lbt_busy_start.take() {
+            self.lbt_streak_max = self.lbt_streak_max.max(of.start.wrapping_sub(start));
+        }
+        self.lbt_refusals = 0;
+    }
+
     fn fail_outbound<H: DispatchHandler>(&mut self, h: &mut H, of: InFlight) {
         let p = self.pool.get(&of.h);
         h.log_tx_fail(p, 2 + p.path_byte_len() + usize::from(p.payload_len));
         self.pool.free(of.h);
     }
 
-    /// ZephCore `onLbtRefused`: requeue, warn every CAD period, escalate after starvation.
-    /// Used for every refusal under [`LbtRefusal::Requeue`]: an `LbtRefused` outcome and a
-    /// `Busy`/`NotReady` start error alike (ZephCore `Dispatcher.cpp:763-766`).
+    /// ZephCore `onLbtRefused` (`Dispatcher.cpp:380-422`): count the refusal, start the ceiling
+    /// clock, hold every TX until one retry draw from now, wait for the reception the CAD heard
+    /// to end, warn every CAD period, escalate after starvation, and put the packet back at the
+    /// front of its queue, due now (the hold keeps it back). Used for every refusal under
+    /// [`LbtRefusal::Requeue`]: an `LbtRefused` outcome and a `Busy`/`NotReady` start error alike.
+    /// `rx_seq` is [`Radio::rx_end_seq`] as read before the start.
     fn on_lbt_refused<H: DispatchHandler>(
         &mut self,
         h: &mut H,
@@ -1088,8 +1239,14 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         oh: PacketHandle,
         priority: u8,
         now: u32,
+        rx_seq: u32,
     ) {
-        let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+        let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
+        self.lbt_refusals = self.lbt_refusals.saturating_add(1);
+        self.pool.stamp_lbt_since(&oh, now);
+        self.hold_tx_until(now, now.wrapping_add(retry));
+        self.wait_for_rx_end(rx_seq);
+        self.send_retry_at = Some(self.next_tx_time);
         let max = h.cad_fail_max_duration_ms();
         match self.lbt_busy_start {
             None => {
@@ -1098,6 +1255,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             }
             Some(start) => {
                 let streak = now.wrapping_sub(start);
+                self.lbt_streak_max = self.lbt_streak_max.max(streak);
                 if now.wrapping_sub(self.lbt_next_warn) as i32 >= 0 {
                     self.err_flags |= ERR_EVENT_CAD_TIMEOUT;
                     self.lbt_next_warn = now.wrapping_add(max);
@@ -1111,8 +1269,7 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         }
         let p = self.pool.get(&oh);
         h.log_tx_requeued(p, p.raw_len());
-        self.pool
-            .queue_outbound(oh, priority, now.wrapping_add(retry));
+        self.pool.requeue_front(oh, priority, now);
     }
 
     // ---- RX -------------------------------------------------------------------------------
@@ -1205,17 +1362,20 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
     fn check_send<H: DispatchHandler>(&mut self, h: &mut H, env: &mut Env<'_>) {
         let now = env.ms.millis();
         self.send_retry_at = None;
-        // A hold ends when its time is reached, on any pass, so the stamp never ages into the
-        // wrong half of the 32-bit clock.
-        if !self.tx_held(now) {
+        let requeue = h.lbt_refusal() == LbtRefusal::Requeue;
+        // A hold ends when its time is passed (upstream) or reached (ZephCore), on any pass, so
+        // the stamp never ages into the wrong half of the 32-bit clock.
+        if !self.tx_held(now, requeue) {
             self.tx_hold = false;
         }
-        let requeue = h.lbt_refusal() == LbtRefusal::Requeue;
         if self.pool.outbound_count(now) == 0 {
             if requeue {
                 self.cad_busy_start = None;
+                // Only an empty queue ends a streak: a refused packet is still queued.
                 if self.pool.outbound_total() == 0 {
                     self.lbt_busy_start = None;
+                    self.lbt_refusals = 0;
+                    self.wait_rx_end = false;
                 }
             }
             return;
@@ -1243,18 +1403,17 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             }
         }
 
+        let rx_seq = self.radio.rx_end_seq();
         if requeue {
-            let receiving = self.radio.is_receiving();
-            let ready = self.radio.is_radio_ready();
-            if (receiving || !ready) && !self.channel_busy(h, env, now, true) {
+            if !self.zephcore_gates(h, env, now, rx_seq) {
                 return;
             }
         } else {
-            if self.tx_held(now) {
+            if self.tx_held(now, false) {
                 self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
                 return;
             }
-            if self.radio.is_receiving() && !self.channel_busy(h, env, now, false) {
+            if self.radio.is_receiving() && !self.upstream_channel_busy(h, env, now) {
                 return;
             }
         }
@@ -1288,39 +1447,62 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
                 || !self.radio.is_radio_ready()
                 || self.radio.is_tx_active())
         {
-            // ZephCore final gate (`Dispatcher.cpp:755-761`): requeue, no driver call.
-            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
-            self.pool
-                .queue_outbound(oh, priority, now.wrapping_add(retry));
+            // ZephCore final gate (`Dispatcher.cpp:601-611`): no driver call. The packet keeps
+            // its place at the front, due now and held by the hold, and its ceiling clock
+            // starts; it is not counted as a refusal.
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
+            self.pool.stamp_lbt_since(&oh, now);
+            self.pool.requeue_front(oh, priority, now);
+            self.hold_tx_until(now, now.wrapping_add(retry));
+            self.wait_for_rx_end(rx_seq);
+            self.send_retry_at = Some(self.next_tx_time);
             return;
         }
         if self.radio.is_tx_active() {
-            // Both policies: a radio that has published the previous outcome may still be
-            // re-arming RX. Upstream never sees this state, so requeueing changes nothing on
-            // its traffic, and a back-to-back TX is not lost.
-            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+            // Upstream only (ZephCore's final gate covers it): a radio that has published the
+            // previous outcome may still be re-arming RX. Upstream never sees this state, so
+            // requeueing changes nothing on its traffic, and a back-to-back TX is not lost.
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
             self.pool
                 .queue_outbound(oh, priority, now.wrapping_add(retry));
             return;
         }
 
-        match self.radio.start_send_raw(&raw[..len]) {
+        // ZephCore `cad.ceiling` (`Dispatcher.cpp:613-618`): refused for that long since the
+        // first refusal, so send without the channel check.
+        let ceiling = if requeue { h.lbt_ceiling_ms() } else { 0 };
+        let forced = ceiling != 0
+            && self
+                .pool
+                .lbt_since(&oh)
+                .is_some_and(|t| now.wrapping_sub(t) >= ceiling);
+        let started = if forced {
+            self.radio.start_send_raw_no_lbt(&raw[..len])
+        } else {
+            self.radio.start_send_raw(&raw[..len])
+        };
+        match started {
             Ok(()) => {
                 self.outbound = Some(InFlight {
                     h: oh,
                     priority,
                     start: now,
                     expiry: now.wrapping_add(max_airtime),
+                    rx_seq,
+                    forced,
                 });
                 self.cad_busy_start = None;
+                if requeue {
+                    self.wait_rx_end = false;
+                }
             }
             Err(TxStartError::Busy | TxStartError::NotReady) => {
                 if requeue {
-                    self.on_lbt_refused(h, env, oh, priority, now);
+                    self.on_lbt_refused(h, env, oh, priority, now, rx_seq);
                 } else {
                     // Busy (re-arming after a TX) or NotReady (reconfiguring) is transient and
                     // never reaches upstream's driver, so requeue rather than drop.
-                    let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+                    let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
                     self.pool
                         .queue_outbound(oh, priority, now.wrapping_add(retry));
                 }
@@ -1333,43 +1515,104 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         }
     }
 
-    /// Holds every transmit until `until` (strictly after it), from `now`. The only writer of
-    /// `next_tx_time` after [`start`](Self::start).
-    fn hold_tx_until(&mut self, now: u32, until: u32) {
-        self.next_tx_time = until;
-        self.tx_hold = true;
-        self.tx_hold_since = now;
-    }
-
-    /// Whether the hold is live at `now`: set, and `next_tx_time` not yet strictly passed,
-    /// counted from when it was set (so a stale stamp never holds again).
-    fn tx_held(&self, now: u32) -> bool {
-        self.tx_hold
-            && now.wrapping_sub(self.tx_hold_since)
-                <= self.next_tx_time.wrapping_sub(self.tx_hold_since)
-    }
-
-    /// The channel is busy. Returns true to force the TX after the CAD limit, false to retry.
-    fn channel_busy<H: DispatchHandler>(
+    /// ZephCore's gates between the duty cycle and the dequeue (`Dispatcher.cpp:504-578`).
+    /// Returns true when the TX may go ahead.
+    ///
+    /// 1. A deferral waiting for a reception to end sees [`Radio::rx_end_seq`] move: the hold
+    ///    restarts one retry draw after the reception's end, and the stuck-radio count starts
+    ///    over (a reception ended, so the radio is not stuck).
+    /// 2. The hold keeps every TX back until its time is reached.
+    /// 3. While the radio is receiving or not ready, hold for one retry draw and wait for the
+    ///    reception to end. Once that has lasted the stuck-radio bound, recover the radio and go
+    ///    ahead.
+    fn zephcore_gates<H: DispatchHandler>(
         &mut self,
         h: &mut H,
         env: &mut Env<'_>,
         now: u32,
-        zephcore: bool,
+        rx_seq: u32,
     ) -> bool {
-        if zephcore && self.tx_held(now) {
-            self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
+        if self.wait_rx_end && rx_seq != self.rx_end_seq_seen {
+            self.wait_rx_end = false;
+            self.cad_busy_start = None;
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
+            let lag = ms_since_rx_end(&self.radio, now);
+            self.hold_tx_until(now, now.wrapping_sub(lag).wrapping_add(retry));
+        }
+        if self.tx_held(now, true) {
+            self.send_retry_at = Some(self.next_tx_time);
             return false;
         }
+        self.tx_hold = false;
+
+        let receiving = self.radio.is_receiving();
+        let ready = self.radio.is_radio_ready();
+        if receiving || !ready {
+            let start = *self.cad_busy_start.get_or_insert(now);
+            let mtu_airtime = self.radio.est_airtime_ms(MAX_TRANS_UNIT);
+            let stuck = h
+                .rx_stuck_duration_ms(mtu_airtime)
+                .unwrap_or_else(|| h.cad_fail_max_duration_ms());
+            if now.wrapping_sub(start) > stuck {
+                self.err_flags |= ERR_EVENT_CAD_TIMEOUT;
+                self.radio.recover_rx_state();
+            } else {
+                // The fallback if no reception ends.
+                let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
+                self.hold_tx_until(now, now.wrapping_add(retry));
+                self.wait_for_rx_end(rx_seq);
+                self.send_retry_at = Some(self.next_tx_time);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Holds every transmit until `until`, from `now`. The only writer of `next_tx_time` after
+    /// [`start`](Self::start). A time already behind `now` holds nothing, as ZephCore's signed
+    /// compare.
+    fn hold_tx_until(&mut self, now: u32, until: u32) {
+        self.next_tx_time = until;
+        self.tx_hold = (until.wrapping_sub(now) as i32) >= 0;
+        self.tx_hold_since = now;
+    }
+
+    /// Whether the hold is live at `now`. Upstream holds until `next_tx_time` is strictly
+    /// passed; ZephCore (`reached_ends`) until it is reached. Counted from when the hold was set,
+    /// so a stale stamp never holds again.
+    fn tx_held(&self, now: u32, reached_ends: bool) -> bool {
+        if !self.tx_hold {
+            return false;
+        }
+        let elapsed = now.wrapping_sub(self.tx_hold_since);
+        let span = self.next_tx_time.wrapping_sub(self.tx_hold_since);
+        if reached_ends {
+            elapsed < span
+        } else {
+            elapsed <= span
+        }
+    }
+
+    /// Retry once a reception ends after `rx_seq` (ZephCore `waitForRxEnd`).
+    fn wait_for_rx_end(&mut self, rx_seq: u32) {
+        self.wait_rx_end = true;
+        self.rx_end_seq_seen = rx_seq;
+    }
+
+    /// Upstream: the channel is busy. Returns true to force the TX after the CAD limit, false to
+    /// retry.
+    fn upstream_channel_busy<H: DispatchHandler>(
+        &mut self,
+        h: &mut H,
+        env: &mut Env<'_>,
+        now: u32,
+    ) -> bool {
         let start = *self.cad_busy_start.get_or_insert(now);
         if now.wrapping_sub(start) > h.cad_fail_max_duration_ms() {
             self.err_flags |= ERR_EVENT_CAD_TIMEOUT;
-            if zephcore {
-                self.radio.recover_rx_state();
-            }
             true
         } else {
-            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng);
+            let retry = h.cad_fail_retry_delay_ms(&mut *env.rng, self.radio.lbt_slot_ms());
             self.hold_tx_until(now, now.wrapping_add(retry));
             self.send_retry_at = Some(self.next_tx_time.wrapping_add(1));
             false
@@ -1417,6 +1660,13 @@ pub(crate) mod test_support {
         pub maintenance: Option<u32>,
         pub incoming: VecDeque<(Vec<u8>, i8)>,
         pub sent: Vec<Vec<u8>>,
+        /// Receptions ended; stays 0 unless a test ends one.
+        pub rx_end_seq: u32,
+        /// When the last reception ended; 0 = unknown.
+        pub rx_end_ms: u32,
+        pub slot_ms: u32,
+        /// `start_send_raw_no_lbt` calls: no CAD, so `accept` is ignored.
+        pub no_lbt: u32,
         pending: Option<TxOutcome>,
     }
 
@@ -1446,6 +1696,10 @@ pub(crate) mod test_support {
                 maintenance: None,
                 incoming: VecDeque::new(),
                 sent: Vec::new(),
+                rx_end_seq: 0,
+                rx_end_ms: 0,
+                slot_ms: 0,
+                no_lbt: 0,
                 pending: None,
             }
         }
@@ -1551,6 +1805,23 @@ pub(crate) mod test_support {
         fn maintenance(&mut self, _now: u32) {
             self.maint_ticks += 1;
         }
+        fn lbt_slot_ms(&self) -> u32 {
+            self.slot_ms
+        }
+        fn rx_end_seq(&self) -> u32 {
+            self.rx_end_seq
+        }
+        fn last_rx_end_ms(&self) -> u32 {
+            self.rx_end_ms
+        }
+        fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+            self.no_lbt += 1;
+            let was = self.accept;
+            self.accept = true;
+            let r = self.start_send_raw(frame);
+            self.accept = was;
+            r
+        }
     }
 
     /// Settable millisecond clock.
@@ -1627,6 +1898,8 @@ mod tests {
     struct ZcHandler {
         duty: u8,
         window: u32,
+        /// `cad.ceiling`, ms; 0 = none.
+        ceiling: u32,
         action: RecvAction,
         received: StdVec<Packet>,
         successes: u32,
@@ -1639,6 +1912,7 @@ mod tests {
             Self {
                 duty: 0,
                 window: 1000,
+                ceiling: 0,
                 action: RecvAction::Release,
                 received: StdVec::new(),
                 successes: 0,
@@ -1652,8 +1926,15 @@ mod tests {
         fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {
             0
         }
-        fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng) -> u32 {
+        fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng, _lbt_slot_ms: u32) -> u32 {
             100
+        }
+        /// ZephCore `Dispatcher::getRxStuckDuration`.
+        fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+            Some(mtu_airtime_ms.saturating_mul(3).max(10_000))
+        }
+        fn lbt_ceiling_ms(&self) -> u32 {
+            self.ceiling
         }
         fn duty_cycle(&self) -> DutyCycle {
             DutyCycle::Percent {
@@ -1857,8 +2138,10 @@ mod tests {
         assert_eq!(f.free(), 32);
     }
 
-    /// Refusal arrives as `TxOutcome::LbtRefused` and is collected in the same
-    /// poll, so the timeline matches ZephCore's synchronous refusal.
+    /// UNIT-DISPATCH-003. The refusal arrives as `TxOutcome::LbtRefused` and is collected in the
+    /// same poll, so the timeline matches ZephCore's synchronous refusal. The packet is requeued
+    /// due now; the retry (200) is a hold, so the wait for a reception end still sees a due
+    /// packet.
     #[test]
     fn unit_dispatch_003_driver_refusal_preserves_priority_schedule_and_accounting() {
         let mut f = zc(0);
@@ -1871,7 +2154,7 @@ mod tests {
             f.d.pool().outbound_packet(0).map(|p| p.payload[0]),
             Some(0x5A)
         );
-        assert_eq!(f.d.pool().outbound_schedule(0), Some(200));
+        assert_eq!(f.d.pool().outbound_schedule(0), Some(100));
         assert_eq!(f.d.pool().peek_next_outbound_priority(200), 3);
         assert_eq!(f.d.stats().total_air_ms, 0);
         assert_eq!(f.d.stats().sent_flood, 0);
@@ -1943,6 +2226,8 @@ mod tests {
         assert_eq!(f.free(), 32);
     }
 
+    /// UNIT-DISPATCH-006: the stuck-radio bound is 10 s (ZephCore `getRxStuckDuration`), no
+    /// longer the 4 s CAD limit.
     #[test]
     fn unit_dispatch_006_persistent_rx_busy_recovers_and_resumes_sending() {
         let mut f = zc(0);
@@ -1954,9 +2239,67 @@ mod tests {
         assert_eq!(f.radio().attempts, 0);
         f.set(4102);
         f.poll();
+        assert_eq!(f.radio().recoveries, 0);
+        f.set(10_102);
+        f.poll();
         assert_eq!(f.radio().recoveries, 1);
         assert_eq!(f.radio().attempts, 1);
         assert_ne!(f.d.err_flags() & ERR_EVENT_CAD_TIMEOUT, 0);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// Without `rx_stuck_duration_ms` the stuck-radio bound falls back to the CAD limit.
+    #[test]
+    fn rx_stuck_defaults_to_cad_fail_max_duration() {
+        struct Short(ZcHandler);
+        impl DispatchHandler for Short {
+            fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {
+                0
+            }
+            fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, slot: u32) -> u32 {
+                self.0.cad_fail_retry_delay_ms(rng, slot)
+            }
+            fn lbt_refusal(&self) -> LbtRefusal {
+                LbtRefusal::Requeue
+            }
+            fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
+                self.0.on_recv(io, pkt)
+            }
+        }
+        let mut f = Fx::new(Short(ZcHandler::default()));
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // busy since 100, held until 200
+        f.set(4100);
+        f.poll(); // 4000 ms: not over the limit, held until 4200
+        assert_eq!(f.radio().recoveries, 0);
+        f.set(4200);
+        f.poll();
+        assert_eq!(f.radio().recoveries, 1);
+        assert_eq!(f.radio().attempts, 1);
+        f.radio().completion = true;
+        f.poll();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// The stuck-radio bound is given the airtime of a full frame, so a slow preset waits three
+    /// of them.
+    #[test]
+    fn rx_stuck_bound_scales_with_mtu_airtime() {
+        let mut f = zc(0);
+        f.radio().airtime = 5_000; // 15 s for three frames
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // busy since 100
+        f.set(15_100);
+        f.poll(); // 15 000 ms: not over the bound, held until 15 200
+        assert_eq!(f.radio().recoveries, 0);
+        f.set(15_200);
+        f.poll();
+        assert_eq!(f.radio().recoveries, 1);
         f.complete();
         assert_eq!(f.free(), 32);
     }
@@ -1974,36 +2317,23 @@ mod tests {
         assert_eq!(f.radio().attempts, 1);
         f.complete();
 
-        // A busy deferral holds until its time, then ends.
+        // A busy deferral holds until its time, which is reached exactly.
         let mut g = zc(0);
         g.radio().receiving = true;
         let p = g.packet();
         g.send(p, 0, 0);
         g.poll(); // hold until 200
-        assert_eq!(g.radio().attempts, 0);
+        assert_eq!(g.last_wake, Wake::At(200));
         g.radio().receiving = false;
-        g.set(201);
+        g.set(200);
         g.poll();
         assert_eq!(g.radio().attempts, 1);
         g.complete();
-        // 24.9 days after that hold, the channel is busy once more: the TX is held for a CAD
-        // retry (a fresh hold), not by the stale stamp until the next radio event.
+        // 24.9 days after that hold, a send on a clear channel is not held by the old stamp.
         g.set(200u32.wrapping_add(0x8000_0001));
-        g.radio().receiving = true;
         let p = g.packet();
         g.send(p, 0, 0);
         g.poll();
-        let t = g.now();
-        assert_eq!(g.last_wake, Wake::At(t + 100 + 1));
-        // And the busy-channel timeout still recovers the radio.
-        let start = t;
-        let mut now = t;
-        while now.wrapping_sub(start) <= 4_100 {
-            now = now.wrapping_add(100);
-            g.set(now);
-            g.poll();
-        }
-        assert_eq!(g.radio().recoveries, 1);
         assert_eq!(g.radio().attempts, 2);
         g.complete();
         assert_eq!(g.free(), 32);
@@ -2500,16 +2830,660 @@ mod tests {
         let p = f.packet();
         f.send(p, 4, 0);
         f.poll();
-        assert_eq!(f.d.pool().outbound_schedule(0), Some(200));
+        // Due now, held until the retry.
+        assert_eq!(f.d.pool().outbound_schedule(0), Some(100));
         assert_eq!(f.d.pool().outbound_priority(0), Some(4));
+        assert_eq!(f.last_wake, Wake::At(200));
         // A2: routed through onLbtRefused: logged, and the streak is counted
         assert_eq!(f.h.failures, 1);
         assert_eq!(f.d.lbt_busy_start, Some(100));
+        assert_eq!(f.d.lbt_stats(100).refusals, 1);
         f.radio().start_err = Some(TxStartError::TooLong);
         f.set(200);
         f.poll();
         assert_eq!(f.h.failures, 2);
         assert_eq!(f.free(), 32);
+    }
+
+    /// UNIT-DISPATCH-018: a busy deferral holds every transmit until the retry, even once the
+    /// channel clears.
+    #[test]
+    fn unit_dispatch_018_busy_deferral_holds_until_the_retry_after_the_channel_clears() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(200));
+        f.radio().receiving = false;
+        f.set(150); // RX ended, but the radio cannot say so (sequence constant)
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(200));
+        f.set(200);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// UNIT-DISPATCH-019: LBT refusals are counted, RX busy is not, and a send resets the count.
+    #[test]
+    fn unit_dispatch_019_refusals_counted_rx_busy_not_send_resets() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // RX-busy deferral
+        assert_eq!(f.d.lbt_stats(100).refusals, 0);
+        f.radio().receiving = false;
+        f.radio().accept = false;
+        f.set(200);
+        f.poll(); // LBT refusal 1
+        assert_eq!(f.d.lbt_stats(200).refusals, 1);
+        f.set(300);
+        f.poll(); // LBT refusal 2
+        assert_eq!(f.d.lbt_stats(300).refusals, 2);
+        f.radio().accept = true;
+        f.set(400);
+        f.poll();
+        assert_eq!(f.radio().sent.len(), 1);
+        assert_eq!(f.d.lbt_stats(400).max_ms, 200);
+        f.complete();
+        assert_eq!(f.d.lbt_stats(400).refusals, 0, "the send reset it");
+        assert_eq!(f.d.lbt_stats(400).max_ms, 200);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.radio().accept = false;
+        f.set(500);
+        f.poll();
+        assert_eq!(f.d.lbt_stats(500).refusals, 1);
+        f.radio().accept = true;
+        f.set(600);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// UNIT-DISPATCH-020 (the dispatcher's numbers; the text is formatted by the firmware):
+    /// streak, max and refusals; `reset_stats` clears max and the ceiling count only.
+    #[test]
+    fn unit_dispatch_020_lbt_stats_report_streaks_and_clear_with_stats() {
+        let mut f = zc(0);
+        assert_eq!(f.d.lbt_stats(100), LbtStats::default());
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.set(200);
+        f.poll();
+        assert_eq!(
+            f.d.lbt_stats(250),
+            LbtStats {
+                streak_ms: 150,
+                max_ms: 150,
+                refusals: 2,
+                forced: 0,
+            }
+        );
+        f.radio().accept = true;
+        f.set(300);
+        f.poll();
+        f.complete();
+        assert_eq!(
+            f.d.lbt_stats(300),
+            LbtStats {
+                streak_ms: 0,
+                max_ms: 200,
+                refusals: 0,
+                forced: 0,
+            }
+        );
+        f.d.reset_stats();
+        assert_eq!(f.d.lbt_stats(300), LbtStats::default());
+    }
+
+    /// `reset_lbt_stats` keeps the running streak and the refusal count, as ZephCore.
+    #[test]
+    fn reset_lbt_stats_keeps_the_running_streak_and_refusals() {
+        let mut f = zc(0);
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.set(200);
+        f.poll();
+        f.d.reset_lbt_stats();
+        let s = f.d.lbt_stats(260);
+        assert_eq!((s.streak_ms, s.max_ms, s.refusals), (160, 160, 2));
+        // The streak max is kept while a refusal streak goes on.
+        f.set(300);
+        f.poll();
+        f.d.reset_lbt_stats();
+        assert_eq!(f.d.lbt_stats(300).max_ms, 200);
+        f.d.lbt_streak_max = 7;
+        f.d.reset_lbt_stats();
+        assert_eq!(f.d.lbt_streak_max, 0);
+    }
+
+    /// UNIT-DISPATCH-021: a deferral retries one draw after the reception ends, not on its own
+    /// timer; an LBT refusal waits for the packet it heard the same way.
+    #[test]
+    fn unit_dispatch_021_deferral_retries_one_draw_after_the_reception_ends() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // hold-rx, fallback 200
+        f.radio().receiving = false;
+        f.radio().rx_end_seq = 1;
+        f.set(150);
+        f.poll(); // reception ended
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(250));
+        f.set(200);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        f.set(250);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+        // The re-queued packet stays due so the end is noticed.
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.set(300);
+        f.poll(); // refused, retry 400
+        assert_eq!(f.radio().attempts, 2);
+        assert_eq!(f.d.pool().outbound_count(300), 1);
+        f.radio().accept = true;
+        f.radio().rx_end_seq = 2;
+        f.set(330);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.set(400);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.set(430);
+        f.poll();
+        assert_eq!(f.radio().attempts, 3);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A reception that ended before the refusal's start does not restart the hold: the sequence
+    /// is read before the start, so only a later end counts.
+    #[test]
+    fn refusal_waits_for_an_end_after_its_own_start() {
+        let mut f = zc(0);
+        f.radio().rx_end_seq = 5;
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // refused at 100 with sequence 5: hold until 200
+        f.set(150);
+        f.poll();
+        assert_eq!(f.last_wake, Wake::At(200), "no end since: hold unchanged");
+        assert_eq!(f.radio().attempts, 1);
+        f.radio().accept = true;
+        f.set(200);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// The wait for a reception end is dropped once the queue is empty, so a later end does not
+    /// hold a new packet.
+    #[test]
+    fn empty_queue_drops_the_rx_end_wait() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // wait for an end, hold until 200
+        f.radio().receiving = false;
+        f.set(200);
+        f.poll();
+        f.complete(); // queue empty from here
+        f.poll();
+        assert!(!f.d.wait_rx_end);
+        f.radio().rx_end_seq = 1;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2, "sent at once");
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// UNIT-DISPATCH-022: recovery needs 10 s of RX busy with no reception ending.
+    #[test]
+    fn unit_dispatch_022_recovery_needs_10_s_without_a_reception_ending() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // busy since 100
+        f.set(6000);
+        f.radio().rx_end_seq = 1;
+        f.poll(); // one ended, the next began
+        f.set(6100);
+        f.poll(); // busy since 6100
+        f.set(15_000);
+        f.poll();
+        assert_eq!(f.radio().recoveries, 0);
+        assert_eq!(f.radio().attempts, 0);
+        f.set(16_200);
+        f.poll();
+        assert_eq!(f.radio().recoveries, 1);
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// UNIT-DISPATCH-023: the retry counts from the stamped reception end; a stamp over 2 s old
+    /// counts from now.
+    #[test]
+    fn unit_dispatch_023_retry_counts_from_the_stamped_reception_end() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // hold at 100
+        f.radio().receiving = false;
+        f.radio().rx_end_seq = 1;
+        f.radio().rx_end_ms = 150;
+        f.set(190);
+        f.poll(); // noticed 40 ms late
+        assert_eq!(f.radio().attempts, 0);
+        assert_eq!(f.last_wake, Wake::At(250)); // due 150 + 100
+        f.set(249);
+        f.poll();
+        assert_eq!(f.radio().attempts, 0);
+        f.set(250);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.set(3000);
+        f.poll(); // hold
+        f.radio().receiving = false;
+        f.radio().rx_end_seq = 2;
+        f.radio().rx_end_ms = 500;
+        f.set(3010);
+        f.poll(); // stamp 2.5 s old: from now
+        f.set(3109);
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.set(3110);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A reception that ended longer ago than one draw leaves no hold: the TX goes at once.
+    #[test]
+    fn rx_end_longer_ago_than_the_draw_does_not_hold() {
+        let mut f = zc(0);
+        f.radio().receiving = true;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll(); // hold until 200
+        f.radio().receiving = false;
+        f.radio().rx_end_seq = 1;
+        f.radio().rx_end_ms = 110;
+        f.set(1_500); // lag 1390 > retry 100
+        f.poll();
+        assert_eq!(f.radio().attempts, 1);
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    #[test]
+    fn ms_since_rx_end_edges() {
+        let mut r = FakeRadio::default();
+        assert_eq!(ms_since_rx_end(&r, 5_000), 0, "no stamp");
+        r.rx_end_ms = 3_000;
+        assert_eq!(ms_since_rx_end(&r, 3_000), 0);
+        assert_eq!(ms_since_rx_end(&r, 4_999), 1_999);
+        assert_eq!(ms_since_rx_end(&r, 5_000), 2_000);
+        assert_eq!(ms_since_rx_end(&r, 5_001), 0, "stale");
+        assert_eq!(ms_since_rx_end(&r, 2_999), 0, "stamp after now");
+        r.rx_end_ms = u32::MAX - 9;
+        assert_eq!(ms_since_rx_end(&r, 10), 20, "across the clock wrap");
+    }
+
+    /// UNIT-DISPATCH-025: the budget refill survives a long silence and keeps the division
+    /// remainder.
+    #[test]
+    fn unit_dispatch_025_budget_refill_survives_long_idle_and_carries_remainder() {
+        let mut f = Fx::new(ZcHandler {
+            duty: 10,
+            window: 3_600_000, // 360 s budget
+            ..ZcHandler::default()
+        });
+        f.radio().airtime = 400_000; // one send drains it
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        f.complete();
+        assert_eq!(f.d.stats().tx_budget_ms, 0);
+        f.radio().airtime = 100;
+        f.set(100 + 429_496_800); // 4.97 days: elapsed * 10 passes 2^32
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.radio().attempts, 2);
+        assert_eq!(f.d.stats().tx_budget_ms, 360_000);
+        f.complete();
+
+        let mut g = zc(10); // 100 ms budget, 50 ms threshold
+        let p = g.packet();
+        g.send(p, 0, 0);
+        g.poll();
+        g.complete();
+        let p = g.packet();
+        g.send(p, 0, 0);
+        g.poll(); // budget 0: held
+        g.set(115);
+        g.poll();
+        assert_eq!(g.d.stats().tx_budget_ms, 1);
+        g.set(130);
+        g.poll();
+        assert_eq!(g.d.stats().tx_budget_ms, 3, "5 ms carried");
+        g.set(600);
+        g.poll();
+        assert_eq!(g.radio().attempts, 2);
+        g.complete();
+        assert_eq!(g.free(), 32);
+
+        let mut h = zc(11); // 110 ms budget
+        let p = h.packet();
+        h.send(p, 0, 0);
+        h.poll();
+        h.complete();
+        let p = h.packet();
+        h.send(p, 0, 0);
+        for t in (100..=200).step_by(10) {
+            h.set(t);
+            h.poll();
+        }
+        assert_eq!(h.radio().attempts, 1);
+        assert_eq!(h.d.stats().tx_budget_ms, 21, "10 + 11 % of 100 ms");
+        h.set(1000);
+        h.poll();
+        h.complete();
+        assert_eq!(h.free(), 32);
+    }
+
+    /// A refill that reaches the maximum drops the carried remainder.
+    #[test]
+    fn budget_at_max_drops_the_remainder() {
+        let mut f = zc(10);
+        f.d.tx_budget_ms = Some(99);
+        f.d.tx_budget_frac = 50;
+        f.d.last_budget_update = 100;
+        f.d.update_budget(&f.h, 115); // +1.5 -> 100.0 = max
+        assert_eq!(f.d.stats().tx_budget_ms, 100);
+        assert_eq!(f.d.tx_budget_frac, 0);
+        // A whole window refills and clears the remainder too.
+        f.d.tx_budget_ms = Some(0);
+        f.d.tx_budget_frac = 99;
+        f.d.update_budget(&f.h, 115 + 1000);
+        assert_eq!(f.d.stats().tx_budget_ms, 100);
+        assert_eq!(f.d.tx_budget_frac, 0);
+        // No time elapsed: nothing changes.
+        f.d.tx_budget_ms = Some(5);
+        f.d.tx_budget_frac = 42;
+        f.d.update_budget(&f.h, 1115);
+        assert_eq!((f.d.stats().tx_budget_ms, f.d.tx_budget_frac), (5, 42));
+    }
+
+    /// UNIT-DISPATCH-026: a refused or gated packet keeps its place ahead of equal priorities.
+    #[test]
+    fn unit_dispatch_026_refused_or_gated_packet_keeps_its_place() {
+        for gate in [false, true] {
+            let mut f = zc(0);
+            if gate {
+                f.radio().block_final_gate = true;
+            } else {
+                f.radio().accept = false;
+            }
+            let a = f.packet();
+            let b = f.packet();
+            f.d.packet_mut(&b).payload[0] = 0xBB;
+            f.send(a, 3, 0);
+            f.send(b, 3, 0);
+            f.poll(); // a picked, refused / gated
+            assert_eq!(f.radio().attempts, u32::from(!gate));
+            assert_eq!(
+                f.d.pool().outbound_packet(0).map(|p| p.payload[0]),
+                Some(0xAA)
+            );
+            f.radio().accept = true;
+            f.radio().block_final_gate = false;
+            f.set(200);
+            f.poll();
+            f.complete();
+            f.poll();
+            f.complete();
+            assert_eq!(f.radio().sent, vec![vec![9u8, 0, 0xAA], vec![9u8, 0, 0xBB]]);
+            assert_eq!(f.free(), 32);
+        }
+    }
+
+    /// UNIT-DISPATCH-027: `cad.ceiling` sends without LBT once the first refusal is that old.
+    #[test]
+    fn unit_dispatch_027_ceiling_sends_without_lbt_once_the_first_refusal_is_that_old() {
+        let mut f = Fx::new(ZcHandler {
+            ceiling: 1000,
+            ..ZcHandler::default()
+        });
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.poll(); // first refusal at 100
+        for t in (200..=1000).step_by(100) {
+            f.set(t);
+            f.poll();
+        }
+        assert_eq!(f.radio().attempts, 10);
+        assert_eq!(f.radio().no_lbt, 0);
+        assert!(f.radio().sent.is_empty());
+        f.set(1100);
+        f.poll(); // 1000 ms after it
+        assert_eq!(f.radio().no_lbt, 1);
+        assert_eq!(f.radio().sent.len(), 1);
+        // The forced send does not end the streak. It is counted once the radio reports that it
+        // got out (ZephCore counts it at the start, which is synchronous there).
+        let s = f.d.lbt_stats(1100);
+        assert_eq!((s.refusals, s.streak_ms), (10, 1000), "streak not ended");
+        f.complete();
+        let s = f.d.lbt_stats(1100);
+        assert_eq!(s.forced, 1);
+        // An emptied queue drops the streak without folding it into the max (as ZephCore): the
+        // max is the last refusal, at 1000.
+        assert_eq!(s.max_ms, 900);
+        let p = f.packet();
+        f.send(p, 1, 0); // a new packet: own clock
+        f.set(1200);
+        f.poll();
+        f.set(1300);
+        f.poll();
+        assert_eq!(f.radio().no_lbt, 1);
+        assert_eq!(f.radio().sent.len(), 1);
+        f.radio().accept = true;
+        f.set(1400);
+        f.poll();
+        f.complete();
+        assert_eq!(f.radio().no_lbt, 1);
+        assert_eq!(f.radio().sent.len(), 2);
+        assert_eq!(f.free(), 32);
+        let s = f.d.lbt_stats(1400);
+        assert_eq!(
+            (s.refusals, s.forced, s.streak_ms),
+            (0, 1, 0),
+            "a clear send ends it"
+        );
+        assert_eq!(s.max_ms, 900);
+
+        let mut g = zc(0); // no ceiling: never forced
+        g.radio().accept = false;
+        let p = g.packet();
+        g.send(p, 1, 0);
+        for t in (100..=5000).step_by(100) {
+            g.set(t);
+            g.poll();
+        }
+        assert_eq!(g.radio().no_lbt, 0);
+        assert!(g.radio().sent.is_empty());
+        g.radio().accept = true;
+        g.set(5100);
+        g.poll();
+        g.complete();
+        assert_eq!(g.free(), 32);
+    }
+
+    /// The final gate starts the ceiling clock too (ZephCore stamps it there), without counting
+    /// a refusal.
+    #[test]
+    fn final_gate_starts_the_ceiling_clock_without_a_refusal() {
+        let mut f = Fx::new(ZcHandler {
+            ceiling: 1000,
+            ..ZcHandler::default()
+        });
+        f.radio().block_final_gate = true;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.poll(); // gated at 100
+        assert_eq!(f.d.lbt_stats(100).refusals, 0);
+        f.radio().accept = false;
+        f.radio().block_final_gate = false;
+        for t in (200..=1000).step_by(100) {
+            f.set(t);
+            f.poll();
+        }
+        assert_eq!(f.radio().no_lbt, 0);
+        f.set(1100);
+        f.poll();
+        assert_eq!(f.radio().no_lbt, 1, "1000 ms after the gate");
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// A forced send that the radio still refuses (a reception started) is not counted and keeps
+    /// its ceiling clock, so the next attempt is forced again.
+    #[test]
+    fn refused_forced_send_is_not_counted_and_stays_forced() {
+        let mut f = Fx::new(ZcHandler {
+            ceiling: 100,
+            ..ZcHandler::default()
+        });
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 1, 0);
+        f.poll(); // first refusal at 100
+        f.radio().start_err = Some(TxStartError::Busy);
+        f.set(200);
+        f.poll(); // forced, but the start fails
+        assert_eq!(f.radio().no_lbt, 1);
+        assert_eq!(f.d.lbt_stats(200).forced, 0);
+        assert_eq!(f.d.lbt_stats(200).refusals, 2);
+        f.radio().start_err = None;
+        f.set(300);
+        f.poll();
+        assert_eq!(f.radio().no_lbt, 2);
+        f.complete();
+        assert_eq!(f.d.lbt_stats(300).forced, 1);
+        assert_eq!(f.free(), 32);
+    }
+
+    /// The ceiling is a ZephCore behaviour: the upstream policy never sends without LBT.
+    #[test]
+    fn upstream_policy_ignores_the_ceiling() {
+        #[derive(Default)]
+        struct UpCeiling(UpHandler);
+        impl DispatchHandler for UpCeiling {
+            fn lbt_ceiling_ms(&self) -> u32 {
+                1
+            }
+            fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
+                self.0.on_recv(io, pkt)
+            }
+        }
+        let mut f = Fx::new(UpCeiling::default());
+        f.radio().start_err = Some(TxStartError::Busy);
+        let p = f.packet();
+        f.send(p, 0, 0);
+        for t in (100..=2000).step_by(50) {
+            f.set(t);
+            f.poll();
+        }
+        assert!(f.radio().attempts > 1);
+        assert_eq!(f.radio().no_lbt, 0);
+        f.radio().start_err = None;
+        f.set(3000);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// Every retry draw is handed the radio's LBT slot width.
+    #[test]
+    fn retry_draw_is_given_the_lbt_slot() {
+        struct Slots(ZcHandler, core::cell::RefCell<StdVec<u32>>);
+        impl DispatchHandler for Slots {
+            fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {
+                0
+            }
+            fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng, slot: u32) -> u32 {
+                self.1.borrow_mut().push(slot);
+                slot * 3
+            }
+            fn lbt_refusal(&self) -> LbtRefusal {
+                LbtRefusal::Requeue
+            }
+            fn on_recv(&mut self, io: &mut DispatchIo<'_>, pkt: &mut Packet) -> RecvAction {
+                self.0.on_recv(io, pkt)
+            }
+        }
+        let mut f = Fx::new(Slots(ZcHandler::default(), Default::default()));
+        f.radio().slot_ms = 13;
+        f.radio().accept = false;
+        let p = f.packet();
+        f.send(p, 0, 0);
+        f.poll();
+        assert_eq!(f.last_wake, Wake::At(139));
+        assert_eq!(*f.h.1.borrow(), [13]);
+        f.radio().accept = true;
+        f.set(139);
+        f.poll();
+        f.complete();
+        assert_eq!(f.free(), 32);
+    }
+
+    /// The hold under ZephCore ends when its time is reached; upstream's only once passed.
+    #[test]
+    fn hold_ends_on_reaching_for_zephcore_and_after_passing_upstream() {
+        let mut f = zc(0);
+        f.d.hold_tx_until(100, 150);
+        assert!(f.d.tx_held(149, true));
+        assert!(!f.d.tx_held(150, true));
+        assert!(f.d.tx_held(150, false));
+        assert!(!f.d.tx_held(151, false));
+        // A time already behind now holds nothing.
+        f.d.hold_tx_until(100, 90);
+        assert!(!f.d.tx_held(100, true));
+        assert!(!f.d.tx_held(100, false));
+        // Across the clock wrap.
+        f.d.hold_tx_until(u32::MAX - 5, 4);
+        assert!(f.d.tx_held(2, true));
+        assert!(!f.d.tx_held(4, true));
     }
 
     /// A radio whose transmit guard is closed answers `Blocked`: the frame is dropped (logged as a
