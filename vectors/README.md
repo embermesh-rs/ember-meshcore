@@ -381,7 +381,10 @@ defaults (`RepeaterMesh`, `RoomServerMesh`, `main_companion.cpp`) are **transcri
 * `prefs/guard/*` (3 defaults, 30 loads; `input.gps_guard`): the same, with `PrefsJson.cpp` built a
   second time with `CONFIG_ZEPHCORE_GPS_GUARD` (`gps.fence` and `gps.guard` after `ffix`; its entry
   points renamed `mcxg_*` by `build.rs`). Loads cover the sanitising of both keys (`fence` outside
-  -1..20000000 is -1, `guard` not 0 or 1 is 1) and a file without them.
+  -1..20000000 is -1, `guard` not 0 or 1 is 1) and a file without them. Exception, `fence-big`
+  (`fence:4294967296`): **64-bit-`long` dependent**. The host `atol` reads 4294967296, which the
+  `int32_t` field truncates to 0, in range, so the vector saves `fence:0`; a 32-bit `long`
+  saturates at 2147483647, out of range, so the ARM target reads -1.
 
 ### `cli.json` (22 sessions, 683 commands)
 ZephCore repeater CLI: the real `helpers/CommonCLI.cpp` plus `RepeaterMesh::handleCommand`,
