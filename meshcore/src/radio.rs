@@ -22,8 +22,13 @@ pub enum TxOutcome {
         /// Time on air in milliseconds.
         airtime_ms: u32,
     },
-    /// Listen-before-talk refused the transmission; nothing was sent.
+    /// The channel check found the channel busy, or the check or the start failed; nothing was
+    /// sent.
     LbtRefused,
+    /// Refused before the channel check: a frame was arriving, or the radio was not configured.
+    /// Nothing was sent. Unlike [`LbtRefused`](Self::LbtRefused) it says nothing about how
+    /// sensitive the channel check is.
+    Gated,
     /// The transmission failed.
     Failed,
 }
