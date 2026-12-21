@@ -57,9 +57,9 @@ use zeroize::Zeroizing;
 use crate::consts::*;
 pub use crate::dispatcher::InboundFull;
 use crate::dispatcher::{
-    AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle, Env,
-    ForwardLimits, LbtRefusal, LbtStats, PoolOps, RecvAction, Wake, ms_since_rx_end, obtain_into,
-    queue_forward_into, send_packet_into, upstream_rx_delay_ms,
+    AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle,
+    ERR_EVENT_FULL, Env, ForwardLimits, LbtRefusal, LbtStats, PoolOps, RecvAction, Wake,
+    ms_since_rx_end, obtain_into, queue_forward_into, send_packet_into, upstream_rx_delay_ms,
 };
 use crate::envelope::{self, Envelope, KeyCtx, KeyRole};
 use crate::identity::{GroupChannel, Identity, LocalIdentity};
@@ -1538,6 +1538,12 @@ fn route_recv<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mut Packet
     RecvAction::Release
 }
 
+/// Reports a packet that is not repeated because forwards may not take another slot.
+fn refuse_forward<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) {
+    *ctx.err_flags |= ERR_EVENT_FULL;
+    h.log_tx_fail(pkt, pkt.raw_len());
+}
+
 fn forward_multipart_direct<H: MeshHandler>(
     h: &mut H,
     ctx: &mut MeshCtx<'_>,
@@ -1557,6 +1563,9 @@ fn forward_multipart_direct<H: MeshHandler>(
 }
 
 /// `routeDirectRecvAcks`: the extra multipart ACKs, then the ACK, along the remaining path.
+///
+/// Where forwards are limited and there are slots for only some of them, the ACK itself goes and
+/// the extra ones are left out. Each one left out is reported as a failed transmission.
 fn route_direct_acks<H: MeshHandler>(
     h: &mut H,
     ctx: &mut MeshCtx<'_>,
@@ -1575,6 +1584,17 @@ fn route_direct_acks<H: MeshHandler>(
         p.header = (p.header & !PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT;
     };
     let mut extra = h.extra_ack_transmit_count();
+    let room = match ctx.pool.forward_room() {
+        usize::MAX => usize::MAX, // not limited: as upstream, whatever the pool still gives
+        n => n.min(ctx.pool.free_count()),
+    };
+    for _ in room..usize::from(extra) + 1 {
+        refuse_forward(h, ctx, pkt);
+    }
+    let Some(room_for_extra) = room.checked_sub(1) else {
+        return;
+    };
+    extra = extra.min(u8::try_from(room_for_extra).unwrap_or(u8::MAX));
     while extra > 0 {
         if let Some(a1) = ctx.create_multi_ack_bytes(ack, extra) {
             direct(ctx, &a1);
@@ -1779,7 +1799,6 @@ fn recv_advert<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &Packet) -
 mod tests {
     use super::*;
     use crate::crypto::{encrypt_then_mac, mac_then_decrypt};
-    use crate::dispatcher::ERR_EVENT_FULL;
     use crate::dispatcher::test_support::*;
     use std::vec;
     use std::vec::Vec as StdVec;
@@ -1832,6 +1851,9 @@ mod tests {
         filter: bool,
         accept_path: bool,
         extra_acks: u8,
+        limits: ForwardLimits,
+        /// Every packet reported as a failed transmission.
+        failed: StdVec<Packet>,
         throttle: bool,
         jitter: u32,
         maint_in: Option<u32>,
@@ -1874,6 +1896,12 @@ mod tests {
         }
         fn extra_ack_transmit_count(&self) -> u8 {
             self.extra_acks
+        }
+        fn forward_limits(&self, _pool: usize) -> ForwardLimits {
+            self.limits
+        }
+        fn log_tx_fail(&mut self, p: &Packet, _len: usize) {
+            self.failed.push(p.clone());
         }
         fn mac_fail_throttle(&self) -> bool {
             self.throttle
@@ -2547,6 +2575,51 @@ mod tests {
         for i in 0..pool.outbound_total() {
             assert_eq!(pool.outbound_is_forward(i), i < forwards, "packet {i}");
         }
+    }
+
+    /// With too few slots for the ACK and its extra copies, the ACK itself is what goes out. What
+    /// does not is reported, and sets the pool-full error bit.
+    #[test]
+    fn the_plain_ack_gets_the_last_forward_slot() {
+        let dh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT);
+        let mph = hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_DIRECT);
+        for (reserve, sent, failed) in [
+            (0, vec![mph, mph, dh], 0),
+            (29, vec![mph, mph, dh], 0),
+            (30, vec![mph, dh], 1),
+            (31, vec![dh], 2),
+            (32, vec![], 3),
+        ] {
+            let (mut a, _, _) = nodes();
+            a.h.forward = true;
+            a.h.extra_acks = 2;
+            a.h.limits.reserve = reserve;
+            let x = other(&[a.hash()]);
+            a.rx(&frame(dh, 2, &[a.hash(), x], &[4, 3, 2, 1]));
+            assert_eq!(a.h.failed.len(), failed, "reserve {reserve}");
+            let full = a.mesh.dispatcher().err_flags() & ERR_EVENT_FULL != 0;
+            assert_eq!(full, failed != 0, "reserve {reserve}");
+            let out: StdVec<u8> = a.flush_tx(2000).iter().map(|f| f[0]).collect();
+            assert_eq!(out, sent, "reserve {reserve}");
+            assert_eq!(a.free(), 32);
+        }
+
+        // The same if this node's own packets have taken the slots the reserve leaves.
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        a.h.extra_acks = 1;
+        a.h.limits.reserve = 8;
+        a.poll();
+        a.ctx(|_, c| {
+            for i in 0..30 {
+                let p = c.create_control_data(&[0x80, i]).unwrap();
+                c.send_zero_hop(p, None, 60_000);
+            }
+        });
+        let x = other(&[a.hash()]);
+        a.rx(&frame(dh, 2, &[a.hash(), x], &[4, 3, 2, 1]));
+        assert_eq!(a.h.failed.len(), 1);
+        assert_eq!(a.flush_tx(1000), vec![frame(dh, 1, &[x], &[4, 3, 2, 1])]);
     }
 
     #[test]

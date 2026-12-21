@@ -429,6 +429,7 @@ pub(crate) trait PoolOps {
     fn get_mut(&mut self, h: &PacketHandle) -> &mut Packet;
     fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32);
     fn queue_forward(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) -> bool;
+    fn forward_room(&self) -> usize;
     fn free_count(&self) -> usize;
     fn outbound_total(&self) -> usize;
     fn outbound_packet(&self, i: usize) -> Option<&Packet>;
@@ -454,6 +455,9 @@ impl<const N: usize> PoolOps for PacketPool<N> {
     }
     fn queue_forward(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) -> bool {
         PacketPool::queue_forward(self, h, priority, scheduled_for)
+    }
+    fn forward_room(&self) -> usize {
+        PacketPool::forward_room(self)
     }
     fn free_count(&self) -> usize {
         PacketPool::free_count(self)

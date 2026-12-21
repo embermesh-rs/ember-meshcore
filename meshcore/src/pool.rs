@@ -157,8 +157,7 @@ impl<const N: usize> PacketPool<N> {
         let slot = usize::from(h.0);
         // Its own slot does not count: it is the one being asked for.
         self.foreign[slot] = false;
-        let held = self.foreign.iter().filter(|&&f| f).count();
-        if held + usize::from(self.forward_reserve) >= N {
+        if self.forward_room() == 0 {
             self.free(h);
             return false;
         }
@@ -167,6 +166,16 @@ impl<const N: usize> PacketPool<N> {
         self.first_due[slot] = scheduled_for;
         self.requeue_back(h, priority, scheduled_for);
         true
+    }
+
+    /// How many more slots the forward reserve lets [`queue_forward`](Self::queue_forward) take;
+    /// `usize::MAX` without a reserve. The slots need not be free.
+    pub(crate) fn forward_room(&self) -> usize {
+        if self.forward_reserve == 0 {
+            return usize::MAX;
+        }
+        let held = self.foreign.iter().filter(|&&f| f).count();
+        N.saturating_sub(held + usize::from(self.forward_reserve))
     }
 
     /// Marks a slot that holds a received packet waiting to be looked at, so it counts against
