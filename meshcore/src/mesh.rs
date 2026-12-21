@@ -58,7 +58,8 @@ use crate::consts::*;
 pub use crate::dispatcher::InboundFull;
 use crate::dispatcher::{
     AirtimeAccounting, DispatchHandler, DispatchIo, Dispatcher, DispatcherStats, DutyCycle, Env,
-    LbtRefusal, PoolOps, RecvAction, Wake, obtain_into, send_packet_into, upstream_rx_delay_ms,
+    LbtRefusal, LbtStats, PoolOps, RecvAction, Wake, ms_since_rx_end, obtain_into,
+    send_packet_into, upstream_rx_delay_ms,
 };
 use crate::envelope::{self, Envelope, KeyCtx, KeyRole};
 use crate::identity::{GroupChannel, Identity, LocalIdentity};
@@ -214,6 +215,18 @@ impl<'a> MeshCtx<'a> {
         self.radio.est_airtime_ms(len)
     }
 
+    /// The radio's listen-before-talk slot width ([`Radio::lbt_slot_ms`]); 0 means unknown.
+    pub fn lbt_slot_ms(&self) -> u32 {
+        self.radio.lbt_slot_ms()
+    }
+
+    /// Milliseconds since the last reception ended; 0 when the radio has no stamp or it is over
+    /// [`RX_END_LAG_MAX_MS`](crate::dispatcher::RX_END_LAG_MAX_MS) old (ZephCore
+    /// `msSinceRxEnd`). A forward delay counted from the reception end subtracts it.
+    pub fn ms_since_rx_end(&self) -> u32 {
+        ms_since_rx_end(self.radio, self.ms.millis())
+    }
+
     /// Free pool slots.
     pub fn free_slots(&self) -> usize {
         self.pool.free_count()
@@ -252,12 +265,6 @@ impl<'a> MeshCtx<'a> {
     /// Schedule time of the `i`th queued packet (ZephCore `getOutboundSchedule`).
     pub fn outbound_schedule(&self, i: usize) -> Option<u32> {
         self.pool.outbound_schedule(i)
-    }
-
-    /// Moves the `i`th queued packet to `at` (ZephCore `rescheduleOutbound`, for reactive
-    /// backoff); false if out of range.
-    pub fn reschedule_outbound(&mut self, i: usize, at: u32) -> bool {
-        self.pool.reschedule_outbound(i, at)
     }
 
     /// Removes the `i`th queued packet and frees its slot (`removeOutboundByIdx`); false if `i`
@@ -757,13 +764,22 @@ pub trait MeshHandler {
         upstream_rx_delay_ms(score, airtime_ms)
     }
     /// Busy-channel retry delay; upstream `Mesh` overrides the dispatcher's 200 ms with
-    /// `next_int(1, 4) * 120` (`Mesh.cpp:30-32`).
-    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng) -> u32 {
+    /// `next_int(1, 4) * 120` (`Mesh.cpp:30-32`). ZephCore draws a whole number of
+    /// `lbt_slot_ms` slots ([`DispatchHandler::cad_fail_retry_delay_ms`]).
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, _lbt_slot_ms: u32) -> u32 {
         rng.next_int(1, 4) * 120
     }
     /// See [`DispatchHandler::cad_fail_max_duration_ms`].
     fn cad_fail_max_duration_ms(&self) -> u32 {
         4_000
+    }
+    /// See [`DispatchHandler::rx_stuck_duration_ms`].
+    fn rx_stuck_duration_ms(&self, _mtu_airtime_ms: u32) -> Option<u32> {
+        None
+    }
+    /// See [`DispatchHandler::lbt_ceiling_ms`].
+    fn lbt_ceiling_ms(&self) -> u32 {
+        0
     }
     /// See [`DispatchHandler::interference_threshold`].
     fn interference_threshold(&self) -> i16 {
@@ -836,7 +852,7 @@ pub trait MeshHandler {
     /// before payload dispatch. This is ZephCore's contention insertion point (`Mesh.cpp:169-178`:
     /// record the dupe if tracked, else track it passively).
     fn on_flood_heard(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
-    /// A flood packet was found in the seen table: a duplicate was heard (for reactive backoff).
+    /// A flood packet was found in the seen table: a duplicate was heard.
     fn on_duplicate_heard(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) {}
     /// A flood packet is being forwarded: this node's hash was appended, and the retransmit
     /// delay is asked for next (ZephCore `trackRetransmit`, `Mesh.cpp:423-424`).
@@ -1154,9 +1170,19 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
         self.dispatcher.stats()
     }
 
-    /// Zeroes the dispatcher's packet counters and error flags (`resetStats`).
+    /// Zeroes the dispatcher's packet counters, error flags and LBT statistics (`resetStats`).
     pub fn reset_stats(&mut self) {
         self.dispatcher.reset_stats();
+    }
+
+    /// Listen-before-talk counters at `now` ([`Dispatcher::lbt_stats`]).
+    pub fn lbt_stats(&self, now: u32) -> LbtStats {
+        self.dispatcher.lbt_stats(now)
+    }
+
+    /// Zeroes the longest LBT streak and the ceiling count ([`Dispatcher::reset_lbt_stats`]).
+    pub fn reset_lbt_stats(&mut self) {
+        self.dispatcher.reset_lbt_stats();
     }
 
     /// Sets `bits` in the dispatcher's `ERR_EVENT_*` flags (`_err_flags |= bits`), e.g.
@@ -1188,11 +1214,17 @@ impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
     fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
         self.h.rx_delay_ms(score, airtime_ms)
     }
-    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng) -> u32 {
-        self.h.cad_fail_retry_delay_ms(rng)
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+        self.h.cad_fail_retry_delay_ms(rng, lbt_slot_ms)
     }
     fn cad_fail_max_duration_ms(&self) -> u32 {
         self.h.cad_fail_max_duration_ms()
+    }
+    fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+        self.h.rx_stuck_duration_ms(mtu_airtime_ms)
+    }
+    fn lbt_ceiling_ms(&self) -> u32 {
+        self.h.lbt_ceiling_ms()
     }
     fn interference_threshold(&self) -> i16 {
         self.h.interference_threshold()
@@ -3340,45 +3372,80 @@ mod tests {
         assert_eq!(a.mesh.radio().maint_ticks, 1);
     }
 
+    /// The LBT hooks of a [`MeshHandler`] reach the dispatcher: the retry draw gets the slot,
+    /// the ceiling sends without LBT, and `MeshCtx` and `Mesh` expose the slot, the reception lag
+    /// and the statistics.
     #[test]
-    fn hooks_can_reschedule_pending_retransmits() {
-        // ZephCore's reactive backoff: on a duplicate, push our queued copy back.
-        struct Backoff(H);
-        impl MeshHandler for Backoff {
-            fn allow_packet_forward(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> bool {
-                true
+    fn lbt_hooks_reach_the_dispatcher() {
+        struct Lbt;
+        impl MeshHandler for Lbt {
+            fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {
+                0
             }
-            fn retransmit_delay_ms(&mut self, _c: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
-                1000
+            fn cad_fail_retry_delay_ms(&self, _rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+                lbt_slot_ms * 2
             }
-            fn on_duplicate_heard(&mut self, c: &mut MeshCtx<'_>, p: &Packet) {
-                let hash = p.packet_hash();
-                for i in 0..c.outbound_total() {
-                    if c.outbound_packet(i)
-                        .is_some_and(|q| q.packet_hash() == hash)
-                    {
-                        let at = c.millis() + 5000;
-                        assert!(c.reschedule_outbound(i, at));
-                    }
-                }
-                self.0.events.push(Ev::Dup);
+            fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+                Some(mtu_airtime_ms * 5)
+            }
+            fn lbt_ceiling_ms(&self) -> u32 {
+                100
+            }
+            fn lbt_refusal(&self) -> LbtRefusal {
+                LbtRefusal::Requeue
             }
         }
         let (mut a, _, _) = nodes();
-        let mut h = Backoff(H::default());
-        let f = frame(0x09, 0, &[], &[0x55, 0x66, 1, 2, 3]);
+        let mut h = Lbt;
+        a.mesh.radio().slot_ms = 30;
+        a.mesh.radio().rx_end_ms = 990;
+        a.mesh.radio().accept = false;
         let mut env = Env {
             ms: &a.clock,
             rtc: &mut a.rtc,
             rng: &mut a.rng,
         };
-        a.mesh.radio().push(&f);
+        let (slot, lag) = a.mesh.with_ctx(&mut h, &mut env, |_, ctx| {
+            let p = ctx.obtain_new_packet().unwrap();
+            ctx.packet_mut(&p).header = hdr(PAYLOAD_TYPE_RAW_CUSTOM, ROUTE_TYPE_DIRECT);
+            ctx.packet_mut(&p).payload_len = 1;
+            ctx.send_packet(p, 0, 0);
+            (ctx.lbt_slot_ms(), ctx.ms_since_rx_end())
+        });
+        assert_eq!((slot, lag), (30, 10));
+        // Refused at 1000: held two slots.
+        assert_eq!(a.mesh.poll(&mut h, &mut env), Wake::At(1060));
+        let s = a.mesh.lbt_stats(1000);
+        assert_eq!((s.refusals, s.streak_ms), (1, 0));
+        a.clock.set(1060);
+        a.mesh.poll(&mut h, &mut env); // refused again
+        a.clock.set(1120);
+        a.mesh.poll(&mut h, &mut env); // 120 ms after the first refusal: no LBT
+        assert_eq!(a.mesh.radio().no_lbt, 1);
+        assert_eq!(a.mesh.radio().sent.len(), 1);
+        a.mesh.radio().completion = true;
         a.mesh.poll(&mut h, &mut env);
-        assert_eq!(a.mesh.dispatcher().pool().outbound_schedule(0), Some(2000));
-        a.mesh.radio().push(&f);
+        assert_eq!(a.mesh.lbt_stats(1120).forced, 1);
+        a.mesh.reset_lbt_stats();
+        assert_eq!(a.mesh.lbt_stats(1120).forced, 0);
+        a.mesh.radio().completion = false;
+
+        // The stuck-radio bound comes from the handler: 5 frames of 100 ms.
+        a.mesh.radio().receiving = true;
+        a.mesh.with_ctx(&mut h, &mut env, |_, ctx| {
+            let p = ctx.obtain_new_packet().unwrap();
+            ctx.packet_mut(&p).header = hdr(PAYLOAD_TYPE_RAW_CUSTOM, ROUTE_TYPE_DIRECT);
+            ctx.packet_mut(&p).payload_len = 1;
+            ctx.send_packet(p, 0, 0);
+        });
+        a.mesh.poll(&mut h, &mut env); // busy since 1120
+        a.clock.set(1620);
         a.mesh.poll(&mut h, &mut env);
-        assert_eq!(h.0.events, vec![Ev::Dup]);
-        assert_eq!(a.mesh.dispatcher().pool().outbound_schedule(0), Some(6000));
+        assert_eq!(a.mesh.radio().recoveries, 0);
+        a.clock.set(1680);
+        a.mesh.poll(&mut h, &mut env);
+        assert_eq!(a.mesh.radio().recoveries, 1);
+        a.mesh.reset_stats();
     }
 
     #[test]

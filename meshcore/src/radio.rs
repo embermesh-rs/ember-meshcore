@@ -13,7 +13,8 @@ pub struct RxMeta {
     pub rssi_dbm: i16,
 }
 
-/// Result of a transmission started with [`Radio::start_send_raw`].
+/// Result of a transmission started with [`Radio::start_send_raw`] or
+/// [`Radio::start_send_raw_no_lbt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxOutcome {
     /// Frame went out; `airtime_ms` is the measured time on air.
@@ -103,5 +104,30 @@ pub trait Radio {
     /// Packet counters.
     fn stats(&self) -> RadioStats {
         RadioStats::default()
+    }
+    /// Width of one listen-before-talk slot in ms: one CAD plus the RX-to-TX turnaround, so two
+    /// nodes whose CADs start closer than this both read the channel as clear (ZephCore
+    /// `getLbtSlotMs`). 0 means unknown; the caller then uses a fallback width.
+    fn lbt_slot_ms(&self) -> u32 {
+        0
+    }
+    /// Count of receptions that have ended, a packet or a CRC/header error, wrapping (ZephCore
+    /// `getRxEndSeq`). A deferred transmit waits for it to move. A radio that cannot tell keeps
+    /// it constant, and the dispatcher then retries on its timer only.
+    fn rx_end_seq(&self) -> u32 {
+        0
+    }
+    /// When the last reception ended, on the same time base as the mesh's
+    /// [`MillisClock`](crate::time::MillisClock); 0 means unknown (ZephCore
+    /// `getLastRxEndMillis`). The retry after a reception counts from here.
+    fn last_rx_end_ms(&self) -> u32 {
+        0
+    }
+    /// Starts transmitting `frame` without the listen-before-talk channel check (ZephCore
+    /// `startSendRawNoLbt`). The dispatcher uses it once a packet has been refused for longer
+    /// than [`DispatchHandler::lbt_ceiling_ms`](crate::dispatcher::DispatchHandler::lbt_ceiling_ms).
+    /// A reception in progress may still refuse it. The default runs the normal start.
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        self.start_send_raw(frame)
     }
 }
