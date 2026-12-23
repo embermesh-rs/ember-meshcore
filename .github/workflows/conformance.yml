@@ -2,9 +2,13 @@ name: Conformance
 
 # The C++ oracle (upstream MeshCore and ZephCore): the committed golden vectors are what it
 # generates, and the Rust code agrees with it. Slow: it compiles the C++ oracle.
+# Pull requests, and pushes to dev and main only: a push to a branch with an open pull request
+# would run everything twice. For a branch without one, start it by hand (workflow_dispatch).
 on:
   push:
+    branches: [dev, main]
   pull_request:
+  workflow_dispatch:
 
 # Read-only token; nothing here needs more and no secrets are used.
 permissions:
