@@ -1122,6 +1122,9 @@ impl<R: Radio, const POOL: usize> Mesh<R, POOL> {
         env: &mut Env<'_>,
         f: impl FnOnce(&mut H, &mut MeshCtx<'_>) -> T,
     ) -> T {
+        // The poll sets it too, but this may come before the first one.
+        self.dispatcher
+            .set_forward_reserve(h.forward_limits(POOL).reserve);
         let mut io = self.dispatcher.io(env);
         let mut ctx = MeshCtx::new(
             &mut io,
@@ -2220,6 +2223,28 @@ mod tests {
         let mut p = Packet::new();
         assert!(crate::dispatcher::try_parse_packet(&mut p, f));
         p
+    }
+
+    /// The reserve holds for role code that forwards before the first poll, and for one that
+    /// changed since the last.
+    #[test]
+    fn send_forward_keeps_to_the_reserve_before_the_first_poll() {
+        let (mut a, _, _) = nodes();
+        a.h.limits.reserve = 31;
+        let forward = |_: &mut H, ctx: &mut MeshCtx<'_>| {
+            let h = ctx.create_raw_data(&[1]).unwrap();
+            ctx.send_forward(h, 0, 0)
+        };
+        assert!(a.ctx(forward));
+        assert!(!a.ctx(forward));
+        assert_eq!((a.queued(), a.free()), (1, 31));
+        assert_ne!(a.mesh.stats().err_flags & ERR_EVENT_FULL, 0);
+        a.h.limits.reserve = 30;
+        assert!(a.ctx(forward));
+        assert!(!a.ctx(forward));
+        // Without a limit, as before.
+        a.h.limits.reserve = 0;
+        assert!(a.ctx(forward));
     }
 
     #[test]
