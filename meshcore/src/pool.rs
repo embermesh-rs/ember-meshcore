@@ -211,6 +211,13 @@ impl<const N: usize> PacketPool<N> {
         })
     }
 
+    /// When the `i`th queued packet will have waited `max_wait_ms` (wrapping ms) if it is a
+    /// forward; see [`forward_overdue`](Self::forward_overdue).
+    pub(crate) fn forward_expiry(&self, i: usize, max_wait_ms: u32) -> Option<u32> {
+        let slot = usize::from(self.outbound.get(i)?.slot);
+        self.foreign[slot].then(|| self.first_due[slot].wrapping_add(max_wait_ms))
+    }
+
     /// Puts a packet that could not be sent at the back of the queue. Whose packet it is, and
     /// when it was first due and first refused, are kept.
     pub(crate) fn requeue_back(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {

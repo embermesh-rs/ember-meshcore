@@ -1008,11 +1008,13 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         if !h.deadline_maintenance() {
             self.per_poll_upkeep(h, now);
         }
-        if self.outbound.is_some() && !self.check_outbound(h, env) {
+        let in_flight = self.outbound.is_some() && !self.check_outbound(h, env);
+        // After a refusal has put its packet back, and before the receive drain, so that what it
+        // frees is there for the frames. On every poll: `wake` counts on it.
+        self.limit_forwards(h, now);
+        if in_flight {
             return self.wake(h, env.ms.millis());
         }
-        // Before the receive drain, so that what it frees is there for the frames.
-        self.limit_forwards(h, now);
         self.process_due_inbound(h, env);
         self.check_recv(h, env);
         self.check_send(h, env);
@@ -1104,6 +1106,21 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
             && let Some(t) = self.next_floor_calib
         {
             s.at(t.wrapping_add(1));
+        }
+        let max_wait_ms = h.forward_limits(POOL).max_wait_ms;
+        // 0 is no limit, and one over half the clock range is never reached.
+        if (1..=i32::MAX as u32).contains(&max_wait_ms) {
+            for i in 0..self.pool.outbound_total() {
+                // `Now` only for what the next poll drops, so it cannot repeat for ever.
+                if self.pool.forward_overdue(i, now, max_wait_ms) {
+                    return Wake::Now;
+                }
+                if let Some(t) = self.pool.forward_expiry(i, max_wait_ms)
+                    && is_future(t, now)
+                {
+                    s.at(t);
+                }
+            }
         }
         if let Some(of) = &self.outbound {
             // The radio's completion event is the normal wake; the timeout is a backstop.
@@ -2851,6 +2868,90 @@ mod tests {
         f.set(100 + 24 * 3_600_000);
         f.poll();
         assert_eq!(f.d.pool().outbound_total(), 1);
+    }
+
+    /// A forward this node may not send for lack of budget still leaves on time: the wake comes at
+    /// its limit when that is sooner than the budget, and the poll then drops it.
+    #[test]
+    fn a_forward_waiting_for_budget_wakes_at_its_limit() {
+        for (max_wait_ms, wake) in [(0, 601), (200, 300), (1000, 601)] {
+            let mut f = spent(AdminExempt::Local);
+            f.h.limits.max_wait_ms = max_wait_ms;
+            f.h.action = RecvAction::Retransmit {
+                priority: 1,
+                delay_ms: 0,
+            };
+            f.radio().push(&[9, 0, 0xBB]);
+            assert_eq!(f.poll(), Wake::At(wake), "limit {max_wait_ms}");
+        }
+
+        let mut f = spent(AdminExempt::Local);
+        f.h.limits.max_wait_ms = 200;
+        f.h.action = RecvAction::Retransmit {
+            priority: 1,
+            delay_ms: 0,
+        };
+        f.radio().push(&[9, 0, 0xBB]);
+        f.poll();
+        // The limit passes between the drop and the end of a slow poll: poll again at once.
+        assert_eq!(f.d.wake(&f.h, 299), Wake::At(300));
+        assert_eq!(f.d.wake(&f.h, 300), Wake::Now);
+        f.set(300);
+        assert_eq!(f.poll(), Wake::Idle);
+        assert_eq!((f.free(), f.h.failures), (32, 1));
+        assert!(f.radio().sent.is_empty());
+    }
+
+    /// The limit also holds while another packet is on the air, across the clock wrap.
+    #[test]
+    fn overdue_forwards_are_dropped_during_a_transmit() {
+        let start = u32::MAX - 100;
+        let mut f = busy_forwarder(
+            start,
+            ForwardLimits {
+                max_wait_ms: 200,
+                reserve: 0,
+            },
+        );
+        f.radio().accept = true;
+        let own = f.packet();
+        f.send(own, 0, 0);
+        f.radio().push(&[9, 0, 0xBB]); // due at +50
+        assert_eq!(f.poll(), Wake::At(start.wrapping_add(250)));
+        assert!(f.d.is_sending());
+        f.set(start.wrapping_add(249));
+        assert_eq!(f.poll(), Wake::At(start.wrapping_add(250)));
+        assert_eq!(f.d.pool().outbound_total(), 1);
+        f.set(start.wrapping_add(250));
+        // Back to the timeout of the transmit.
+        assert!(matches!(f.poll(), Wake::At(t) if is_future(t, start.wrapping_add(250))));
+        assert!(f.d.is_sending());
+        assert_eq!((f.d.pool().outbound_total(), f.h.failures), (0, 1));
+        assert_eq!(f.free(), 31);
+        f.complete();
+        assert_eq!((f.free(), f.h.successes), (32, 1));
+    }
+
+    /// A limit over half the clock range is never reached, so it must not ask for a poll that has
+    /// nothing to drop, again and again.
+    #[test]
+    fn an_unreachable_forward_limit_does_not_wake_for_ever() {
+        for max_wait_ms in [1 << 31, u32::MAX] {
+            let mut f = busy_forwarder(
+                100,
+                ForwardLimits {
+                    max_wait_ms,
+                    reserve: 0,
+                },
+            );
+            f.radio().push(&[9, 0, 0xBB]);
+            assert_eq!(f.poll(), Wake::At(150));
+            for now in [150, 1000, 150 + (1 << 31) - 1] {
+                f.set(now);
+                assert_ne!(f.poll(), Wake::Now, "limit {max_wait_ms} at {now}");
+                assert_eq!(f.d.pool().outbound_total(), 1);
+            }
+        }
     }
 
     #[test]
