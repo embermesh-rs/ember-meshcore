@@ -508,7 +508,7 @@ pub fn cases() -> Vec<Value> {
     sc.push(base("advert-dedup", "the same advert three times (direct, relayed by C, much later): one onAdvertRecv, one retransmit; later copies count as flood dups. ZephCore records dupes heard while its own copy is pending", vec![(1100, rx(a_adv.clone(), 6.0, 0.5)), (1150, rx(a_adv_via_c.clone(), 2.0, 0.5)), (1200, rx(a_adv.clone(), 6.0, 0.5)), (5000, rx(a_adv_via_c.clone(), 2.0, 0.5))], 6000));
     let mut s = base(
         "advert-dedup-adaptive",
-        "advert-dedup with ZephCore adaptive delays: a dupe heard while the retransmit is pending is only counted for the contention estimate; the retransmit is not moved (ZephCore 1.18.3 removed the reactive backoff)",
+        "advert-dedup with ZephCore adaptive delays: upstream reads both dupes while the retransmit is pending and does not move it; ZephCore draws a 30 ms delay, so its retransmit is on the air when they arrive and it reads them after the TX. Both count them as flood dups and send nothing more",
         vec![
             (1100, rx(a_adv.clone(), 6.0, 0.5)),
             (1150, rx(a_adv_via_c.clone(), 2.0, 0.5)),
