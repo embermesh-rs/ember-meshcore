@@ -2,9 +2,13 @@ name: CI
 
 # Format, lint, host tests and the no_std build. The C++ oracle checks are Conformance
 # (conformance.yml); the advisory check is Advisories (advisories.yml).
+# Pull requests, and pushes to dev and main only: a push to a branch with an open pull request
+# would run everything twice. For a branch without one, start it by hand (workflow_dispatch).
 on:
   push:
+    branches: [dev, main]
   pull_request:
+  workflow_dispatch:
 
 # Read-only token; nothing here needs more and no secrets are used.
 permissions:
@@ -44,7 +48,6 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
   test:
     name: Host tests
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -67,7 +70,6 @@ jobs:
         run: cargo test --locked -p ember-meshcore --features crypto-v2
   thumb:
     name: no_std build (thumbv7em-none-eabihf)
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

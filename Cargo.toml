@@ -19,3 +19,8 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# The comparisons with the C++ oracle run many signatures: unoptimised they take most of the
+# Conformance run. Debug assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1
