@@ -102,6 +102,12 @@ python3 -I meshcore-conformance/tools/crosscheck.py
 - Each local change to `vendor/curve25519-dalek` is listed in its `PATCHES.md` and in
   `vendor/VENDOR.md`, in the same commit.
 - Keep patches small. Report a patch upstream when it fixes a bug there.
+- When you change `Cargo.lock`, the crate in `vendor/` or a dependency, run
+  `python3 -I .github/scripts/cargo_deny.py` (needs `cargo install cargo-deny --locked`; CI:
+  `.github/workflows/advisories.yml`). It checks all crates, the vendored one too, for security
+  advisories, licences and sources, and refuses a path crate that is neither ours nor in `vendor/`.
+  An accepted advisory goes into `deny.toml`, with the reason.
+  Read the terms of a licence before you allow it.
 
 ## Security-sensitive code
 

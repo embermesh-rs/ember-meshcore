@@ -1,45 +1,58 @@
 name: Advisories
 
-# cargo audit of Cargo.lock: weekly, when the lockfile changes on a pull request, and on demand. A
-# scheduled failure is how GitHub tells the watchers of a new RustSec advisory.
+# cargo deny over Cargo.lock (.github/scripts/cargo_deny.py): security advisories, also those of the
+# crate copied into vendor/, and the licences and sources of all crates (deny.toml). On every pull
+# request, on demand, and weekly on dev: a scheduled failure is how GitHub tells the watchers of a
+# new RustSec advisory. GitHub runs a schedule with the workflow file of the default branch (main),
+# so the job checks out dev by name.
 on:
   schedule:
     - cron: "0 13 * * 0"
   pull_request:
-    paths:
-      - Cargo.lock
-      - .cargo/audit.toml
-      - .github/workflows/advisories.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: advisories-${{ github.workflow }}-${{ github.ref }}
+  group: advisories-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_AUDIT_VERSION: "0.23.0"
+  CARGO_DENY_VERSION: "0.22.3"
+  # Of cargo-deny-<version>-x86_64-unknown-linux-musl.tar.gz; its release has it beside the file.
+  CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
 
 jobs:
-  audit:
-    name: cargo audit
+  deny:
+    name: cargo deny
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # The stable toolchain of the runner, as it is: nothing is compiled here.
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Install cargo-audit
-        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
-      # Accepted advisories, if any, belong in .cargo/audit.toml with a reason.
-      - name: Audit Cargo.lock
-        run: cargo audit --file Cargo.lock
+      # No cache in this job. The runs of one pull request share theirs, so a fork could put a fake
+      # cargo-deny or crate into it, take that change out again, and have the next run trust it.
+      - name: Install cargo-deny
+        working-directory: ${{ runner.temp }}
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 --retry 3 \
+            --output cargo-deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          sha256sum --check --strict <<< "$CARGO_DENY_SHA256  cargo-deny.tar.gz"
+          mkdir cargo-deny
+          tar -xzf cargo-deny.tar.gz -C cargo-deny --strip-components=1 "$name/cargo-deny"
+          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+      - name: Unit tests of cargo_deny.py
+        run: python3 -I .github/scripts/test_cargo_deny.py
+      # An accepted advisory belongs in deny.toml with a reason.
+      - name: Advisories, licences and sources
+        run: python3 -I .github/scripts/cargo_deny.py
