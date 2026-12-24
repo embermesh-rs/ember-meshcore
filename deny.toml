@@ -1,0 +1,34 @@
+# cargo deny: advisories, licences and sources of every crate in Cargo.lock. Run it with
+# `.github/scripts/cargo_deny.py` (the Advisories workflow does), which has the crates of vendor/
+# looked up under their crates.io name and version too.
+
+[graph]
+all-features = true
+
+[advisories]
+# Warnings, as with cargo audit: a yanked release. Not reported: an unmaintained crate that only
+# another crate depends on.
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+# Accepted advisories, each with a reason.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0 (vendor/): wrong results of the AVX-512 backend only, on x86_64. No build here sets that backend or a target CPU, and the firmware is ARM and Xtensa. Drop this when the vendored crate is 5.1.0 or newer." },
+]
+
+[licenses]
+# Before you add a licence here, read its terms: the firmware links this library.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
