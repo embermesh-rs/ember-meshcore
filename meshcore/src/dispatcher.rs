@@ -224,7 +224,9 @@ pub struct LbtStats {
     pub max_ms: u32,
     /// Refusals since the last transmit that got out on a clear channel (saturates at 255).
     pub refusals: u8,
-    /// Packets sent without the channel check because of the LBT ceiling.
+    /// Transmits started with [`Radio::start_send_raw_no_lbt`] because of the LBT ceiling and not
+    /// refused by the radio, failed ones included. Whether the channel check was really skipped is
+    /// up to the radio: the default of that method still does it.
     pub forced: u32,
 }
 
