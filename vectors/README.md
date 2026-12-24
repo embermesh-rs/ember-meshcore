@@ -269,8 +269,9 @@ dispatcher uses its 10 ms fallback slot.
 Policy hooks: `allowPacketForward() = forward`, `getExtraAckTransmitCount() = extra_acks`,
 `onPeerPathRecv() returns path_accept`; upstream `getAirtimeBudgetFactor() = up_airtime_budget_factor`,
 ZephCore `getDutyCyclePercent() = zc_duty_pct`; both `getDutyCycleWindowMs() = duty_window_ms`; ZephCore
-`get(Direct)RetransmitDelay = computeForwardDelay()` (one LBT slot draw, less the lag since the reception end)
-when `zc_adaptive_delays` (a name from before ZephCore 1.18.3), else the `Mesh` defaults; ZephCore
+`get(Direct)RetransmitDelay = computeForwardDelay()` (one LBT slot draw, less the lag since the reception end;
+the lag is 0 when the end's stamp is 0, in the future or more than 2000 ms old, and a lag that uses up the draw
+leaves a delay of 1 ms) when `zc_adaptive_delays` (a name from before ZephCore 1.18.3), else the `Mesh` defaults; ZephCore
 `getLbtCeilingMs() = zc_lbt_ceiling_ms`. Everything else is the class default (`filterRecvFloodPacket` false, no initial flood
 jitter, upstream CAD retry `nextInt(1,4)*120`, ...).
 Lookups: `searchPeersByHash(h)` = the peers whose `pub[0] == h` (table order, max 4);
@@ -449,8 +450,8 @@ it returns 0, so `get lbt.stats` replies `not available`). Every other session h
 (est=%.1f win=%u)`: the estimate is rounded by printf, 2.25 gives `2.2`, 63.96 gives `64.0`, -1.0 gives
 `-1.0`), the deprecated `set txdelay`, `get lbt.stats` (local, and as a remote admin: the text is cut to the
 remote reply buffer, 154 characters after the `> `; `lbt-long` has a 207-character text), `get/set
-cad.ceiling` (5 to 59 or `default`; the range, non-numbers, fractions, a double space, `DEFAULT` and a
-missing argument are refused or unknown) and the commands that no longer exist in a release build
+cad.ceiling` (5 to 59 or `default`; values outside the range, non-numbers, fractions, `DEFAULT` and a
+missing argument are refused or unknown; a double space before the number is accepted) and the commands that no longer exist in a release build
 (`backoff.multiplier`, `lbt.cadsym`: `??: ...` and `unknown config: ...`). `lbt_text` is an input of the
 harness (the board's `formatLbtStats` returns it as `Dispatcher::formatLbtStatus` would: the length
 written, at most `cap - 1`); the real formatter is covered by `lbt.json`.
