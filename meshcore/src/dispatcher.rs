@@ -989,6 +989,11 @@ impl<R: Radio, const POOL: usize> Dispatcher<R, POOL> {
         send_packet_into(&mut self.pool, h, priority, delay_ms, now);
     }
 
+    /// Sets [`ForwardLimits::reserve`] for forwards queued between polls.
+    pub(crate) fn set_forward_reserve(&mut self, slots: u8) {
+        self.pool.set_forward_reserve(slots);
+    }
+
     /// Everything [`DispatchHandler::on_recv`] gets, for role-initiated work between polls.
     pub(crate) fn io<'a>(&'a mut self, env: &'a mut Env<'_>) -> DispatchIo<'a> {
         DispatchIo {
