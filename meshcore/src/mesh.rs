@@ -87,7 +87,9 @@ const MAX_DIRECT_REPLY: usize = MAX_DATAGRAM_DATA;
 const MAX_DIRECT_REPLY: usize = MAX_PACKET_PAYLOAD - 2 - envelope::V2_SIV_OVERHEAD_MAX;
 /// Gap between successive (multi-)ACK retransmissions (`Mesh.cpp:186,224`).
 pub const ACK_SPACING_MS: u32 = 300;
-/// Delay before a reciprocal path return is sent (`Mesh.cpp:225`).
+/// Upstream's delay before a reciprocal path return is sent (`Mesh.cpp:225`). Not used under
+/// [`LbtRefusal::Requeue`]: there the channel access of the dispatcher spaces transmits, and
+/// ZephCore 1.19.2 sends the return without a delay.
 pub const PATH_RETURN_DELAY_MS: u32 = 500;
 /// Most channels one hash lookup may return (`GroupChannel channels[4]`, `Mesh.cpp:236-237`).
 pub const MAX_HASH_MATCHES: usize = 4;
@@ -804,6 +806,10 @@ pub trait MeshHandler {
     fn lbt_ceiling_ms(&self) -> u32 {
         0
     }
+    /// See [`DispatchHandler::lbt_window_ms`].
+    fn lbt_window_ms(&self, _lbt_slot_ms: u32) -> u32 {
+        0
+    }
     /// See [`DispatchHandler::interference_threshold`].
     fn interference_threshold(&self) -> i16 {
         0
@@ -1255,6 +1261,9 @@ impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
     }
     fn lbt_ceiling_ms(&self) -> u32 {
         self.h.lbt_ceiling_ms()
+    }
+    fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        self.h.lbt_window_ms(lbt_slot_ms)
     }
     fn interference_threshold(&self) -> i16 {
         self.h.interference_threshold()
@@ -1772,7 +1781,11 @@ fn recv_peer_datagram<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, pkt: &mu
                     &[],
                     opened.env,
                 ) {
-                    ctx.send_direct(rp, path, path_len, PATH_RETURN_DELAY_MS);
+                    let delay_ms = match h.lbt_refusal() {
+                        LbtRefusal::Drop => PATH_RETURN_DELAY_MS,
+                        LbtRefusal::Requeue => 0,
+                    };
+                    ctx.send_direct(rp, path, path_len, delay_ms);
                 }
             }
         } else {
@@ -1926,6 +1939,8 @@ mod tests {
         filter: bool,
         accept_path: bool,
         extra_acks: u8,
+        /// ZephCore's busy-channel policy ([`LbtRefusal::Requeue`]).
+        requeue: bool,
         limits: ForwardLimits,
         /// Every packet reported as a failed transmission.
         failed: StdVec<Packet>,
@@ -1971,6 +1986,13 @@ mod tests {
         }
         fn extra_ack_transmit_count(&self) -> u8 {
             self.extra_acks
+        }
+        fn lbt_refusal(&self) -> LbtRefusal {
+            if self.requeue {
+                LbtRefusal::Requeue
+            } else {
+                LbtRefusal::Drop
+            }
         }
         fn forward_limits(&self, _pool: usize) -> ForwardLimits {
             self.limits
@@ -3057,6 +3079,72 @@ mod tests {
         assert_eq!(a.free(), 32);
     }
 
+    /// The reciprocal path return is due at once under ZephCore's policy (upstream: 500 ms).
+    #[test]
+    fn path_return_has_no_delay_under_the_requeue_policy() {
+        for (requeue, delay) in [(false, PATH_RETURN_DELAY_MS), (true, 0)] {
+            let (mut a, mut b, _) = nodes();
+            let s = secret(&a, &b);
+            let a_hash = a.hash();
+            b.ctx(|_, c| {
+                let h = c
+                    .create_path_return(&[a_hash], &s, &[0x11], 1, 0, &[], Envelope::V1)
+                    .unwrap();
+                c.send_flood(h, None, 0, 1);
+            });
+            let f = b.flush_tx(1000).remove(0);
+            a.h.peers = vec![(b.hash(), 3, s)];
+            a.h.accept_path = true;
+            a.h.requeue = requeue;
+            a.mesh.radio().accept = false; // keeps it in the queue
+            let due = a.now() + delay;
+            a.rx(&f);
+            let pool = a.mesh.dispatcher().pool();
+            assert_eq!(pool.outbound_schedule(0), Some(due));
+        }
+    }
+
+    /// An ACK and the reply queued after it, both without a delay, leave in that order: with a
+    /// clear channel, when the ACK is refused, and when its transmit fails.
+    #[test]
+    fn ack_leaves_before_the_reply_queued_after_it() {
+        for flood in [false, true] {
+            for (refused, failed) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (mut a, _, _) = nodes();
+                a.h.requeue = true;
+                a.mesh.radio().accept = !refused;
+                a.mesh.radio().fail_next = failed;
+                a.ctx(|_, c| {
+                    let ack = c.create_ack(7).unwrap();
+                    let reply = c.obtain_new_packet().unwrap();
+                    let p = c.packet_mut(&reply);
+                    p.header = PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT;
+                    p.payload_len = 20;
+                    if flood {
+                        c.send_flood(ack, None, crate::chat::TXT_ACK_DELAY_MS, 1);
+                        c.send_flood(reply, None, crate::chat::CLI_REPLY_DELAY_MS, 1);
+                    } else {
+                        c.send_direct(ack, &[1], 1, crate::chat::TXT_ACK_DELAY_MS);
+                        c.send_direct(reply, &[1], 1, crate::chat::CLI_REPLY_DELAY_MS);
+                    }
+                });
+                a.poll();
+                a.mesh.radio().accept = true;
+                let types: StdVec<u8> = a
+                    .flush_tx(2000)
+                    .iter()
+                    .map(|f| parse(f).payload_type())
+                    .collect();
+                assert_eq!(
+                    types,
+                    [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_TXT_MSG],
+                    "flood {flood}, refused {refused}, failed {failed}"
+                );
+                assert_eq!(a.free(), 32);
+            }
+        }
+    }
+
     #[test]
     fn path_return_sends_reciprocal_path_directly() {
         let (mut a, mut b, _) = nodes();
@@ -3892,6 +3980,49 @@ mod tests {
         a.mesh.maintenance(&mut a.h, &mut env);
         assert_eq!(a.h.take(), vec![Ev::Maint]);
         assert_eq!(a.mesh.radio().maint_ticks, 1);
+    }
+
+    /// The cap on a paused backoff comes from the handler, which gets the radio's slot.
+    #[test]
+    fn lbt_window_caps_a_paused_backoff() {
+        struct Win;
+        impl MeshHandler for Win {
+            fn lbt_refusal(&self) -> LbtRefusal {
+                LbtRefusal::Requeue
+            }
+            fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+                lbt_slot_ms * 3
+            }
+        }
+        let (mut a, _, _) = nodes();
+        a.mesh.radio().slot_ms = 30;
+        a.mesh.radio().rx_end_ms = 1000;
+        let mut env = Env {
+            ms: &a.clock,
+            rtc: &mut a.rtc,
+            rng: &mut a.rng,
+        };
+        a.mesh.with_ctx(&mut Win, &mut env, |_, ctx| {
+            let p = ctx.create_raw_data(&[1]).unwrap();
+            ctx.send_zero_hop(p, None, 200);
+        });
+        a.clock.set(1200);
+        a.mesh.radio().receiving = true;
+        a.mesh.poll(&mut Win, &mut env);
+        let r = a.mesh.radio();
+        r.receiving = false;
+        r.rx_end_seq = 1;
+        r.rx_start_ms = 900;
+        r.rx_end_ms = 1300;
+        a.clock.set(1300);
+        a.mesh.poll(&mut Win, &mut env);
+        // 200 ms are left; the most is three slots of 30 ms.
+        a.clock.set(1389);
+        a.mesh.poll(&mut Win, &mut env);
+        assert_eq!(a.mesh.radio().attempts, 0);
+        a.clock.set(1390);
+        a.mesh.poll(&mut Win, &mut env);
+        assert_eq!(a.mesh.radio().attempts, 1);
     }
 
     /// The LBT hooks of a [`MeshHandler`] reach the dispatcher: the retry draw gets the slot,

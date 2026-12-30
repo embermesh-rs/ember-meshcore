@@ -7,7 +7,8 @@
 //! A refused transmit goes back to the front of the queue with [`PacketPool::requeue_front`], so
 //! it keeps its place ahead of equal-priority packets (ZephCore `requeueOutbound`). Each slot also
 //! keeps the time of its packet's first listen-before-talk refusal, the clock for the dispatcher's
-//! LBT ceiling (ZephCore `Packet::_zc_lbt_since`).
+//! LBT ceiling (ZephCore `Packet::_zc_lbt_since`), and whether the packet has already been sent
+//! back to the queue after a transmit that failed (ZephCore `Packet::_zc_tx_retried`).
 //!
 //! The pool knows whose packet a slot holds. [`PacketPool::queue_outbound`] queues a packet this
 //! node originated, [`PacketPool::queue_forward`] one it repeats for others. The mark is set when
@@ -52,6 +53,9 @@ pub struct PacketPool<const N: usize = 32> {
     /// Per slot: when the packet was first refused by listen-before-talk. Cleared when the packet
     /// is first queued, kept across [`PacketPool::requeue_front`].
     lbt_since: [Option<u32>; N],
+    /// Per slot: a transmit of the packet failed and it was queued once more. Cleared when the
+    /// packet is first queued, kept when it is queued again.
+    tx_retried: [bool; N],
     /// Per slot: it holds a packet received from another node that waits here, to be forwarded or
     /// (delayed inbound) to be looked at. Cleared when the slot is allocated or freed.
     foreign: [bool; N],
@@ -89,6 +93,7 @@ impl<const N: usize> PacketPool<N> {
             free: Vec::new(),
             outbound: Vec::new(),
             lbt_since: [None; N],
+            tx_retried: [false; N],
             foreign: [false; N],
             first_due: [0; N],
             forward_reserve: 0,
@@ -100,6 +105,7 @@ impl<const N: usize> PacketPool<N> {
         self.free.clear();
         self.outbound.clear();
         self.lbt_since = [None; N];
+        self.tx_retried = [false; N];
         self.foreign = [false; N];
         // Push in reverse so slot 0 is allocated first.
         for i in (0..N).rev() {
@@ -113,6 +119,7 @@ impl<const N: usize> PacketPool<N> {
         let slot = self.free.pop()?;
         self.packets[usize::from(slot)] = Packet::new();
         self.lbt_since[usize::from(slot)] = None;
+        self.tx_retried[usize::from(slot)] = false;
         self.foreign[usize::from(slot)] = false;
         Some(PacketHandle(slot))
     }
@@ -142,9 +149,11 @@ impl<const N: usize> PacketPool<N> {
 
     /// Queues a packet this node originated for sending at `scheduled_for` (`queueOutbound`);
     /// lower `priority` numbers go first, and equal priorities in queue order. This is the
-    /// packet's first queueing, so its LBT refusal time is cleared (ZephCore `stampQueued`).
+    /// packet's first queueing, so its LBT refusal time and its resend mark are cleared (ZephCore
+    /// `stampQueued`).
     pub fn queue_outbound(&mut self, h: PacketHandle, priority: u8, scheduled_for: u32) {
         self.lbt_since[usize::from(h.0)] = None;
+        self.tx_retried[usize::from(h.0)] = false;
         self.foreign[usize::from(h.0)] = false;
         self.requeue_back(h, priority, scheduled_for);
     }
@@ -162,6 +171,7 @@ impl<const N: usize> PacketPool<N> {
             return false;
         }
         self.lbt_since[slot] = None;
+        self.tx_retried[slot] = false;
         self.foreign[slot] = true;
         self.first_due[slot] = scheduled_for;
         self.requeue_back(h, priority, scheduled_for);
@@ -257,6 +267,19 @@ impl<const N: usize> PacketPool<N> {
     /// Records `now` as the packet's first LBT refusal, unless one is already recorded.
     pub(crate) fn stamp_lbt_since(&mut self, h: &PacketHandle, now: u32) {
         self.lbt_since[usize::from(h.0)].get_or_insert(now);
+    }
+
+    /// Claims the one resend a packet gets after a failed transmit: true the first time since it
+    /// was queued, false after that. The resend checks the channel afresh, so the LBT refusal time
+    /// is cleared with it.
+    pub(crate) fn claim_tx_retry(&mut self, h: &PacketHandle) -> bool {
+        let slot = usize::from(h.0);
+        if self.tx_retried[slot] {
+            return false;
+        }
+        self.tx_retried[slot] = true;
+        self.lbt_since[slot] = None;
+        true
     }
 
     /// Removes and returns the due packet with the lowest priority number, earliest queued

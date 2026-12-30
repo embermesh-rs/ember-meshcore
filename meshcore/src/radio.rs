@@ -128,6 +128,18 @@ pub trait Radio {
     fn last_rx_end_ms(&self) -> u32 {
         0
     }
+    /// When the last decoded reception began, on the same time base as
+    /// [`last_rx_end_ms`](Self::last_rx_end_ms): its end less the frame's airtime (ZephCore
+    /// `getLastRxStartMillis`). 0 means unknown: nothing received yet, or the last reception ended
+    /// in a CRC or header error, so its length is not known. A start that falls on 0 is reported
+    /// as 1.
+    ///
+    /// It must describe the reception [`last_rx_end_ms`](Self::last_rx_end_ms) and
+    /// [`rx_end_seq`](Self::rx_end_seq) describe. The dispatcher uses it to resume a backoff that
+    /// a busy channel stopped; a radio that keeps the default 0 gets a fresh draw each time.
+    fn last_rx_start_ms(&self) -> u32 {
+        0
+    }
     /// Starts transmitting `frame` without the listen-before-talk channel check (ZephCore
     /// `startSendRawNoLbt`). The dispatcher uses it once a packet has been refused for longer
     /// than [`DispatchHandler::lbt_ceiling_ms`](crate::dispatcher::DispatchHandler::lbt_ceiling_ms).

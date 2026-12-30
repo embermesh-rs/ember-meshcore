@@ -106,12 +106,20 @@ pub const REQ_TYPE_GET_STATUS: u8 = 0x01;
 pub const REQ_TYPE_KEEP_ALIVE: u8 = 0x02;
 /// First byte of a successful login response (`RESP_SERVER_LOGIN_OK`).
 pub const RESP_SERVER_LOGIN_OK: u8 = 0;
-/// Delay before an ACK or path return answers a message (`TXT_ACK_DELAY`).
-pub const TXT_ACK_DELAY_MS: u32 = 200;
-/// Delay before a response answers a request (`SERVER_RESPONSE_DELAY`).
-pub const SERVER_RESPONSE_DELAY_MS: u32 = 300;
-/// Delay before a CLI reply is sent (`CLI_REPLY_DELAY_MILLIS`).
-pub const CLI_REPLY_DELAY_MS: u32 = 600;
+/// Delay before an ACK or path return answers a message (`TXT_ACK_DELAY`). None, as ZephCore
+/// 1.19.2 (upstream 200): the dispatcher's channel access spaces transmits.
+pub const TXT_ACK_DELAY_MS: u32 = 0;
+/// Delay before a response answers a request (`SERVER_RESPONSE_DELAY`). None, as ZephCore 1.19.2
+/// (upstream 300).
+pub const SERVER_RESPONSE_DELAY_MS: u32 = 0;
+/// Delay before a CLI reply is sent (`CLI_REPLY_DELAY_MILLIS`). None, as ZephCore 1.19.2
+/// (upstream 600).
+///
+/// A reply that follows an ACK leaves after it because it is queued after it: packets of the same
+/// priority go out in queue order, and one that is refused or fails goes back to the front. So
+/// send the ACK first, by the same route (flood or direct), and give the reply at least the
+/// delay of the last ACK.
+pub const CLI_REPLY_DELAY_MS: u32 = 0;
 /// Delay before a reciprocal path is resent (`handleReturnPathRetry`).
 pub const RETURN_PATH_RETRY_DELAY_MS: u32 = 3000;
 /// Longest login password; more is cut (`sendLogin`).
@@ -2040,6 +2048,9 @@ impl<H: ChatHandler, const C: usize, const CH: usize> MeshHandler for ChatMesh<H
     }
     fn lbt_ceiling_ms(&self) -> u32 {
         self.handler.lbt_ceiling_ms()
+    }
+    fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        self.handler.lbt_window_ms(lbt_slot_ms)
     }
     fn interference_threshold(&self) -> i16 {
         self.handler.interference_threshold()

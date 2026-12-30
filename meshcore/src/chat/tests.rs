@@ -120,6 +120,9 @@ impl TH {
 }
 
 impl MeshHandler for TH {
+    fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        lbt_slot_ms * 7
+    }
     fn extra_ack_transmit_count(&self) -> u8 {
         self.extra_acks
     }
@@ -586,6 +589,23 @@ fn group_msg_negative_len() {
     };
     assert_eq!(text.len(), MAX_TEXT_LEN);
     assert!(text.starts_with(&[b'n'; 160]));
+}
+
+/// The dispatcher sees the role's backoff window through the chat layer.
+#[test]
+fn lbt_window_reaches_the_mesh() {
+    let n = Node::new(1);
+    assert_eq!(MeshHandler::lbt_window_ms(&n.chat, 12), 84);
+}
+
+/// The fixed delays ZephCore 1.19.2 removed, and those it kept.
+#[test]
+fn reply_delays_are_zephcores() {
+    assert_eq!(TXT_ACK_DELAY_MS, 0);
+    assert_eq!(SERVER_RESPONSE_DELAY_MS, 0);
+    assert_eq!(CLI_REPLY_DELAY_MS, 0);
+    assert_eq!(RETURN_PATH_RETRY_DELAY_MS, 3000);
+    assert_eq!(crate::mesh::ACK_SPACING_MS, 300);
 }
 
 // ---- direct messages -------------------------------------------------------------------------
