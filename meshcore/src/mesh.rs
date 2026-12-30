@@ -72,6 +72,19 @@ use crate::time::{MillisClock, RtcClock};
 
 /// Most data a PATH packet's encrypted part can carry (`MAX_COMBINED_PATH`, `Mesh.cpp:357`).
 pub const MAX_COMBINED_PATH: usize = MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE;
+/// Most data bytes [`MeshCtx::create_datagram`] takes (ZephCore `MAX_DATAGRAM_DATA`), with the
+/// V1 envelope. The `V2Siv` envelope takes two bytes less: see [`max_reply_len`].
+pub const MAX_DATAGRAM_DATA: usize = MAX_PACKET_PAYLOAD - CIPHER_MAC_SIZE - (CIPHER_BLOCK_SIZE - 1);
+/// Bytes of [`MAX_COMBINED_PATH`] a path return keeps besides the path and the extra data: the
+/// path length, the extra type and the room of the random filler.
+const PATH_RETURN_OVERHEAD: usize = 5;
+/// Most data bytes of a direct reply under any envelope this build can seal.
+#[cfg(not(feature = "crypto-v2"))]
+const MAX_DIRECT_REPLY: usize = MAX_DATAGRAM_DATA;
+/// Most data bytes of a direct reply under any envelope this build can seal: a `V2Siv` datagram
+/// holds the two hashes, the data and up to [`envelope::V2_SIV_OVERHEAD_MAX`] bytes.
+#[cfg(feature = "crypto-v2")]
+const MAX_DIRECT_REPLY: usize = MAX_PACKET_PAYLOAD - 2 - envelope::V2_SIV_OVERHEAD_MAX;
 /// Gap between successive (multi-)ACK retransmissions (`Mesh.cpp:186,224`).
 pub const ACK_SPACING_MS: u32 = 300;
 /// Delay before a reciprocal path return is sent (`Mesh.cpp:225`).
@@ -339,7 +352,7 @@ impl<'a> MeshCtx<'a> {
         if !matches!(
             ty,
             PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE
-        ) || data.len() + CIPHER_MAC_SIZE + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD
+        ) || data.len() > MAX_DATAGRAM_DATA
         {
             return None;
         }
@@ -501,7 +514,7 @@ impl<'a> MeshCtx<'a> {
         let hs = usize::from(path_len >> PATH_SIZE_SHIFT) + 1;
         let bl = usize::from(path_len & PATH_COUNT_MASK) * hs;
         let &dest = dest_hash.first()?;
-        if bl + extra.len() + 5 > MAX_COMBINED_PATH || path.len() < bl {
+        if bl + extra.len() + PATH_RETURN_OVERHEAD > MAX_COMBINED_PATH || path.len() < bl {
             return None;
         }
         let mut data = Zeroizing::new([0u8; MAX_PACKET_PAYLOAD]);
@@ -1293,6 +1306,23 @@ impl<H: MeshHandler> DispatchHandler for Adapter<'_, H> {
     }
 }
 
+/// Most bytes the reply to `request` may have (ZephCore `maxReplyLen`).
+///
+/// A flood request is answered with a path return ([`MeshCtx::create_path_return`]), which also
+/// carries the path the request took, so a longer path leaves less room. A direct request is
+/// answered with a datagram: [`MAX_DATAGRAM_DATA`], or two bytes less in a build with the
+/// `crypto-v2` feature, so that the reply fits under every envelope the build can seal. Pass the
+/// request as received.
+#[must_use]
+pub fn max_reply_len(request: &Packet) -> usize {
+    if request.is_route_flood() {
+        // Saturating: an invalid `path_len` can claim more path than a PATH packet holds.
+        (MAX_COMBINED_PATH - PATH_RETURN_OVERHEAD).saturating_sub(request.path_byte_len())
+    } else {
+        MAX_DIRECT_REPLY
+    }
+}
+
 /// `wasSeen` then `markSeen`: true the first time. Flood duplicates are reported to the handler.
 fn first_sighting<H: MeshHandler>(h: &mut H, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
     if ctx.tables.was_seen(p) {
@@ -1384,7 +1414,7 @@ fn on_recv_packet<H: MeshHandler>(
         PAYLOAD_TYPE_MULTIPART if pl >= 5 && pkt.payload[0] & 0x0F == PAYLOAD_TYPE_ACK => {
             let tmp = multipart_inner(pkt);
             if first_sighting(h, ctx, &tmp) {
-                // Marking `tmp` (as upstream) has no effect: multipart ACKs are not routed here.
+                // Multipart ACKs are not repeated by flood; a later plain copy counts as seen.
                 let _ = h.on_ack_recv(ctx, &tmp, read_u32(&tmp.payload));
             }
         }
@@ -1393,11 +1423,14 @@ fn on_recv_packet<H: MeshHandler>(
     RecvAction::Release
 }
 
-/// The packet inside a multipart ACK: same header and path, payload minus the first byte.
+/// The packet inside a multipart ACK: the ACK it stands for, with the same path, route type and
+/// version, and the payload minus the first byte. It hashes as the plain ACK does, so a node
+/// handles and repeats only one of the two (ZephCore 1.19.2; upstream keeps the MULTIPART type).
 fn multipart_inner(pkt: &Packet) -> Packet {
     let pl = usize::from(pkt.payload_len);
     let mut tmp = Packet::new();
-    tmp.header = pkt.header;
+    tmp.header =
+        (pkt.header & !(PH_TYPE_MASK << PH_TYPE_SHIFT)) | (PAYLOAD_TYPE_ACK << PH_TYPE_SHIFT);
     tmp.path_len = pkt.path_len;
     let bl = pkt.path_byte_len();
     tmp.path[..bl].copy_from_slice(&pkt.path[..bl]);
@@ -2510,6 +2543,205 @@ mod tests {
             Some(t1 + 600)
         );
         assert_eq!(a.flush_tx(1000), vec![frame(dh, 1, &[x], &[1, 1, 1, 1])]);
+        assert_eq!(a.free(), 32);
+    }
+
+    #[test]
+    fn multipart_inner_is_an_ack_with_the_other_header_bits_kept() {
+        let mut p = Packet::new();
+        let ver = PAYLOAD_VER_2 << PH_VER_SHIFT;
+        p.header = ver | hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_TRANSPORT_DIRECT);
+        p.payload_len = 5;
+        let inner = multipart_inner(&p);
+        assert_eq!(
+            inner.header,
+            ver | hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_TRANSPORT_DIRECT)
+        );
+    }
+
+    #[test]
+    fn a_multipart_ack_and_its_plain_ack_are_one_packet() {
+        let dh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT);
+        let mph = hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_DIRECT);
+        let ack = [4, 3, 2, 1];
+        let mp = [PAYLOAD_TYPE_ACK, 4, 3, 2, 1];
+
+        // Routed through this node: whichever comes first is repeated, the other is not.
+        for multi_first in [true, false] {
+            let (mut a, _, _) = nodes();
+            a.h.forward = true;
+            let x = other(&[a.hash()]);
+            let path = [a.hash(), x];
+            let mut frames = [frame(mph, 2, &path, &mp), frame(dh, 2, &path, &ack)];
+            if !multi_first {
+                frames.reverse();
+            }
+            a.rx(&frames[0]);
+            assert_eq!(a.flush_tx(1000), vec![frame(dh, 1, &[x], &ack)]);
+            a.rx(&frames[1]);
+            assert!(
+                a.flush_tx(1000).is_empty(),
+                "multipart first: {multi_first}"
+            );
+            assert_eq!(a.free(), 32);
+        }
+
+        // Heard zero-hop: reported once.
+        let (mut a, _, _) = nodes();
+        a.rx(&frame(mph, 0, &[], &mp));
+        a.rx(&frame(dh, 0, &[], &ack));
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0x0102_0304)]);
+
+        // A multipart ACK refused for want of a slot does not count against the plain one.
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        a.h.limits.reserve = 32;
+        let x = other(&[a.hash()]);
+        a.rx(&frame(mph, 2, &[a.hash(), x], &mp));
+        assert!(a.flush_tx(1000).is_empty());
+        a.h.limits.reserve = 8;
+        a.rx(&frame(dh, 2, &[a.hash(), x], &ack));
+        assert_eq!(a.flush_tx(1000), vec![frame(dh, 1, &[x], &ack)]);
+    }
+
+    /// The relay sequence on air: the sender's multipart ACK, then the plain ACK 300 ms later,
+    /// while this node's own copies are still queued. One set of copies goes out.
+    #[test]
+    fn a_plain_ack_after_its_multipart_adds_nothing_to_the_queued_copies() {
+        let dh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT);
+        let mph = hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_DIRECT);
+        let ack = [4, 3, 2, 1];
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        a.h.extra_acks = 1;
+        let x = other(&[a.hash()]);
+        let path = [a.hash(), x];
+        let start = a.now();
+        a.rx(&frame(
+            mph,
+            2,
+            &path,
+            &[(1 << 4) | PAYLOAD_TYPE_ACK, 4, 3, 2, 1],
+        ));
+        assert_eq!(a.queued(), 2);
+        a.clock.set(start + ACK_SPACING_MS);
+        a.rx(&frame(dh, 2, &path, &ack));
+        assert_eq!(a.queued(), 2);
+        assert_eq!(
+            a.flush_tx(2000),
+            vec![
+                frame(mph, 1, &[x], &[(1 << 4) | PAYLOAD_TYPE_ACK, 4, 3, 2, 1]),
+                frame(dh, 1, &[x], &ack),
+            ]
+        );
+        assert_eq!(a.free(), 32);
+    }
+
+    /// As ZephCore 1.19.2: a multipart ACK heard by flood marks the ACK seen, so the plain
+    /// flood ACK that follows is neither reported again nor repeated.
+    #[test]
+    fn a_plain_flood_ack_after_a_flood_multipart_is_not_repeated() {
+        let (mut a, _, _) = nodes();
+        a.h.forward = true;
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &[PAYLOAD_TYPE_ACK, 4, 3, 2, 1],
+        ));
+        a.rx(&frame(
+            hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD),
+            0,
+            &[],
+            &[4, 3, 2, 1],
+        ));
+        assert_eq!(a.h.take_main(), vec![Ev::Ack(0x0102_0304)]);
+        assert!(a.flush_tx(1000).is_empty());
+        assert_eq!(a.free(), 32);
+    }
+
+    /// Every envelope this build can seal.
+    const ENVELOPES: &[Envelope] = &[
+        Envelope::V1,
+        #[cfg(feature = "crypto-v2")]
+        Envelope::V2Siv,
+    ];
+
+    /// A reply at the limit can be sealed under every envelope, and the limit is the most: one
+    /// byte more is refused by the envelope that takes the least. Every hash size and path length
+    /// a request can have.
+    #[test]
+    fn max_reply_len_is_the_most_a_reply_can_carry() {
+        // The V2 envelope takes two datagram bytes less.
+        let direct = if ENVELOPES.len() > 1 {
+            MAX_DATAGRAM_DATA - 2
+        } else {
+            MAX_DATAGRAM_DATA
+        };
+        let (mut a, b, _) = nodes();
+        let s = secret(&a, &b);
+        let b_id = b.id();
+        let data = [0x5A; MAX_PACKET_PAYLOAD];
+        let path = [0x11; MAX_PATH_SIZE];
+        for hs in 1..=3u8 {
+            for n in 0..=PATH_COUNT_MASK {
+                let path_len = ((hs - 1) << PATH_SIZE_SHIFT) | n;
+                if !Packet::is_valid_path_len(path_len) {
+                    continue;
+                }
+                let mut req = Packet::new();
+                req.path_len = path_len;
+                for route in [ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD] {
+                    req.header = hdr(PAYLOAD_TYPE_REQ, route);
+                    let max = max_reply_len(&req);
+                    assert_eq!(max, 161 - usize::from(n) * usize::from(hs));
+                    for &env in ENVELOPES {
+                        for (len, fits) in [(max, true), (max + 1, false)] {
+                            let made = a.ctx(|_, c| {
+                                c.create_path_return(
+                                    &b_id.pub_key,
+                                    &s,
+                                    &path,
+                                    path_len,
+                                    PAYLOAD_TYPE_RESPONSE,
+                                    &data[..len],
+                                    env,
+                                )
+                                .map(|h| c.release(h))
+                            });
+                            assert_eq!(
+                                made.is_some(),
+                                fits,
+                                "{env:?}, hash size {hs}, {n} hops, {len}"
+                            );
+                        }
+                    }
+                }
+                for route in [ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT] {
+                    req.header = hdr(PAYLOAD_TYPE_REQ, route);
+                    assert_eq!(max_reply_len(&req), direct);
+                }
+            }
+        }
+        let mut seals = |len: usize, env| {
+            a.ctx(|_, c| {
+                c.create_datagram(PAYLOAD_TYPE_RESPONSE, &b_id, &s, &data[..len], env)
+                    .map(|h| c.release(h))
+            })
+            .is_some()
+        };
+        for &env in ENVELOPES {
+            assert!(seals(direct, env), "{env:?}");
+        }
+        // The last of the envelopes is the one that takes the least.
+        assert!(!seals(direct + 1, ENVELOPES[ENVELOPES.len() - 1]));
+        assert!(seals(MAX_DATAGRAM_DATA, Envelope::V1));
+        assert!(!seals(MAX_DATAGRAM_DATA + 1, Envelope::V1));
+        // A path length no packet can carry leaves no room instead of underflowing.
+        let mut bad = Packet::new();
+        bad.header = hdr(PAYLOAD_TYPE_REQ, ROUTE_TYPE_FLOOD);
+        bad.path_len = u8::MAX;
+        assert_eq!(max_reply_len(&bad), 0);
         assert_eq!(a.free(), 32);
     }
 
