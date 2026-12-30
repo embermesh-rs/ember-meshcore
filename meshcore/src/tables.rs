@@ -63,10 +63,11 @@ impl<const N: usize> SeenTable<N> {
         self.next_idx = (self.next_idx + 1) % N;
     }
 
-    /// Forgets the first matching entry (`clear`, `:61-72`).
+    /// Forgets every matching entry: a hash is recorded again each time the same packet is
+    /// sent (`clear`, `:61-72`; all matches as ZephCore 1.19.2, upstream stops at the first).
     pub fn clear(&mut self, packet: &Packet) {
         let hash = packet.packet_hash();
-        if let Some(slot) = self.hashes.iter_mut().find(|s| **s == hash) {
+        for slot in self.hashes.iter_mut().filter(|s| **s == hash) {
             *slot = [0; MAX_HASH_SIZE];
         }
     }
@@ -117,6 +118,18 @@ mod tests {
         assert!(!t.was_seen(&f));
         t.reset_stats();
         assert_eq!((t.num_flood_dups(), t.num_direct_dups()), (0, 0));
+    }
+
+    #[test]
+    fn clear_forgets_every_copy_and_nothing_else() {
+        let mut t = SeenTable::<4>::new();
+        let (a, b) = (pkt(ROUTE_TYPE_FLOOD, 1), pkt(ROUTE_TYPE_FLOOD, 2));
+        t.mark_seen(&a);
+        t.mark_seen(&b);
+        t.mark_seen(&a);
+        t.clear(&a);
+        assert!(!t.contains(&a));
+        assert!(t.contains(&b));
     }
 
     #[test]
