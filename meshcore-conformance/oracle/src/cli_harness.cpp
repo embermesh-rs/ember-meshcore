@@ -129,6 +129,8 @@ extern "C" bool zephcore_buzzer_has_vibrate(void) { return false; }
 void MeshTimeSync::noteManualSync(uint32_t) { abort(); }  // getMeshTimeSync() is nullptr
 int MeshTimeSync::formatStatus(char *, size_t, uint32_t, uint32_t, bool) const { abort(); }
 void mesh::ZephyrBoard::rebootToBootloader() { abort(); }  // the reboot work never runs
+// ZephCore 1.19.2 `start gdfu.proxy`: this board model has the stock UF2 bootloader, no GDFU one.
+mesh::ZephyrBoard::GdfuBootloader mesh::ZephyrBoard::gdfuBootloader() { return GDFU_BL_NONE; }
 
 // ---- GPS guard (CONFIG_ZEPHCORE_GPS_GUARD) -----------------------------------------------------
 // The build day the guard's time window starts from: the harness's FIRMWARE_BUILD_DATE, 2026 Nov 24
@@ -306,6 +308,7 @@ struct McxMgr : public mesh::PacketManager {
   mesh::Packet *getOutboundByIdx(int) override { return nullptr; }
   mesh::Packet *removeOutboundByIdx(int) override { return nullptr; }
   uint32_t getOutboundSchedule(int) const override { return 0; }
+  uint8_t getOutboundPriority(int) const override { return 0xFF; }
   uint8_t peekNextOutboundPriority(uint32_t) const override { return 0xFF; }
 };
 }  // namespace

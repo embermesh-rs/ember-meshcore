@@ -170,6 +170,17 @@ if os.path.isdir(obs_dir):
     def snprintf_cut(full, cap):
         return len(full.encode()), (full.encode()[: max(cap - 1, 0)]).decode()
 
+    def escaped(name):
+        # The node name as the inside of a JSON string: `"` and `\\` get a backslash, bytes below 0x20 become
+        # \\u00xx. The buffer is 64 bytes with its NUL: the first piece that does not fit ends the name.
+        out = b""
+        for c in name.encode():
+            piece = b"\\" + bytes([c]) if c in b'"\\' else b"\\u%04x" % c if c < 0x20 else bytes([c])
+            if len(out) + len(piece) >= 64:
+                break
+            out += piece
+        return out.decode()
+
     def packet_json(i):
         t, ts = utc(i["epoch"])
         raw = H(i["raw"]).hex().upper()
@@ -177,7 +188,7 @@ if os.path.isdir(obs_dir):
         return ('{"type":"PACKET","origin":"%s","origin_id":"%s","timestamp":"%s","direction":"rx","time":"%02d:%02d:%02d",'
                 '"date":"%d/%d/%04d","len":"%d","packet_type":"%d","route":"%s","payload_len":"%d","raw":"%s","SNR":"%d",'
                 '"RSSI":"%d","score":"%d","hash":"%s"}') % (
-            i["origin"], i["origin_id"], ts, t.hour, t.minute, t.second, t.day, t.month, t.year, i["raw_len"],
+            escaped(i["origin"]), i["origin_id"], ts, t.hour, t.minute, t.second, t.day, t.month, t.year, i["raw_len"],
             i["packet_type"], i["route"], i["payload_len"], raw, i["snr"], i["rssi"], i["score_x1000"], h)
 
     def status_json(i):
@@ -186,7 +197,7 @@ if os.path.isdir(obs_dir):
                 '"client_version":"zephcoretomqtt/1.1","repeat":"%s","stats":{"battery_mv":%d,"uptime_secs":%d,"debug_flags":%d,'
                 '"queue_len":%d,"noise_floor":%d,"tx_air_secs":%d,"rx_air_secs":%d,"recv_errors":%d,'
                 '"packets_recv":%d,"packets_sent":%d}}') % (
-            i["status"], ts, i["origin"], i["origin_id"], i["radio"], i["model"], i["firmware_version"],
+            i["status"], ts, escaped(i["origin"]), i["origin_id"], i["radio"], i["model"], i["firmware_version"],
             "on" if i["repeat"] else "off", i["battery_mv"], i["uptime_secs"], i["debug_flags"], i["queue_len"],
             i["noise_floor"], i["tx_air_secs"], i["rx_air_secs"], i["recv_errors"],
             i["packets_recv"], i["packets_sent"])
@@ -344,11 +355,11 @@ M32 = 0xFFFFFFFF
 def lbt_slots(bits):
     est = struct.unpack("<f", struct.pack("<I", bits))[0]
     if not est > 0.0:  # false for NaN, zero and negatives
-        return 10
+        return 16
     if est >= 64.0:
         return 64
     two = struct.unpack("<f", struct.pack("<f", 2.0 * est))[0]  # exact: a power-of-two scale
-    return min(max(int(two) + 2, 10), 64)
+    return min(max(int(two) + 2, 16), 64)
 
 
 def lbt_delay(window, slot, rnd):

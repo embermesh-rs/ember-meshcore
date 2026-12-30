@@ -654,7 +654,7 @@ pub fn neighbours() -> Vec<CliNeighbour> {
                 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
             ],
             advert_ts: RTC - 500,
-            heard_ts: RTC - 120,
+            heard_ts: (UPTIME_MS / 1000) as u32 - 120,
             snr: 25,
         },
         CliNeighbour {
@@ -663,7 +663,7 @@ pub fn neighbours() -> Vec<CliNeighbour> {
                 9, 9, 9, 9, 9, 9, 9, 9,
             ],
             advert_ts: RTC - 9000,
-            heard_ts: RTC - 3600,
+            heard_ts: (UPTIME_MS / 1000) as u32 - 3600,
             snr: -9,
         },
     ]

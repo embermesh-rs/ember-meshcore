@@ -169,9 +169,9 @@ fn lbt_vectors_hold_their_invariants() {
                 let est = f32::from_bits(i["est_bits"].as_u64().unwrap() as u32);
                 seen_nan |= est.is_nan();
                 let n = e["slots"].as_u64().unwrap();
-                assert!((10..=64).contains(&n), "{id}: {n} slots");
+                assert!((16..=64).contains(&n), "{id}: {n} slots");
                 if est.is_nan() || est <= 0.0 {
-                    assert_eq!(n, 10, "{id}: not a positive number");
+                    assert_eq!(n, 16, "{id}: not a positive number");
                 }
                 if est >= 64.0 {
                     assert_eq!(n, 64, "{id}: at or over the cap");
@@ -245,5 +245,5 @@ fn lbt_scenarios_are_zephcore_only_and_leave_older_traces_alone() {
             assert!(i["radio"]["lbt_slot_ms"].as_u64().unwrap() > 0, "{id}");
         }
     }
-    assert_eq!(lbt, 14);
+    assert_eq!(lbt, 20);
 }

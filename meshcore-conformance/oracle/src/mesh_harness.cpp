@@ -266,7 +266,9 @@ extern "C" void MCX_FN(mesh_radio)(void *hp, int what, int value) {
     case MCX_RADIO_RX_END:
       r.rx_end_seq++;
       r.rx_end_ms = (uint32_t)value;
+      r.rx_start_ms = 0;
       break;
+    case MCX_RADIO_RX_START: r.rx_start_ms = (uint32_t)value; break;
     default: break;
   }
 }

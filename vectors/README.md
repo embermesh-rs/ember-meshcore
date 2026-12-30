@@ -27,7 +27,7 @@ Ed25519 keys/signatures (scalars < 2^255), advert messages, packet wire bytes an
 | Tag | What | Pinned at |
 |---|---|---|
 | `upstream` | MeshCore `src/Packet.cpp`, `Identity.cpp`, `Utils.cpp`, `lib/ed25519` (orlp: keygen, sign, ECDH), verify = rweather `Ed25519::verify` | git `a2921870ce519bc05db29e1a8aa6d717ba19624c` (tag `companion-v1.19.0`), the commit CI checks out. Moving from `companion-v1.18.0` (`81dbae59`) changed every source digest (`src/Identity.cpp` gained a CC310-only mutex workaround) and one case: upstream KISS reports protocol version 2, so `framing/kiss/10-info` is one `both` case instead of a diverging pair. The sensor oracle also compiles `src/helpers/CommonGpsPrefs.cpp` (the `gps` commands moved there from `CommonCLI.cpp`), and its Arduino shim defines `PI` for `GPSLocHelper.h`. |
-| `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `e6da09fa619fb4dcc12b84a7ca6d89b840e9c42d` (1.19.1-zephcore), the commit CI checks out. Moving from `0076c9213a4357e5e413382ec64faf12863ef4e5` (1.19.0-zephcore) changed the zephcore source digests of every suite and, in the case data, only the saved `prefs.json` text: `PrefsJson.cpp` appends `fwd_filter`, `rad` and `rad_int` after `twin` (88 `prefs` cases, and the `prefs` step of every `cli` command). The oracle shims follow three 1.19.1 renames and additions: `LoRaRadioOps::loramac_node` is now `sx127x` (the airtime stand-in), `ZephyrBoard.h` includes `<zephyr/devicetree.h>` and tests `DT_HAS_COMPAT_STATUS_OKAY(zephcore_user_io)` (host stand-in: no such node), and `RepeaterMesh::filterNow()`, which `filter ...` reads, is extracted from `app/RepeaterMesh.cpp` for the CLI harness. |
+| `zephcore` | ZephCore `src/Packet.cpp`, `src/Identity.cpp` + Monocypher (`lib/monocypher`), `LoRaRadio::getEstAirtimeFor` | git `c35dfe13b83ae2c943dded55d729d19f939f210e` (1.19.2-zephcore), the commit CI checks out. Moving from `e6da09fa619fb4dcc12b84a7ca6d89b840e9c42d` (1.19.1-zephcore) changed the ZephCore side of `scenario`, `lbt`, `companion`, `room`, `prefs`, `cli` and four observer files: the cold LBT window is 16 slots (was 10), a busy channel freezes the retry count, a failed transmit is sent once more, only the node's own admin packets pass an empty duty budget, a multipart ACK is hashed as the plain ACK, replies and reciprocal paths are sent without a delay, the offline queue counts bytes, the default contact table is 250 (was 350), `prefs.json` has `fwd_sweep`, `lowbatt`, `lb_eco`, `lb_sleep`, `lb_resume` and `eco`, `set lat` and `set lon` check their range, neighbour ages count from the uptime, and the observer escapes the node name in its JSON and checks the WiFi and radio values. The move before that, from `0076c9213a4357e5e413382ec64faf12863ef4e5` (1.19.0-zephcore) to 1.19.1, changed the zephcore source digests of every suite and, in the case data, only the saved `prefs.json` text: `PrefsJson.cpp` appends `fwd_filter`, `rad` and `rad_int` after `twin` (88 `prefs` cases, and the `prefs` step of every `cli` command). The oracle shims follow three 1.19.1 renames and additions: `LoRaRadioOps::loramac_node` is now `sx127x` (the airtime stand-in), `ZephyrBoard.h` includes `<zephyr/devicetree.h>` and tests `DT_HAS_COMPAT_STATUS_OKAY(zephcore_user_io)` (host stand-in: no such node), and `RepeaterMesh::filterNow()`, which `filter ...` reads, is extracted from `app/RepeaterMesh.cpp` for the CLI harness. |
 | `fluxcore` | FluxCore (beala/MeshCore) `src/AesSiv.cpp` and `src/CryptoV2.cpp` (crypto v2, AES-SIV); suite `crypto_v2_flux` only | git `a5546886b64a2c949abfb13c30a0a1af58c51467` (`FLUXCORE_SHA` in `conformance.yml`) |
 | (library) | real rweather Crypto 0.4.0 (SHA256, SHA512, AES128, Ed25519) | vendored, commit `61e84b22...`; see `meshcore-conformance/oracle/third_party/README.md` |
 
@@ -224,7 +224,7 @@ reject paths. Findings recorded as pairs: empty plaintext `encryptThenMAC` (upst
 0); `decrypt` of a non-16-multiple length (ZephCore refuses; upstream reads past the input: `"oob_read"`,
 no value). The generator asserts that ZephCore releases every PSA key it imports.
 
-### `scenario.json` (68 cases = 27 scenarios x 2 oracles, plus 14 ZephCore-only scenarios)
+### `scenario.json` (90 cases = 35 scenarios x 2 oracles, plus 20 ZephCore-only scenarios)
 Each scenario is one event trace replayed into the real upstream `Mesh`/`Dispatcher` (+ StaticPoolPacketManager(32),
 SimpleMeshTables) and into the real ZephCore ones (+ ContentionTracker, its static 32-packet pool). Upstream and
 ZephCore policies differ by design, so every scenario is a pair; compare a Rust Mesh in upstream policy to
@@ -235,7 +235,7 @@ flood ACK, direct ACK with multi-acks, TRACE forward / end / originate, group + 
 malformed frames, duty cycle (and ZephCore's admin exemption), channel busy (and CAD timeout), LBT
 refusal, TX timeout, pool exhaustion.
 
-The last 14 (ids 27 to 40) are **ZephCore only** (`oracle: "zephcore"`, ids without an `@zephcore` suffix):
+Ids 27 to 40 are **ZephCore only** (`oracle: "zephcore"`, ids without an `@zephcore` suffix):
 they script the radio's reception end and slot width, which upstream has no counterpart for, and cover
 ZephCore's listen-before-talk (LBT) slot model (1.18.3 and later, as pinned): retry counted from the
 reception end (`lbt-rx-end-retry`, `lbt-rx-end-stale`), `cad.ceiling` (`lbt-ceiling`, `lbt-ceiling-off`,
@@ -244,8 +244,18 @@ reception end (`lbt-rx-end-retry`, `lbt-rx-end-stale`), `cad.ceiling` (`lbt-ceil
 lag since the reception end (`forward-lag`, `forward-lag-limits`), the window growing with the contention
 estimate (`lbt-window-grows`, `lbt-window-cap`) and the duty budget's carried remainder
 (`duty-cycle-fraction`, `duty-cycle-fraction-7`). All of them set `radio.lbt_slot_ms` (12 ms; 20 ms in the
-two stuck-radio ones). In the older scenarios it is absent, which means 0: the slot is unknown and the
-dispatcher uses its 10 ms fallback slot.
+two stuck-radio ones). In the scenarios run on both oracles it is absent, which means 0: the slot is unknown
+and the dispatcher uses its 10 ms fallback slot.
+
+Ids 41 to 54 came with ZephCore 1.19.2. On both oracles: a MULTIPART ACK and the plain ACK with the same
+checksum through a repeater, in both orders, with an extra ACK, and at the destination (`multipart-ack-*`,
+`ack-then-multipart-ack`; ZephCore treats them as one packet, upstream as two); two failed transmits in a row
+(`tx-fail-twice`; ZephCore sends the packet once more, then drops it); a flood with 62 and 63 hops
+(`flood-62-hops`, `flood-63-hops`; upstream relays the second with a hop count that wraps to 0); and a relayed
+admin request over an empty duty budget (`duty-cycle-admin-relayed`, not exempt). ZephCore only: the **frozen
+backoff** (`lbt-frozen-*`), where a reception that interrupts the retry count stops it, and the count resumes
+at the end of that reception with what was left: in whole slots rounded up, at least one, at most the window. A
+reception whose start is unknown, or began after the count had stopped, gives a new draw.
 
 #### Trace format (`input`)
 ```
@@ -262,7 +272,7 @@ dispatcher uses its 10 ms fallback slot.
             | {"t": ms, "ev": "busy", "on": bool}
             | {"t": ms, "ev": "refuse_tx", "count": n}
             | {"t": ms, "ev": "fail_tx", "count": n}
-            | {"t": ms, "ev": "rx_end", "at": ms}      // ZephCore only
+            | {"t": ms, "ev": "rx_end", "at": ms, "start": ms}  // ZephCore only; "start" optional
             | {"t": ms, "ev": "send", kind, route, path_hash_size, path_len, path, rpath_len, rpath,
                codes:[u16,u16], a0, a1, a2, delay_ms, data} ] }
 ```
@@ -291,7 +301,8 @@ path_hash_size)`, 1 `sendDirect(path, path_len, delay)` (TRACE: `path_len` raw b
    b. apply this millisecond's events in file order (`rx` appends to the radio's RX FIFO; `busy` sets
       `isReceiving()`; `refuse_tx` makes the next n `startSendRaw` return false (for ZephCore this is the driver's LBT CAD
       refusing: `startSendRawNoLbt` is never refused and does not consume the count); `rx_end` (ZephCore) ends a
-      reception: `getRxEndSeq()` goes up by 1 and `getLastRxEndMillis()` returns `at` (0 = no stamp); a `rx`
+      reception: `getRxEndSeq()` goes up by 1 and `getLastRxEndMillis()` returns `at` (0 = no stamp),
+      `getLastRxStartMillis()` returns `start` (0 = unknown, when the field is absent); a `rx`
       frame does not move either, only `rx_end` does, and the trace puts it before the `rx` of the same
       millisecond when the frame should see the stamp; `fail_tx` makes the next n
       transmits end without completion; `send` runs the role call);
@@ -302,7 +313,7 @@ path_hash_size)`, 1 `sendDirect(path, path_len, delay)` (TRACE: `path_len` raw b
    the latch); `isTxActive()` = in flight; `isInRecvMode()` = not in flight; `onSendFinished()` ends the
    transmit; ZephCore `recoverRxState()` clears `busy` (logged `recover_rx`); `isRadioReady()` true; noise
    floor / CAD / AGC hooks are no-ops; ZephCore `getLbtSlotMs() = radio.lbt_slot_ms`, `getRxEndSeq()` and
-   `getLastRxEndMillis()` as the `rx_end` events leave them (0 and 0 before the first),
+   `getLastRxEndMillis()` and `getLastRxStartMillis()` as the `rx_end` events leave them (0 before the first),
    `startSendRawNoLbt(frame)` starts the transmit like `startSendRaw` and is logged `tx_nolbt` (same payload
    field `bytes`).
 4. RNG: `random(dest, n)` takes the next n bytes of `rng` (all scenarios stay within it: `final.rng_exhausted`
@@ -424,7 +435,7 @@ Board model (harness, not ZephCore code): XIAO nRF52840 build (`CONFIG_SOC_SERIE
 4012 mV, reset "Reset pin", bootloader "UF2 Bootloader 0.9.2" by default (`input.ext.bootloader` sets the string `getBootloaderVersion` returns, null: it returns false; the `ota-*` sessions use `gdfu-1.0.0`, `GDFU-1.0.0` and null; the real board returns only the token after "UF2 Bootloader ", the harness default keeps the long form), manufacturer "Seeed XIAO nRF52840",
 FICR DEVICEADDR[0] 0xC0FFEE01 (shim; the `start ota` reply of a `gdfu-` bootloader), RTC 1800000000 (settable), uptime 3723456 ms, version `1.18.2-zephcore`, build date `2026 Nov 24`,
 stats (noise -112, RSSI -97, SNR 6.25, air 61.5/254.3 s, packets 1234/567/11/22/333/44/89, queue 2),
-SX1262 RX boost and FEM gain accepted, no side detectors, two neighbours. Out of scope here and configured
+SX1262 RX boost and FEM gain accepted, no side detectors, two neighbours (`heard_ts` is the uptime in seconds when they were heard). Out of scope here and configured
 **compiled out**: display, Wi-Fi / BLE OTA, mem / power / loop-wake stats, MeshTimeSync, GPS module
 (no `SensorManager` GPS), adaptive CAD (`applyCadPrefs` not wired). The reboot work is recorded, never run.
 GPS guard: `CommonCLI.cpp` is built as a `CONFIG_ZEPHCORE_GPS_GUARD` build (fence default 1000 m)
@@ -432,7 +443,7 @@ with the real `helpers/gps_guard.cpp`. In every session but the three `gps-guard
 no receiver and no guard command is sent, so those sessions are unchanged. The `gps-guard*` sessions
 (`input.gps`) run on a board whose `SensorManager` reports a receiver (`found`) or one that did not
 answer (`gps-guard-no-receiver`), with `prefs.json` written by `PrefsJson.cpp` built with the guard
-(`gps.fence`, `gps.guard`; renamed `mcxg_*`). **Transcribed** (harness, from ZephCore 1.19.1): the
+(`gps.fence`, `gps.guard`; renamed `mcxg_*`). **Transcribed** (harness, from ZephCore 1.19.1; the text is the same in 1.19.2): the
 `gps_guard_*` functions and `gps_guard_accept` of `adapters/gps/ZephyrGPSManager.cpp`, the guard part
 of `gnss_data_cb` (a fix: (0,0) skipped, HDOP in tenths capped at 254, a trusted fix becomes
 `current_pos`), of `gps_process_event` (a GPS time checked against the RTC, which it sets when
@@ -456,7 +467,7 @@ missing argument are refused or unknown; a double space before the number is acc
 harness (the board's `formatLbtStats` returns it as `Dispatcher::formatLbtStatus` would: the length
 written, at most `cap - 1`); the real formatter is covered by `lbt.json`.
 
-### `lbt.json` (1849 cases: 382 `lbt_slots`, 1236 `lbt_delay`, 231 `lbt_status`; zephcore only)
+### `lbt.json` (1868 cases: 386 `lbt_slots`, 1251 `lbt_delay`, 231 `lbt_status`; zephcore only)
 ZephCore's listen-before-talk slot model, one function per kind.
 `lbtBackoffSlots` and `lbtBackoffDelayMs` are `include/mesh/LbtBackoff.h`, compiled in place (it has no
 Zephyr dependency). `Dispatcher::formatLbtStatus` is `src/Dispatcher.cpp`: build.rs extracts the function
@@ -466,14 +477,14 @@ Nothing is transcribed.
 * `lbt_slots`: `{est_bits, est}` -> `{slots}`. `est_bits` is the IEEE-754 bit pattern of the `float` (the
   input to use: JSON cannot carry NaN or infinity; `est` is the same value as a number, or `"nan"`,
   `"inf"`, `"-inf"`). The grid: NaN (two signs and a payload), minus infinity, negatives, -0.0, 0.0, the
-  smallest denormal and normal, fractions, the 10-slot floor (`2 * est + 2` reaches 10 at est 4), 31.5
+  smallest denormal and normal, fractions, the 16-slot floor (`2 * est + 2` reaches 16 at est 7; the floor was 10, at est 4, before 1.19.2), 31.5
   (65 slots, clamped), 64 and above (the cap) up to `FLT_MAX` and infinity, one representable step either
-  side of 4, 31.5 and 64, a sweep 0 to 70 in quarters, and 60 fixed-seed values below 70.
+  side of 4, 7, 31.5 and 64, a sweep 0 to 70 in quarters, and 60 fixed-seed values below 70.
 * `lbt_delay`: `{window_ms, slot_ms, rnd}` (u32) -> `{ms}` (u32). Windows 0, 1, 2, 3, 10, 19, 20, 99, 100, 120,
   640, 1000 and 4294967295 against slots 0 (the 10 ms fallback), 1, 2, 3, 7, 10, 12, 35, 64, 100, 641 and
   4294967295 (the product wraps), each with `rnd` 0, 1, `n-1`, `n`, `n+1` (`n` the slot count the function
   computes, at least 2), 4294967295 and one fixed-seed value; the windows the dispatcher passes
-  (`slot * 10/11/20/64`, with slots from 6 to 134 ms); and four large `rnd` values. The dispatcher's own
+  (`slot * 16/20/64`, and 10 and 11 of earlier releases, with slots from 6 to 134 ms); and four large `rnd` values. The dispatcher's own
   draw is `nextInt(0, 0xFFFFFFFF)`, which is `x % 0xFFFFFFFF` and never 0xFFFFFFFF, but the function takes
   any value.
 * `lbt_status`: `{now, busy_start, streak_max, refusals, forced, radio, cap}` -> `{ret, text}`. `now` is the
@@ -501,13 +512,13 @@ from `addChannel`. Covers optional/extra padding, whitespace, interior `=`, NUL,
 non-ASCII, the URL-safe alphabet (`-`/`_` end the input), 15/16/17/24/32/33/48-byte keys. For decoded
 lengths over 32 upstream writes past its 32-byte secret; `decoded` records the full decoder output.
 
-### `companion.json` (29 sessions, 1813 steps)
+### `companion.json` (30 sessions, 1985 steps)
 ZephCore companion (the MeshCore app protocol): the real `app/CompanionMesh.cpp`, `app/VContact.cpp`,
 `helpers/BaseChatMesh.cpp`, `helpers/MeshTimeSync.cpp` and the companion build of `helpers/CommonCLI.cpp`
 (`ZEPHCORE_COMPANION`), over the ZephCore Mesh/Dispatcher/Packet/Identity of the `zephcore` oracle and
 ZephCore's `src/StaticPoolPacketManager.cpp`, through `oracle/src/companion_harness.cpp` (over
-`oracle/ccshim` + `oracle/cshim`). Build: `CONFIG_ZEPHCORE_MAX_CONTACTS=350`, `MAX_CHANNELS=40`, offline
-queue 256, ACK and advert-path tables 16, board name `XIAO nRF52840`, version `1.18.2-zephcore`, build
+`oracle/ccshim` + `oracle/cshim`). Build: `CONFIG_ZEPHCORE_MAX_CONTACTS=250` (the Kconfig default; boards may set another), `MAX_CHANNELS=40`, offline
+queue 256 x 173 bytes (256 full frames, more short ones: `queue_full`, `queue_full_frames`), ACK and advert-path tables 16, board name `XIAO nRF52840`, version `1.18.2-zephcore`, build
 date `2026 Nov 24`, build epoch 1795478400.
 Harness (not ZephCore code): an in-memory `ZephyrDataStore` (contacts3 / adv_blobs record handling
 transcribed from `ZephyrDataStore.cpp`, 100 blob slots as with `/ext`, storage figures fixed at 12 / 1984
@@ -540,7 +551,7 @@ the 0xFF dummy type of a PATH return without extra); a consumer with another RNG
 lengths 1 and 2), `contacts`, `messages`, `send`, `channels`, `sign`, `cli`, `boot_store`,
 `vcontact_default`, `inbound`, `autoadd`, `advert_type_none`, `queue_full`, `table_full`, `reboot`.
 
-**V-contact sessions (nine, appended after `reboot`; ZephCore `app/VContact.cpp`, 1.19.1 pin `e6da09f`).** All run with
+**V-contact sessions (nine, appended after `reboot`; ZephCore `app/VContact.cpp`).** All run with
 `vcontact: true` and the clock valid unless noted. The contact's key is derived by `deriveVContactKey`
 (SHA-256 of `"zc-vcontact" || prv[64] || counter`, then Ed25519 from that seed; counter 0 here) and read by the
 generator from the oracle's own dump (`vkey()`); nothing in the generator computes it. Steps are 400 ms apart unless
@@ -559,7 +570,7 @@ the note says otherwise, and never exactly 300 ms after a PACKET_SENT (see the t
 | `vcontact_clock` | clock before the build epoch: not activated (absent from the dump, lastmod 0, advert-path answers the current time), chat works; `SET_DEVICE_TIME` to a valid time activates it with a `NEW_ADVERT` push |
 
 **Route sessions (four, appended after the v-contact ones; ZephCore `helpers/RouteHold.h` and the
-`isRepeatedText` hook of `helpers/BaseChatMesh.cpp`, 1.19.1 pin `e6da09f`, ZephCore only).** Run with the
+`isRepeatedText` hook of `helpers/BaseChatMesh.cpp`, ZephCore only).** Run with the
 v-contact off. The inputs that must be distinct packets (path returns naming the same route, repeats of a text)
 differ in their extra bytes, attempt number or text, so the mesh's duplicate check does not drop them.
 Waits of 20 s outlast the direct-send timeout the app is given.
@@ -717,7 +728,7 @@ returns a 1024-byte buffer, `commit` records the message with the clamp of `Zeph
 counts), `mesh::LoRaRadio` (only `reconfigure()`, which counts; `getNoiseFloor()` and `getPacketsRecvErrors()` are the
 scripted radio's), an in-memory `RepeaterDataStore` (identity kept, prefs saves counted), the UART, ring buffer and
 `k_work_schedule`. **Transcribed (one line):** the name given to an unnamed node by `main()`
-(`snprintf(.., "Observer-%.8s", hex)`, `main_observer.cpp:416`) is not a function, so `initial.default_name` in
+(`snprintf(.., "Observer-%.8s", hex)`, `main_observer.cpp:429`) is not a function, so `initial.default_name` in
 `cli.json` comes from a copy of that line in the harness. Nothing else is transcribed; there are no hand-written golden
 strings in this suite.
 Build parameters recorded, not ZephCore facts: board name `XIAO ESP32S3`, `FIRMWARE_VERSION` `1.18.2-zephcore`,
@@ -728,12 +739,12 @@ Text values: valid UTF-8 JSON strings, control bytes escaped by JSON. Byte value
 prints with `Utils::toHex` (public key, hash, raw, topics) is **upper-case hex inside text** (`tests/vectors.rs`'s
 lower-case-hex rule is for byte fields and is not applied here).
 Independent cross-check: `tools/crosscheck.py` re-derives, in Python and without C++/Rust, every packet and status JSON
-(all 100 + 33 cases, including truncation by `cap`, dates from `datetime`, `%d`/`%u` formatting), the creds layout and
+(all 103 + 33 cases, including truncation by `cap`, dates from `datetime`, `%d`/`%u` formatting), the creds layout and
 byte images (`struct.pack`), load and save, the packet hash / length / route / SNR / RSSI of every `rx` frame
 (`hashlib`), the self-advert bytes and its Ed25519 signature (RFC 8032 arithmetic) and the lat/lon replies and stored
 values. Not independently re-derived: the CLI text of the other commands, the banner, the console echo, time sync.
 
-### `packet_json.json` (100 cases, kind `packet_json`)
+### `packet_json.json` (103 cases, kind `packet_json`)
 `meshcore_build_packet_json`. Input `{origin, origin_id, epoch, raw_len, packet_type, route, payload_len, raw (bytes),
 snr, rssi, score_x1000, hash (8 bytes or null), cap}`; the builder is given `raw_hex` = upper-case hex of `raw` and
 `hash_hex` = upper-case hex of `hash`, or `"0000000000000000"` when `hash` is null (`publishSelfAdvert`'s value).
@@ -742,9 +753,9 @@ length) and the bytes written (cut at `cap - 1`). Tables: 34 epochs (0, leap day
 03-01, 2038-01-19 03:14:07/08, u32 max = 2106-02-07 06:28:15), 20 names, SNR/RSSI/score signs and `i32` extremes, raw
 lengths 0, 1, 2, 3, 63, 64, 128, 184, 254, 255 (and `len` independent of `raw`), route D/F x packet types 0..15/16/`u32::MAX`,
 hash present/absent, `cap` 0, 1, 2, 64, full-1, full, full+1.
-**ZephCore does not escape anything**: the name goes into the JSON as it is, so `a"b` gives `"origin":"a"b"` and a name
-with `\`, a quote or a control byte gives invalid JSON (`MeshcoreJson.h:52-54`; the name comes from `set name`, which
-accepts any bytes, `ObserverMesh.cpp:401-405`). The vectors record exactly what ZephCore emits.
+**ZephCore escapes `origin` only** (since 1.19.2, `meshcore_json_escape`): `"` and `\` get a backslash, bytes below 0x20
+become `\u00xx`, and the escaped name is cut at 63 bytes, never inside an escape. The other strings go in as they are, so
+a quote in `origin_id` gives invalid JSON. The vectors record exactly what ZephCore emits.
 
 ### `status_json.json` (40 cases: 33 `status_json`, 7 `status_publish`)
 `meshcore_build_status_json` over the same kind of table (status, epochs, names with quotes/backslash/tab/UTF-8, radio

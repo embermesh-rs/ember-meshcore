@@ -1917,7 +1917,7 @@ fn s_advert_type_none() -> Session {
 fn s_queue_full() -> Session {
     let mut s = Session::new(
         "queue_full",
-        "offline queue past 256 entries: channel messages dropped first, then the oldest; sync order after overflow (case: the synced message evicted)",
+        "260 channel messages and 256 direct ones, all short: the offline queue is a ring of 256 x 173 bytes, so none is dropped; sync order across the two kinds",
     );
     let [a, ..] = peers();
     let me = pub_of(&identity());
@@ -1934,7 +1934,7 @@ fn s_queue_full() -> Session {
         None,
     ));
     s.gap = 60;
-    // Two DMs, then 260 channel messages: the channel messages evict each other, never the DMs.
+    // Two DMs, then 260 channel messages: more than 256 entries, far less than the ring's bytes.
     s.rx(peer_txt(
         &a,
         &me,
@@ -1964,7 +1964,7 @@ fn s_queue_full() -> Session {
     for _ in 0..4 {
         s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
     }
-    // Fill with DMs only (no channel message left to drop), the synced head is evicted.
+    // 256 DMs on top: still no eviction, and the synced head stays the head.
     s.gap = 60;
     for k in 0..256u32 {
         s.rx(peer_txt(
@@ -1983,15 +1983,77 @@ fn s_queue_full() -> Session {
     s
 }
 
+/// Messages whose frame has the full 172 bytes: the queue holds exactly 256 of them.
+fn s_queue_full_frames() -> Session {
+    let mut s = Session::new(
+        "queue_full_frames",
+        "offline queue filled with full-length frames (256 fit): the oldest direct message is dropped when no channel message is queued, a channel message goes first when one is, and a message already given to the app can be the one evicted",
+    );
+    let [a, ..] = peers();
+    let me = pub_of(&identity());
+    // 16 bytes of header in front of a direct text, 11 and "Alice: " in front of a channel text.
+    let long = |tag: String, len: usize| format!("{tag:x<len$}");
+    let dm = |k: u32| {
+        peer_txt(
+            &a,
+            &me,
+            RTC_BASE - 900 + k,
+            TXT_TYPE_PLAIN,
+            &long(format!("dm {k} "), 156),
+            None,
+        )
+    };
+    let ch = |k: u32| {
+        peer_channel_txt(
+            &a,
+            &PUBLIC_PSK,
+            RTC_BASE - 900 + k,
+            &long(format!("ch {k} "), 154),
+            0,
+        )
+    };
+    s.app(vec![CMD_DEVICE_QUERY, 3]);
+    s.app(add_contact(
+        &a.pk(),
+        1,
+        0,
+        0,
+        &[],
+        "Alice",
+        RTC_BASE - 1000,
+        None,
+        None,
+    ));
+    s.gap = 60;
+    for k in 0..259 {
+        s.rx(dm(k));
+    }
+    s.gap = GAP;
+    // The head is given to the app, and then evicted by the next message.
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    s.rx(dm(259));
+    s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    // Two channel messages evict direct ones; the direct messages after them evict the channel ones.
+    s.rx(ch(260));
+    s.rx(ch(261));
+    for k in 262..265 {
+        s.rx(dm(k));
+    }
+    for _ in 0..3 {
+        s.app(vec![CMD_SYNC_NEXT_MESSAGE]);
+    }
+    s
+}
+
 fn s_table_full() -> Session {
     let mut s = Session::new(
         "table_full",
-        "350 contacts (ZephCore MAX_CONTACTS): ERR_TABLE_FULL, a full dump, CONTACTS_FULL and overwrite of the oldest on adverts",
+        "250 contacts (ZephCore MAX_CONTACTS): ERR_TABLE_FULL, a full dump, CONTACTS_FULL and overwrite of the oldest on adverts",
     );
     s.app(vec![CMD_DEVICE_QUERY, 3]);
     s.gap = 20;
     let mut g = Rng(0x7AB1E);
-    for k in 0..351u32 {
+    for k in 0..251u32 {
         let mut pk = g.arr::<32>();
         pk[0] = 0x20 + (k % 64) as u8;
         s.app(add_contact(
@@ -2007,7 +2069,7 @@ fn s_table_full() -> Session {
         ));
     }
     s.gap = GAP;
-    s.app(cmd(CMD_GET_CONTACTS, &le32(RTC_BASE - 99_700)));
+    s.app(cmd(CMD_GET_CONTACTS, &le32(RTC_BASE - 99_800)));
     // Auto-add on a full table: CONTACTS_FULL, then with overwrite-oldest a CONTACT_DELETED.
     let p = Peer {
         id: keypair(0x91),
@@ -2529,6 +2591,7 @@ pub fn cases() -> Vec<Value> {
         s_route_hold_lru(),
         s_repeat_ack(),
         s_route_hold_hash_size(),
+        s_queue_full_frames(),
     ] {
         s.case(&mut out);
     }

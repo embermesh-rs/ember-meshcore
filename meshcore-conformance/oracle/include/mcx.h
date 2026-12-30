@@ -344,7 +344,9 @@ typedef struct mcx_mesh_config {
 #define MCX_RADIO_FAIL_NEXT 3 /* the next `value` transmits end without a completion */
 #define MCX_RADIO_WRITE_CAP 4 /* kiss: availableForWrite() */
 #define MCX_RADIO_LBT_SLOT 5  /* zc mesh: getLbtSlotMs() = value (0 = unknown, the default) */
-#define MCX_RADIO_RX_END 6    /* zc mesh: a reception ended: getRxEndSeq() += 1, getLastRxEndMillis() = value */
+#define MCX_RADIO_RX_END 6    /* zc mesh: a reception ended: getRxEndSeq() += 1, getLastRxEndMillis() = value,
+                                 getLastRxStartMillis() = 0 (unknown) */
+#define MCX_RADIO_RX_START 7  /* zc mesh, after RX_END: getLastRxStartMillis() = value */
 
 #define MCX_SEND_ADVERT 0
 #define MCX_SEND_DATAGRAM 1

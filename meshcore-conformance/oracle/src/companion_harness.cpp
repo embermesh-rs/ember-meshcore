@@ -114,6 +114,7 @@ extern "C" void zephcore_buzzer_set_mode(uint8_t, bool) {}
 extern "C" bool zephcore_buzzer_has_vibrate(void) { return false; }
 #include <adapters/board/ZephyrBoard.h>
 void mesh::ZephyrBoard::rebootToBootloader() { abort(); }  // the reboot work never runs
+mesh::ZephyrBoard::GdfuBootloader mesh::ZephyrBoard::gdfuBootloader() { return GDFU_BL_NONE; }
 
 // ZephyrSensorManager over no GNSS and no environment sensors: querySensors adds nothing
 // (ZephyrSensorManager.cpp with gps_is_enabled() false and env_sensor_count() 0).
@@ -258,7 +259,6 @@ void record_to_contact(const uint8_t rec[CONTACT_DATA_SZ], ContactInfo &c) {
   p += 4;
   memcpy(&c.gps_lon, p, 4);
   c.id = mesh::Identity(pub_key);
-  c.shared_secret_valid = false;
 }
 }  // namespace
 
@@ -285,7 +285,9 @@ void ZephyrDataStore::loadContacts(DataStoreHost *host) {
     if (!host->onContactLoaded(c)) break;
   }
 }
-void ZephyrDataStore::saveContacts(DataStoreHost *host) {
+// With `step` ZephCore stores one chunk file per call and leaves step->idx at 0 after the last one. The
+// in-memory store writes the whole list in one call, so `step` stays 0: done.
+void ZephyrDataStore::saveContacts(DataStoreHost *host, struct zephcore_chunks_step *) {
   std::vector<std::vector<uint8_t>> out;
   uint32_t idx = 0;
   ContactInfo c;
@@ -356,7 +358,6 @@ bool ZephyrDataStore::factoryReset() {
   return true;
 }
 void ZephyrDataStore::adoptVolume() {}
-uint32_t ZephyrDataStore::getExternalStorageKb() const { return 1984; }
 bool ZephyrDataStore::mount() { return true; }
 void ZephyrDataStore::unmount() {}
 
@@ -370,6 +371,7 @@ struct CompCliCallbacks : public CommonCLICallbacks {
   mesh::Radio *radio = nullptr;
 
   void savePrefs() override { store->savePrefs(mesh->prefs); }
+  void onNodeNameChanged() override { mesh->publishNodeName(); }  // CompanionCLI.h
   const char *getFirmwareVer() override { return FIRMWARE_VERSION; }
   const char *getBuildDate() override { return FIRMWARE_BUILD_DATE; }
   const char *getRole() override { return "companion"; }
@@ -626,6 +628,7 @@ struct HeapMgr : mesh::PacketManager {
   mesh::Packet *getOutboundByIdx(int) override { return nullptr; }
   mesh::Packet *removeOutboundByIdx(int) override { return nullptr; }
   uint32_t getOutboundSchedule(int) const override { return 0; }
+  uint8_t getOutboundPriority(int) const override { return 0xFF; }
   uint8_t peekNextOutboundPriority(uint32_t) const override { return 0xFF; }
 };
 struct FixedRtc : mesh::RTCClock {

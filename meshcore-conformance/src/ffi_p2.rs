@@ -229,6 +229,8 @@ pub const RADIO_WRITE_CAP: i32 = 4;
 pub const RADIO_LBT_SLOT: i32 = 5;
 /// zc mesh: a reception ended; `getLastRxEndMillis()` = value.
 pub const RADIO_RX_END: i32 = 6;
+/// When the reception that `RADIO_RX_END` ended began (ZephCore only; unset = unknown).
+pub const RADIO_RX_START: i32 = 7;
 
 macro_rules! ext {
     ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {

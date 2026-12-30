@@ -75,6 +75,7 @@ extern "C" void zephcore_buzzer_set_mode(uint8_t, bool) {}
 extern "C" bool zephcore_buzzer_has_vibrate(void) { return false; }
 #include <adapters/board/ZephyrBoard.h>
 void mesh::ZephyrBoard::rebootToBootloader() { abort(); }
+mesh::ZephyrBoard::GdfuBootloader mesh::ZephyrBoard::gdfuBootloader() { return GDFU_BL_NONE; }
 
 ConsoleSerial Serial;
 size_t ConsoleSerial::write(const uint8_t *, size_t n) { return n; }

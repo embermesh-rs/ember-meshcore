@@ -10,6 +10,8 @@ extern "C" {
 int64_t k_uptime_get(void);
 uint32_t k_uptime_get_32(void);
 int32_t k_msleep(int32_t ms);
+// Whole seconds of uptime, rounded down, as Zephyr's own.
+static inline uint32_t k_uptime_seconds(void) { return (uint32_t)(k_uptime_get() / 1000); }
 typedef struct { int64_t ticks; } k_timeout_t;
 #define K_MSEC(ms) ((k_timeout_t){(int64_t)(ms)})
 #define K_SECONDS(s) ((k_timeout_t){(int64_t)(s) * 1000})

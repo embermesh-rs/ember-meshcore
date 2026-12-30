@@ -68,7 +68,8 @@ fn slots_cases(out: &mut Vec<Value>) {
     ] {
         add(l, e, out);
     }
-    // Fractions, and the point where 2*est+2 reaches the minimum window of 10 slots (est 4).
+    // Fractions, and the points where 2*est+2 is 10 (est 4, the minimum window before ZephCore 1.19.2) and
+    // where it reaches the minimum window of 16 slots (est 7).
     for (l, e) in [
         ("tenth", 0.1),
         ("half", 0.5),
@@ -90,7 +91,7 @@ fn slots_cases(out: &mut Vec<Value>) {
     ] {
         add(l, e, out);
     }
-    // One representable step either side of each boundary: 4 (2*est+2 = 10), 31.5 (65 slots), 64.
+    // One representable step either side of each point: 4 (2*est+2 = 10), 31.5 (65 slots), 64.
     for (l, b) in [
         ("four", 4.0f32),
         ("thirty-one-half", 31.5),
@@ -121,6 +122,11 @@ fn slots_cases(out: &mut Vec<Value>) {
         let est = (r.below(70_000) as f32) / 1000.0;
         add(&format!("filler-{k}"), est, out);
     }
+    // The boundary of the 16-slot minimum window (est 7), appended so the ids above stay as they are.
+    add("seven-below", f32::from_bits(7.0f32.to_bits() - 1), out);
+    add("seven-above", f32::from_bits(7.0f32.to_bits() + 1), out);
+    add("seven-half", 7.5, out);
+    add("eight", 8.0, out);
 }
 
 fn delay_cases(out: &mut Vec<Value>) {
@@ -173,7 +179,8 @@ fn delay_cases(out: &mut Vec<Value>) {
             }
         }
     }
-    // What the dispatcher passes: window = slot * lbtBackoffSlots(est), slots 10 (cold start), 11, 20, 64.
+    // What the dispatcher passes: window = slot * lbtBackoffSlots(est), slots 10 and 11 (below
+    // the 16-slot minimum of ZephCore 1.19.2), 20, 64.
     for slot in [6u32, 10, 12, 19, 35, 70, 134] {
         for slots in [10u32, 11, 20, 64] {
             for rnd in [0, slots - 1, slots, 0xFFFF_FFFE, r.next_u64() as u32] {
@@ -185,6 +192,12 @@ fn delay_cases(out: &mut Vec<Value>) {
     // but the function takes any 32-bit value.
     for rnd in [0x7FFF_FFFFu32, 0x8000_0000, 0x1234_5678, 0xDEAD_BEEF] {
         add(120, 12, rnd, out);
+    }
+    // The cold window of 16 slots.
+    for slot in [10u32, 12, 35] {
+        for rnd in [0, 15, 16, 0xFFFF_FFFE, r.next_u64() as u32] {
+            add(slot * 16, slot, rnd, out);
+        }
     }
 }
 

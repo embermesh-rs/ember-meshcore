@@ -9,7 +9,7 @@ use super::{Rng, Sources, emit, hex};
 use crate::ffi::Oracle;
 use crate::ffi_p2::{
     MeshConfig, MeshNode, MeshPolicy, MeshSend, RADIO_BUSY, RADIO_FAIL_NEXT, RADIO_LBT_SLOT,
-    RADIO_REFUSE, RADIO_RX_END,
+    RADIO_REFUSE, RADIO_RX_END, RADIO_RX_START,
 };
 use serde_json::{Map, Value, json};
 
@@ -52,6 +52,7 @@ const SEND_DATAGRAM: u8 = 1;
 const SEND_ANON: u8 = 2;
 const SEND_GROUP: u8 = 3;
 const SEND_ACK: u8 = 4;
+const SEND_MULTI_ACK: u8 = 5;
 const SEND_PATH_RETURN: u8 = 6;
 const SEND_RAW: u8 = 7;
 const SEND_TRACE: u8 = 8;
@@ -123,8 +124,10 @@ enum Ev {
     Refuse(i32),
     FailTx(i32),
     /// A reception ended: the radio's end sequence moves and its end stamp reads the given time
-    /// (ZephCore only; `0` = no stamp).
+    /// (ZephCore only; `0` = no stamp). The start of the reception is not known.
     RxEnd(u32),
+    /// As `RxEnd(end)`, for a reception whose start the radio saw: `(start, end)`.
+    RxSpan(u32, u32),
     Send(Send),
 }
 
@@ -188,6 +191,10 @@ struct Scenario {
     /// Only ZephCore is run: the trace uses radio events upstream has no counterpart for.
     zc_only: bool,
 }
+
+/// The second reception of the frozen-backoff traces.
+const FROZEN_START: u32 = 1504;
+const FROZEN_END: u32 = 1900;
 
 const AIR_BASE: u32 = 20;
 const AIR_PER_BYTE: u32 = 1;
@@ -294,6 +301,10 @@ impl World {
                     Ev::Refuse(c) => n.radio(RADIO_REFUSE, *c),
                     Ev::FailTx(c) => n.radio(RADIO_FAIL_NEXT, *c),
                     Ev::RxEnd(at) => n.radio(RADIO_RX_END, *at as i32),
+                    Ev::RxSpan(start, at) => {
+                        n.radio(RADIO_RX_END, *at as i32);
+                        n.radio(RADIO_RX_START, *start as i32);
+                    }
                     Ev::Send(sd) => {
                         n.send(&sd.c());
                     }
@@ -323,6 +334,7 @@ impl World {
                 Ev::Refuse(c) => json!({"t": t, "ev": "refuse_tx", "count": c}),
                 Ev::FailTx(c) => json!({"t": t, "ev": "fail_tx", "count": c}),
                 Ev::RxEnd(at) => json!({"t": t, "ev": "rx_end", "at": at}),
+                Ev::RxSpan(start, at) => json!({"t": t, "ev": "rx_end", "at": at, "start": start}),
                 Ev::Send(sd) => {
                     let mut m = Map::new();
                     m.insert("t".into(), json!(t));
@@ -550,7 +562,7 @@ pub fn cases() -> Vec<Value> {
     s.policy.zc_adaptive = true;
     sc.push(s);
     sc.push(base("txt-to-dut", "flood TXT_MSG from known peer A to the DUT: onPeerDataRecv, marked do-not-retransmit (no relay)", vec![(1100, rx(a_txt_to_dut.clone(), 4.0, 0.5))], 2500));
-    sc.push(base("path-return", "PATH from A (via C) to the DUT carrying an ACK extra: onPeerPathRecv returns true, so the DUT sends a reciprocal PATH directly along the received path after 500 ms (4 RNG bytes in it)", vec![(1100, rx(a_path_to_dut.clone(), 4.0, 0.5))], 3500));
+    sc.push(base("path-return", "PATH from A (via C) to the DUT carrying an ACK extra: onPeerPathRecv returns true, so the DUT sends a reciprocal PATH directly along the received path (4 RNG bytes in it): after 500 ms upstream, at once on ZephCore", vec![(1100, rx(a_path_to_dut.clone(), 4.0, 0.5))], 3500));
     let mut s = base(
         "path-return-refused",
         "as path-return, onPeerPathRecv returns false",
@@ -611,7 +623,7 @@ pub fn cases() -> Vec<Value> {
     ev.push((2500, Ev::Send(req)));
     let mut s = base(
         "duty-cycle-admin",
-        "duty-cycle plus a REQ datagram at 2.5 s, when the budget is spent: ZephCore lets due admin packets past an empty budget",
+        "duty-cycle plus a REQ datagram at 2.5 s, when the budget is spent: ZephCore lets the node's own due admin packet, and only that one, past an empty budget",
         ev,
         20_000,
     );
@@ -633,10 +645,10 @@ pub fn cases() -> Vec<Value> {
     sc.push(base("channel-busy-timeout", "channel busy forever: after getCADFailMaxDuration (4 s) the dispatcher forces the send (ZephCore also calls recoverRxState)", ev, 8000));
     let mut ev = vec![(1005, Ev::Refuse(3))];
     ev.extend(q3.clone());
-    sc.push(base("lbt-refusal", "startSendRaw refuses 3 times: upstream drops each refused packet (logTxFail); ZephCore re-queues it after getCADFailRetryDelay", ev, 4000));
+    sc.push(base("lbt-refusal", "startSendRaw refuses 3 times: upstream drops each refused packet (logTxFail); ZephCore re-queues it and holds every transmit for getCADFailRetryDelay", ev, 4000));
     let mut ev = vec![(1005, Ev::FailTx(1))];
     ev.extend(q3);
-    sc.push(base("tx-timeout", "the first transmit never completes: the dispatcher times out after 1.5 x airtime (ZephCore: at least 300 ms, and only once the radio has concluded)", ev, 4000));
+    sc.push(base("tx-timeout", "the first transmit never completes: the dispatcher times out after 1.5 x airtime (ZephCore: at least 300 ms, and only once the radio has concluded). Upstream drops the packet; ZephCore queues it again once", ev, 4000));
     let mut many = Vec::new();
     for k in 0..34u8 {
         let mut s = Send::new(SEND_RAW, ROUTE_FLOOD);
@@ -759,7 +771,7 @@ pub fn cases() -> Vec<Value> {
         (
             "lbt-window-grows",
             9usize,
-            "5 flood ACKs, each forwarded and then heard 9 more times: the contention estimate settles at 9 dupes per forward once 4 samples are finalised (10 s after each), so the window is 2 x 9 + 2 = 20 slots; the advert at 13000 draws from it (the forwards before it draw from the cold 10 slots)",
+            "5 flood ACKs, each forwarded and then heard 9 more times: the contention estimate settles at 9 dupes per forward once 4 samples are finalised (10 s after each), so the window is 2 x 9 + 2 = 20 slots; the advert at 13000 draws from it (the forwards before it draw from the cold window of 16 slots)",
         ),
         (
             "lbt-window-cap",
@@ -800,6 +812,115 @@ pub fn cases() -> Vec<Value> {
         s.policy.zc_duty_pct = pct;
         s.policy.window = window;
         sc.push(s);
+    }
+
+    // ---- Cases added with ZephCore 1.19.2, appended so the ids above stay as they are.
+    // An ACK sent as a multipart copy and then as the plain ACK, through the DUT as a repeater.
+    let mut mack = Send::new(SEND_MULTI_ACK, ROUTE_DIRECT);
+    mack.a = [0x0102_0304, 1, 0];
+    mack.path = vec![dh, bh];
+    mack.path_len = 2;
+    let a_mack_direct = world.peer_frames(1, &[], &[], &[mack.clone()], 7000)[0].clone();
+    // the same with the DUT as the destination: no path left
+    mack.path = vec![];
+    mack.path_len = 0;
+    let a_mack_end = world.peer_frames(1, &[], &[], &[mack], 7000)[0].clone();
+    let mut ack_end = ack.clone();
+    ack_end.route = ROUTE_DIRECT;
+    ack_end.a = [0x0102_0304, 0, 0];
+    let a_ack_end = world.peer_frames(1, &[], &[], &[ack_end], 7000)[0].clone();
+    sc.push(base("multipart-ack-then-ack", "a MULTIPART ACK (1 remaining) and then the plain ACK with the same checksum, both with the DUT as next hop. Upstream hashes the two under different types and forwards the ACK twice; ZephCore hashes the multipart one as the plain ACK, so the second is a duplicate and one ACK goes out", vec![(1100, rx(a_mack_direct.clone(), 4.0, 0.5)), (1400, rx(a_ack_direct.clone(), 4.0, 0.5))], 4000));
+    sc.push(base("ack-then-multipart-ack", "multipart-ack-then-ack in the other order: the late multipart copy is a duplicate for ZephCore only", vec![(1100, rx(a_ack_direct.clone(), 4.0, 0.5)), (1400, rx(a_mack_direct.clone(), 4.0, 0.5))], 4000));
+    let mut s = base(
+        "multipart-ack-then-ack-extra",
+        "multipart-ack-then-ack with extra_acks 1: each ACK a node forwards goes out as a MULTIPART copy and the plain ACK 300 ms later",
+        vec![
+            (1100, rx(a_mack_direct, 4.0, 0.5)),
+            (1400, rx(a_ack_direct, 4.0, 0.5)),
+        ],
+        4000,
+    );
+    s.policy.extra_acks = 1;
+    sc.push(s);
+    sc.push(base("multipart-ack-to-dut", "a MULTIPART ACK and then the plain ACK with the same checksum, for the DUT itself: onAckRecv twice upstream, once on ZephCore", vec![(1100, rx(a_mack_end, 4.0, 0.5)), (1400, rx(a_ack_end, 4.0, 0.5))], 3000));
+    // a transmit that fails twice
+    let mut ev = vec![(1005, Ev::FailTx(2))];
+    ev.extend(raw3(0x40));
+    sc.push(base("tx-fail-twice", "the first two transmits never complete, with 3 packets queued: upstream drops the two packets; ZephCore sends the first packet again, once, and drops it when that fails too", ev, 6000));
+    // the path length limit of a flood
+    for hops in [62u8, 63] {
+        let mut f = a_adv.clone();
+        f[1] = hops;
+        // no byte of the path is the DUT's own hash
+        f.splice(2..2, vec![ch; usize::from(hops)]);
+        sc.push(base(&format!("flood-{hops}-hops"), "a flood advert that has taken 62 or 63 one-byte hops: with 63 in the path upstream still appends its hash (64 bytes fit, but the count field wraps to 0), ZephCore does not relay it", vec![(1100, rx(f, 4.0, 0.5))], 4000));
+    }
+    // over budget, an admin packet that is only relayed is not exempt
+    let mut rreq = Send::new(SEND_DATAGRAM, ROUTE_DIRECT);
+    rreq.a = [0, 0, 0];
+    rreq.data = b"\x01\x00\x00\x00relayed".to_vec();
+    rreq.path = vec![dh, bh];
+    rreq.path_len = 2;
+    let a_req_via_dut = world.peer_frames(1, &[2], &[], &[rreq], 6000)[0].clone();
+    let mut ev = raws.clone();
+    ev.push((2500, rx(a_req_via_dut, 4.0, 0.5)));
+    let mut s = base(
+        "duty-cycle-admin-relayed",
+        "duty-cycle with a REQ from A to B to relay at 2.5 s, when the budget is spent: the exemption is for the node's own admin packets, so ZephCore holds the relayed one until the budget allows a send",
+        ev,
+        20_000,
+    );
+    s.policy.up_factor = 9.0;
+    s.policy.window = 10_000;
+    sc.push(s);
+    // Frozen backoff. The first reception ends at 1480 (seen at 1500) and the retry is drawn from there.
+    // A second reception starts before that count is over and stops it.
+    let frozen = |label: &str, note: &str, second: Ev, t_end: u32| {
+        let mut ev = vec![(1005, Ev::Busy(true))];
+        ev.extend(raw3(0x40));
+        ev.push((1500, Ev::RxSpan(1000, 1480)));
+        ev.push((1500, Ev::Busy(false)));
+        ev.push((FROZEN_START, Ev::Busy(true)));
+        ev.push((FROZEN_END, second));
+        ev.push((FROZEN_END, Ev::Busy(false)));
+        lbt(label, note, ev, t_end)
+    };
+    sc.push(frozen("lbt-frozen-resume", "3 packets queued behind a reception that ends at 1480; the retry count drawn from there is stopped by a second reception, from 1504 to 1900 with its start known: the count resumes at 1900 with what was left of it when that reception began, in whole slots, so the deadline moves by the length of the reception", Ev::RxSpan(FROZEN_START, FROZEN_END), 4000));
+    sc.push(frozen("lbt-frozen-no-start", "as lbt-frozen-resume with the start of the second reception not known: nothing to resume, a new draw is counted from 1900", Ev::RxEnd(FROZEN_END), 4000));
+
+    // The limits of the resumed count. A reception ends at 1050, the channel is busy again from 1100, and
+    // the packets are queued at `queued`, which is when the count stops. The second reception ends at 1600.
+    for (label, start, queued, note) in [
+        (
+            "lbt-frozen-cap",
+            1100,
+            1500,
+            "packets queued 400 ms into a reception: the count left is capped at the window (16 slots of 12 ms), so the send is due 192 ms after the reception ends",
+        ),
+        (
+            "lbt-frozen-round-up",
+            1100,
+            1113,
+            "packets queued 13 ms into a reception: the count left is rounded up to whole slots, 24 ms",
+        ),
+        (
+            "lbt-frozen-one-slot",
+            1100,
+            1100,
+            "packets queued in the millisecond the reception began: nothing is left of the count, and one slot is waited",
+        ),
+        (
+            "lbt-frozen-start-late",
+            1150,
+            1110,
+            "the reception that ends began after the count had stopped: it did not stop it, so there is nothing to resume and a new draw is made",
+        ),
+    ] {
+        let mut ev = vec![(1050, Ev::RxSpan(1010, 1050)), (1100, Ev::Busy(true))];
+        ev.extend(raw3(0x40).into_iter().map(|(_, e)| (queued, e)));
+        ev.push((1600, Ev::RxSpan(start, 1600)));
+        ev.push((1600, Ev::Busy(false)));
+        sc.push(lbt(label, note, ev, 3000));
     }
 
     let mut out = Vec::new();

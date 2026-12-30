@@ -105,8 +105,9 @@ fn creds_layout_is_the_documented_one() {
 }
 
 #[test]
-fn packet_json_is_not_escaped() {
-    // ZephCore copies names into the JSON verbatim: a quote in the name gives invalid JSON. The vectors record it.
+fn packet_json_escapes_the_origin() {
+    // ZephCore 1.19.2 escapes the node name in the JSON (older releases copied it verbatim, which gave
+    // invalid JSON for a name with a quote).
     let doc = load("packet_json");
     let c = doc["cases"]
         .as_array()
@@ -115,8 +116,9 @@ fn packet_json_is_not_escaped() {
         .find(|c| c["input"]["origin"] == "a\"b")
         .expect("quote case");
     let j = c["expect"]["json"].as_str().unwrap();
-    assert!(j.contains("\"origin\":\"a\"b\","));
-    assert!(serde_json::from_str::<Value>(j).is_err());
+    assert!(j.contains(r#""origin":"a\"b","#), "{j}");
+    let v: Value = serde_json::from_str(j).expect("valid JSON");
+    assert_eq!(v["origin"], "a\"b");
 }
 
 #[test]

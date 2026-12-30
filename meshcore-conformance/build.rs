@@ -576,7 +576,7 @@ mod oracle {
             .define("ZEPHCORE_COMPANION", "1")
             .define("CONFIG_ZEPHCORE_ROLE_COMPANION", "1")
             .define("CONFIG_ZEPHCORE_BOARD_NAME", "\"XIAO nRF52840\"")
-            .define("CONFIG_ZEPHCORE_MAX_CONTACTS", "350")
+            .define("CONFIG_ZEPHCORE_MAX_CONTACTS", "250")
             .define("CONFIG_ZEPHCORE_MAX_CHANNELS", "40")
             .define("CONFIG_ZEPHCORE_MAX_CONNECTIONS", "16")
             .define("CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE", "256")
@@ -685,7 +685,7 @@ mod oracle {
             .define("ZEPHCORE_ROOM_SERVER", "1")
             .define("CONFIG_ZEPHCORE_ROLE_ROOM_SERVER", "1")
             .define("CONFIG_ZEPHCORE_BOARD_NAME", "\"XIAO nRF52840\"")
-            .define("CONFIG_ZEPHCORE_MAX_CONTACTS", "350")
+            .define("CONFIG_ZEPHCORE_MAX_CONTACTS", "250")
             .define("CONFIG_ZEPHCORE_MAX_CONNECTIONS", "16")
             .define("CONFIG_ZEPHCORE_MAX_CHANNELS", "40")
             .define("CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE", "256")
@@ -762,6 +762,7 @@ mod oracle {
             .include(zcp.join("helpers/compat"))
             .include(zcp.join("app"))
             .include(zcp.join("adapters/mqtt"))
+            .include(zcp.join("adapters/wifi"))
             .include(zcp.join("adapters/radio"))
             .include(zc.join("tests/support"));
         rename(&mut b, "zc");

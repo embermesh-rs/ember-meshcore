@@ -205,7 +205,7 @@ pub fn packet_json_cases() -> Vec<Value> {
         p.epoch = e;
         p.add(&mut out, &mut n, None);
     }
-    // Names and other strings (ZephCore does not escape: the bytes go in as they are).
+    // Names and other strings (ZephCore escapes the name only: quote, backslash and control bytes).
     let long31 = "0123456789abcdefghijklmnopqrstu";
     for name in [
         "Observer-0A1B2C3D",
@@ -345,6 +345,21 @@ pub fn packet_json_cases() -> Vec<Value> {
         let mut p = Pj::new();
         p.cap = Some(cap);
         p.add(&mut out, &mut n, Some("cap = size passed to snprintf"));
+    }
+    // The escaped name goes into a 64-byte buffer: 63 bytes at most, never half an escape. Appended so the
+    // ids above stay as they are.
+    for name in [
+        "\"".repeat(31),
+        "\u{1}".repeat(11),
+        format!("{}abcd", "\u{1}".repeat(10)),
+    ] {
+        let mut p = Pj::new();
+        p.origin = name;
+        p.add(
+            &mut out,
+            &mut n,
+            Some("the escaped name is cut at 63 bytes"),
+        );
     }
     out
 }
