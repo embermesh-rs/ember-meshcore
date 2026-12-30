@@ -1629,6 +1629,11 @@ fn forward_multipart_direct<H: MeshHandler>(
 ///
 /// Where forwards are limited and there are slots for only some of them, the ACK itself goes and
 /// the extra ones are left out. Each one left out is reported as a failed transmission.
+///
+/// The caller has marked the ACK seen. If not one copy could be queued, for want of forward room
+/// or of a free pool slot, the mark is cleared so that a later copy may still go. For a full pool
+/// this goes further than ZephCore 1.19.2, which keeps the mark: there a multipart ACK that met a
+/// full pool would also cost the plain ACK that follows it.
 fn route_direct_acks<H: MeshHandler>(
     h: &mut H,
     ctx: &mut MeshCtx<'_>,
@@ -1658,18 +1663,22 @@ fn route_direct_acks<H: MeshHandler>(
         ctx.tables.clear(pkt); // not one was sent: a later copy may still go
         return;
     };
+    let mut queued = false;
     extra = extra.min(u8::try_from(room_for_extra).unwrap_or(u8::MAX));
     while extra > 0 {
         if let Some(a1) = ctx.create_multi_ack_bytes(ack, extra) {
             direct(ctx, &a1);
-            ctx.send_forward(a1, 0, delay_ms);
+            queued |= ctx.send_forward(a1, 0, delay_ms);
             delay_ms = delay_ms.wrapping_add(ACK_SPACING_MS);
         }
         extra -= 1;
     }
     if let Some(a2) = ctx.create_ack_bytes(ack) {
         direct(ctx, &a2);
-        ctx.send_forward(a2, 0, delay_ms);
+        queued |= ctx.send_forward(a2, 0, delay_ms);
+    }
+    if !queued {
+        ctx.tables.clear(pkt);
     }
 }
 
@@ -2658,6 +2667,52 @@ mod tests {
         assert_eq!(a.h.take_main(), vec![Ev::Ack(0x0102_0304)]);
         assert!(a.flush_tx(1000).is_empty());
         assert_eq!(a.free(), 32);
+    }
+
+    /// A full pool under unlimited forward room: an ACK of which no copy could be queued is not
+    /// left marked seen. One that got a copy out is.
+    #[test]
+    fn an_ack_that_met_a_full_pool_does_not_block_the_next_copy() {
+        let dh = hdr(PAYLOAD_TYPE_ACK, ROUTE_TYPE_DIRECT);
+        let mph = hdr(PAYLOAD_TYPE_MULTIPART, ROUTE_TYPE_DIRECT);
+        let ack = [4, 3, 2, 1];
+        let mp = [PAYLOAD_TYPE_ACK, 4, 3, 2, 1];
+        // Own packets waiting (the received one takes one more slot), the first frame, whether
+        // the plain ACK that follows it is forwarded.
+        for (waiting, first, forwarded) in [
+            (31, mph, true),
+            (31, dh, true),
+            (30, mph, false), // one extra copy got out
+        ] {
+            let (mut a, _, _) = nodes();
+            a.h.forward = true;
+            a.h.extra_acks = 1;
+            a.poll();
+            a.ctx(|_, c| {
+                for i in 0..waiting {
+                    let p = c.create_control_data(&[0x80, i]).unwrap();
+                    c.send_zero_hop(p, None, 60_000);
+                }
+            });
+            let x = other(&[a.hash()]);
+            let path = [a.hash(), x];
+            let body: &[u8] = if first == mph { &mp } else { &ack };
+            a.rx(&frame(first, 2, &path, body));
+            assert_eq!(
+                a.flush_tx(1000).len(),
+                usize::from(!forwarded),
+                "{waiting} {first:#x}"
+            );
+            a.ctx(|_, c| assert!(c.remove_outbound(0)));
+            a.h.extra_acks = 0;
+            a.rx(&frame(dh, 2, &path, &ack));
+            let want = if forwarded {
+                vec![frame(dh, 1, &[x], &ack)]
+            } else {
+                vec![]
+            };
+            assert_eq!(a.flush_tx(1000), want, "{waiting} {first:#x}");
+        }
     }
 
     /// Every envelope this build can seal.
